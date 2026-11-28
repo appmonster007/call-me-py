@@ -14,12 +14,15 @@ from ...model import (
     ClassMethod,
     ClassObj,
     Closure,
+    Ctx,
     FuncId,
     Instance,
     Module,
+    Node,
     Property,
     Site,
     StaticMethod,
+    Token,
     Vals,
     is_widen_box,
 )
@@ -43,40 +46,81 @@ class NameLayer(BaseLayer, ABC):
     # fields of BaseLayer that this layer assigns
     _weak_depth: int
 
-    def bind(self, name: str, vals: Vals, *, weak: bool = False) -> None:
-        """Bind `name` to `vals` in the current scope.
+    def _bind_local(self, name: str, vals: Vals, *, weak: bool = False) -> None:
+        """Bind `name` to `vals` in the current function's (or module's) own environment."""
+        if self.flow and not weak:  # strong update: this binding replaces the old one
+            if vals:
+                self.env[name] = vals
+            else:
+                self.env.pop(name, None)
+        elif vals:
+            self.env[name] = self.env.get(name, EMPTY) | vals
+        if self.flow and vals:
+            for acc in (self.summary, *self.tries):
+                acc[name] = acc.get(name, EMPTY) | vals
 
-        In a class body the name becomes a class attribute; `__new__` is wrapped as a
-        staticmethod and `__init_subclass__` as a classmethod, as Python does. A local is replaced
-        in flow mode (a strong update) unless `weak` is set, and joined otherwise; flow mode also
-        joins it into the summary and the enclosing `try` bodies. Names declared `global` or
-        `nonlocal` are joined into `State.extern` of the function that owns them.
-        """
-        if self.class_stack:
-            if name == "__new__":
-                vals = frozenset(StaticMethod(t) if isinstance(t, Closure) else t for t in vals)
-            elif name == "__init_subclass__":
-                vals = frozenset(ClassMethod(t) if isinstance(t, Closure) else t for t in vals)
-            cid, ns = self.class_stack[-1]
-            ns[name] = ns.get(name, EMPTY) | vals
-            if not self.readonly:
-                self.state.add_class_attr(cid, name, vals)
-        elif name in self.info.locals or self.info.kind == "module":
-            if self.flow and not weak:  # strong update: this binding replaces the old one
-                if vals:
-                    self.env[name] = vals
-                else:
-                    self.env.pop(name, None)
-            elif vals:
-                self.env[name] = self.env.get(name, EMPTY) | vals
-            if self.flow and vals:
-                for acc in (self.summary, *self.tries):
-                    acc[name] = acc.get(name, EMPTY) | vals
-        elif vals and not self.readonly and name in self.info.globals:
+    def _bind_global(self, name: str, vals: Vals, *, weak: bool = False) -> None:
+        """Bind `name` to `vals` in the enclosing module's globals."""
+        if self.info.kind == "module":
+            self._bind_local(name, vals, weak=weak)
+        elif vals and not self.readonly:
             owner = self.prog.module_body(self.info.id)
             self.state.add_extern(owner, name, vals)
             if self.flow and self.node is not None:
                 self.state.add_write(self.node, owner, name, vals)
+
+    def _lookup_global(self, name: str) -> Vals:
+        """Return the value of module global `name`, falling back to `BUILTIN_NAMES`."""
+        if self.info.kind == "module":
+            val = (self.state.union_env(self.info.id, name) if self.node is None
+                   else self.env.get(name, EMPTY))
+        else:
+            mod_node = Node(self.prog.module_body(self.info.id), Ctx())
+            self.state.read(("env", mod_node))
+            val = self.state.envs.get(mod_node, {}).get(name, EMPTY)
+        if val:
+            return val
+        if name in BUILTIN_NAMES:
+            return frozenset([Builtin(name)])
+        return EMPTY
+
+    def bind(self, name: str, vals: Vals, *, weak: bool = False) -> None:
+        """Bind `name` to `vals` in the current scope.
+
+        In a class body the name becomes a class attribute unless declared `global` or
+        `nonlocal` in that class body; `__new__` is wrapped as a staticmethod and
+        `__init_subclass__` as a classmethod, as Python does. A local is replaced in flow mode
+        (a strong update) unless `weak` is set, and joined otherwise; flow mode also joins it
+        into the summary and the enclosing `try` bodies. Names declared `global` or `nonlocal`
+        are joined into `State.extern` of the function that owns them.
+        """
+        if self.class_stack:
+            cid, ns = self.class_stack[-1]
+            cinfo = self.prog.classes[cid]
+            if name in cinfo.globals:
+                self._bind_global(name, vals, weak=weak)
+                return
+            if name in cinfo.nonlocals:
+                if name in self.info.locals:
+                    self._bind_local(name, vals, weak=weak)
+                elif vals and not self.readonly:
+                    owner = self.nonlocal_owner(name)
+                    if owner is not None:
+                        self.state.add_extern(owner, name, vals)
+                        if self.flow and self.node is not None:
+                            self.state.add_write(self.node, owner, name, vals)
+                return
+            if name == "__new__":
+                vals = frozenset(StaticMethod(t) if isinstance(t, Closure) else t for t in vals)
+            elif name == "__init_subclass__":
+                vals = frozenset(ClassMethod(t) if isinstance(t, Closure) else t for t in vals)
+            ns[name] = ns.get(name, EMPTY) | vals
+            if not self.readonly:
+                self.state.add_class_attr(cid, name, vals)
+        elif name in self.info.locals or self.info.kind == "module":
+            self._bind_local(name, vals, weak=weak)
+        elif name in self.info.globals:
+            self._bind_global(name, vals, weak=weak)
         elif vals and not self.readonly and name in self.info.nonlocals:
             owner = self.nonlocal_owner(name)
             if owner is not None:
@@ -96,14 +140,21 @@ class NameLayer(BaseLayer, ABC):
     def lookup(self, name: str) -> Vals:
         """Return the value of variable `name` in the current scope.
 
-        The search follows Python's scoping. The class body being run comes first, then the
-        function's locals, including writes from inner scopes in flow mode. Then come the
-        enclosing functions: the summary of the context the closure was created in, or every
-        context when that is unknown. Then the module, and finally a builtin with that name. An
-        unresolved name gives `EMPTY`, so calling it adds no edge.
+        The search follows Python's scoping. The class body being run comes first (respecting
+        its own `global` / `nonlocal` declarations), then `global` declarations of the current
+        function, then the function's locals, then enclosing functions, then the module, and
+        finally a builtin with that name. An unresolved name gives `EMPTY`, so calling it adds
+        no edge.
         """
-        if self.class_stack and name in self.class_stack[-1][1]:
-            return self.class_stack[-1][1][name]
+        if self.class_stack:
+            cid, ns = self.class_stack[-1]
+            cinfo = self.prog.classes[cid]
+            if name in cinfo.globals:
+                return self._lookup_global(name)
+            if name not in cinfo.nonlocals and name in ns:
+                return ns[name]
+        if name in self.info.globals and self.info.kind != "module":
+            return self._lookup_global(name)
         if name in self.info.locals:
             if self.node is None:
                 return self.state.union_env(self.info.id, name)
@@ -282,6 +333,7 @@ class NameLayer(BaseLayer, ABC):
         iter_name = "__aiter__" if is_async else "__iter__"
         next_name = "__anext__" if is_async else "__next__"
         out = EMPTY
+        rest: list[Token] = []
         self._weak_depth += 1
         try:
             for t in iterable:
@@ -293,9 +345,11 @@ class NameLayer(BaseLayer, ABC):
                         _, elem = self.invoke_dunder(iters, next_name, [], site)
                         out |= elem
                         continue
-                out |= self.state.deref(frozenset([t]))
+                rest.append(t)
         finally:
             self._weak_depth -= 1
+        if rest:
+            out |= self.state.deref(frozenset(rest))
         return out
 
     def _iter_expr(self, expr: ast.expr, *, is_async: bool = False) -> Vals:

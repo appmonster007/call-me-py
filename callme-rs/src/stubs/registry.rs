@@ -55,6 +55,11 @@ pub static METHOD_STUBS: LazyLock<IndexMap<Name, Name, FxBuildHasher>> = LazyLoc
     let mut m = IndexMap::default();
     m.insert(Name::new("sort"), Name::new("list.sort"));
     m.insert(Name::new("get"), Name::new("dict.get"));
+    m.insert(Name::new("union"), Name::new("set.union"));
+    m.insert(Name::new("intersection"), Name::new("set.intersection"));
+    m.insert(Name::new("difference"), Name::new("set.difference"));
+    m.insert(Name::new("symmetric_difference"), Name::new("set.symmetric_difference"));
+    m.insert(Name::new("fromkeys"), Name::new("<dict_fromkeys>"));
     for n in ["values", "items", "keys", "copy", "pop", "popleft", "popitem"] {
         m.insert(Name::new(n), Name::new("<elements>"));
     }

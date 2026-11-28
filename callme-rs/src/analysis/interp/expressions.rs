@@ -13,12 +13,12 @@ use crate::syntax::ast::{Call, Comprehension, Ctx, Expr, Lambda};
 use crate::syntax::walk::{NodeRef, walk};
 
 use super::base::Interp;
-use crate::analysis::state::{State, mk_closure};
+use crate::analysis::state::{State, join_envs, mk_closure};
 
 /// The values that comprehension targets had before the comprehension rebound them.
 type Saved = IndexMap<Name, Option<Vals>, FxBuildHasher>;
 
-impl Interp<'_> {
+impl<'a> Interp<'a> {
     /// Evaluate expression `e` by dispatching on its kind (`e_<Expr>` in the Python version).
     pub fn eval(&mut self, e: &Expr) -> Vals {
         match e {
@@ -129,12 +129,10 @@ impl Interp<'_> {
                 self.u(out, b)
             }
             Expr::DictComp(c) => {
-                let saved = self.comp(&c.generators);
-                let out = self.weakly(|it| {
+                let out = self.run_comp(&c.generators, |it| {
                     it.eval(&c.key);
                     it.eval(&c.value)
                 });
-                self.end_comp(saved);
                 let b = self.new_box(name!("dict"), e);
                 self.u(out, b)
             }
@@ -197,6 +195,9 @@ impl Interp<'_> {
                 let v = self.eval(&s.value);
                 let d = self.state.deref(v);
                 star = Some(self.u(star.unwrap_or(EMPTY), d));
+            } else if let Some(prev) = star {
+                let v = self.eval(a);
+                star = Some(self.u(prev, v));
             } else {
                 let v = self.eval(a);
                 pos.push(v);
@@ -262,7 +263,7 @@ impl Interp<'_> {
                 let elems = self.state.deref(recv);
                 return self.u(elems, added);
             }
-            "update" => {
+            "update" | "symmetric_difference_update" => {
                 let a = self.u(p(0), star);
                 let b = self.u(a, kwstar.unwrap_or(EMPTY));
                 let mut added = self.state.deref(b);
@@ -287,43 +288,9 @@ impl Interp<'_> {
         out
     }
 
-    /// Bind the targets of a comprehension's generators to the elements of their iterables.
-    ///
-    /// Return the targets' values from the enclosing scope, so that `end_comp` can restore
-    /// them in flow mode. The `if` conditions are evaluated for their calls.
-    pub fn comp(&mut self, gens: &[Comprehension]) -> Saved {
-        let mut saved = Saved::default();
-        if self.flow {
-            for g in gens {
-                for n in walk(NodeRef::Expr(&g.target)) {
-                    if let NodeRef::Expr(Expr::Name(x)) = n {
-                        let cur = self.env.get(&x.id).copied();
-                        saved.entry(x.id).or_insert(cur);
-                    }
-                }
-            }
-        }
-        for (i, g) in gens.iter().enumerate() {
-            if i > 0 {
-                self.weak_depth += 1;
-            }
-            let elems = self.iter_expr(&g.iter, g.is_async);
-            self.assign(&g.target, elems);
-            self.weakly(|it| {
-                for c in &g.ifs {
-                    it.eval(c);
-                }
-            });
-            if i > 0 {
-                self.weak_depth -= 1;
-            }
-        }
-        saved
-    }
-
     /// Restore the variables a comprehension rebound, since its targets have their own scope.
-    pub fn end_comp(&mut self, saved: Saved) {
-        for (name, vals) in saved {
+    pub fn end_comp(&mut self, saved: &Saved) {
+        for (&name, &vals) in saved {
             match vals {
                 None => {
                     self.env.shift_remove(&name);
@@ -335,11 +302,68 @@ impl Interp<'_> {
         }
     }
 
+    /// Run comprehension generators and `body`, iterating to a local fixpoint in flow mode.
+    ///
+    /// The outermost iterable runs once before the loop; target bindings, `if` filters, inner
+    /// generators and `body` repeat while the enclosing environment grows (e.g. via `:=` or
+    /// side-effecting calls), then comprehension targets are restored to their prior bindings.
+    fn run_comp(&mut self, gens: &[Comprehension], mut body: impl FnMut(&mut Interp<'a>) -> Vals) -> Vals {
+        let first_elems = self.iter_expr(&gens[0].iter, gens[0].is_async);
+        if !self.flow {
+            self.assign(&gens[0].target, first_elems);
+            for c in &gens[0].ifs {
+                self.eval(c);
+            }
+            for g in &gens[1..] {
+                let elems = self.iter_expr(&g.iter, g.is_async);
+                self.assign(&g.target, elems);
+                for c in &g.ifs {
+                    self.eval(c);
+                }
+            }
+            return body(self);
+        }
+        let mut saved = Saved::default();
+        for g in gens {
+            for n in walk(NodeRef::Expr(&g.target)) {
+                if let NodeRef::Expr(Expr::Name(x)) = n {
+                    let cur = self.env.get(&x.id).copied();
+                    saved.entry(x.id).or_insert(cur);
+                }
+            }
+        }
+        let mut out = EMPTY;
+        let mut head = self.env.clone();
+        loop {
+            self.env = head.clone();
+            let r = self.weakly(|it| {
+                it.assign(&gens[0].target, first_elems);
+                for c in &gens[0].ifs {
+                    it.eval(c);
+                }
+                for g in &gens[1..] {
+                    let elems = it.iter_expr(&g.iter, g.is_async);
+                    it.assign(&g.target, elems);
+                    for c in &g.ifs {
+                        it.eval(c);
+                    }
+                }
+                body(it)
+            });
+            out = self.u(out, r);
+            self.end_comp(&saved);
+            let grown = join_envs(&mut self.state.values, [&head, &self.env]);
+            if grown == head {
+                break;
+            }
+            head = grown;
+        }
+        self.env = head;
+        out
+    }
+
     /// Evaluate a generator expression, or a list or set comprehension's body: its elements.
     fn e_comp_elements(&mut self, gens: &[Comprehension], elt: &Expr) -> Vals {
-        let saved = self.comp(gens);
-        let out = self.weakly(|it| it.eval(elt));
-        self.end_comp(saved);
-        out
+        self.run_comp(gens, |it| it.eval(elt))
     }
 }

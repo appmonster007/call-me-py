@@ -1040,3 +1040,108 @@ def test_max_partial_depth_widening_stubs_and_cycles() -> None:
         ("apply", "leaf_ctx"),
         ("leaf_nonpartial", "leaf_nonpartial_arg"),
     })
+
+
+def test_partial_widened_kwargs_override_attrs_and_stdlib_gaps() -> None:
+    """Widened partial kwargs, `**kwargs` override, `.func/.args/.keywords` and stdlib stubs."""
+    _assert_widening_invariants("""\
+        import collections
+        import functools
+        import itertools
+
+        def leaf_kwonly(): pass
+        def leaf_kwstar(): pass
+        def leaf_vkw(): pass
+        def leaf_pm(): pass
+        def leaf_ov_a(): pass
+        def leaf_ov_b(): pass
+        def leaf_pfunc(): pass
+        def leaf_parg(): pass
+        def leaf_pkw(): pass
+        def leaf_nt_a(): pass
+        def leaf_nt_rep(): pass
+        def leaf_nt_make(): pass
+        def leaf_nt_def(): pass
+        def leaf_dd(): pass
+        def leaf_dq(): pass
+        def leaf_rep(): pass
+        def leaf_gb(): pass
+        def leaf_iter(): pass
+
+        def take_kwonly(a, b, c, d, e, *, cb):
+            return cb()
+
+        def take_only_kw(*, cb):
+            return cb()
+
+        def take_vkw(**kw):
+            return kw["cb"]()
+
+        functools.partial(take_kwonly, 1, 2, 3, 4, 5, cb=leaf_kwonly)()
+        functools.partial(take_only_kw, **{"cb": leaf_kwstar})()
+        functools.partial(take_vkw, **{"cb": leaf_vkw})()
+
+        class PMHost:
+            def run_pm(self, a, b, c, d, e, *, cb):
+                return cb()
+            bound_pm = functools.partialmethod(run_pm, 1, 2, 3, 4, 5, cb=leaf_pm)
+        PMHost().bound_pm()
+
+        def take_x(x):
+            return x()
+
+        p_ov = functools.partial(take_x, x=leaf_ov_a)
+        p_ov(**{"x": leaf_ov_b})
+
+        p_attr = functools.partial(leaf_pfunc, leaf_parg, k=leaf_pkw)
+        p_attr.func()
+        p_attr.args[0]()
+        p_attr.keywords["k"]()
+
+        Pair = collections.namedtuple("Pair", ["a", "b"])
+        nt = Pair(leaf_nt_a, 1)
+        nt.a()
+        nt2 = nt._replace(a=leaf_nt_rep)
+        nt2.a()
+        nt3 = Pair._make([leaf_nt_make, 2])
+        nt3._asdict()["a"]()
+        DefPair = collections.namedtuple("DefPair", ["a"], defaults=(leaf_nt_def,))
+        DefPair().a()
+
+        dd_args = (leaf_dd,)
+        dd = collections.defaultdict(*dd_args)
+        _ = dd["k"]
+
+        dq = collections.deque(iterable=[leaf_dq])
+        dq[0]()
+
+        for h_rep in itertools.repeat(object=leaf_rep, times=1):
+            h_rep()
+
+        def key_fn(x):
+            return leaf_gb
+        for k_gb, _ in itertools.groupby([1], key=key_fn):
+            k_gb()
+
+        pair = (leaf_iter, None)
+        list(iter(*pair))
+    """, {
+        ("take_kwonly", "leaf_kwonly"),
+        ("take_only_kw", "leaf_kwstar"),
+        ("take_vkw", "leaf_vkw"),
+        ("PMHost.run_pm", "leaf_pm"),
+        ("take_x", "leaf_ov_a"),
+        ("take_x", "leaf_ov_b"),
+        ("<module>", "leaf_pfunc"),
+        ("<module>", "leaf_parg"),
+        ("<module>", "leaf_pkw"),
+        ("<module>", "leaf_nt_a"),
+        ("<module>", "leaf_nt_rep"),
+        ("<module>", "leaf_nt_make"),
+        ("<module>", "leaf_nt_def"),
+        ("<module>", "leaf_dd"),
+        ("<module>", "leaf_dq"),
+        ("<module>", "leaf_rep"),
+        ("<module>", "leaf_gb"),
+        ("<module>", "leaf_iter"),
+    })

@@ -60,7 +60,8 @@ def bind_attr(tok: Token, owner_cls: ClassId, receiver: ClassObj | Instance) -> 
         if isinstance(tok, Builtin) and tok.name == "<partialmethod>":
             return Builtin("<partial>", (tok.bound[0], frozenset([receiver]), *tok.bound[1:]), tok.bound_kw)
         if isinstance(tok, Builtin) and tok.name == "<partialmethod*>":
-            return Builtin("<partial*>", (tok.bound[0], frozenset([receiver]) | tok.bound[1]), tok.bound_kw)
+            return Builtin("<partial*>", (tok.bound[0], frozenset([receiver]) | tok.bound[1],
+                                          tok.bound[2]), tok.bound_kw)
         if isinstance(tok, Builtin) and tok.name == "<singledispatchmethod>":
             return BoundMethod(Builtin("<singledispatch>", tok.bound), receiver)
     return tok

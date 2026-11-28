@@ -38,6 +38,7 @@ pub enum DefaultRef {
 /// defaults  (parameter, default expression) pairs; the expressions are evaluated where the
 ///           function is defined
 /// required  parameters without a default
+/// posonly   number of leading entries of `pos` that are positional-only (before `/`)
 /// ```
 #[derive(Clone, Debug, Default)]
 #[allow(missing_docs)]
@@ -48,6 +49,7 @@ pub struct Sig {
     pub kwarg: Option<Name>,
     pub defaults: Vec<(Name, DefaultRef)>,
     pub required: Vec<Name>,
+    pub posonly: usize,
 }
 
 /// What a function is: a module body, a def or a lambda.
@@ -171,6 +173,8 @@ impl FuncInfo {
 /// ```text
 /// parent       function (or module body) whose code runs the class statement
 /// known_attrs  names annotated in the class body or assigned as `self.<name>` in its methods
+/// globals      names declared `global` in the class body
+/// nonlocals    names declared `nonlocal` in the class body
 /// ```
 #[derive(Debug)]
 #[allow(missing_docs)]
@@ -180,6 +184,8 @@ pub struct ClassInfo {
     pub node: Arc<ClassDef>,
     pub parent: FuncId,
     pub known_attrs: NameSet,
+    pub globals: NameSet,
+    pub nonlocals: NameSet,
 }
 
 impl ClassInfo {
@@ -192,11 +198,13 @@ impl ClassInfo {
 /// One module of the program: a source file, or a namespace package that has none.
 ///
 /// ```text
-/// file     source path, or None for a namespace package (a directory without `__init__.py`)
-/// func     id of the module body, or None for a namespace package
-/// package  True for a package; relative imports in its `__init__` resolve against itself
-/// exports  names that `from <name> import *` binds: the literal `__all__` when there is
-///          one, otherwise every module-level name that does not start with "_"
+/// file            source path, or None for a namespace package (a directory without `__init__.py`)
+/// func            id of the module body, or None for a namespace package
+/// package         True for a package; relative imports in its `__init__` resolve against itself
+/// exports         names that `from <name> import *` binds: the literal `__all__` when there is
+///                 one, otherwise every module-level name that does not start with "_"
+/// star_externals  external (non-program) modules whose `*` exports are re-exported by this
+///                 module (directly or transitively, when no literal `__all__` restricts them)
 /// ```
 #[derive(Debug, Clone)]
 #[allow(missing_docs)]
@@ -206,6 +214,7 @@ pub struct ModuleInfo {
     pub func: Option<FuncId>,
     pub package: bool,
     pub exports: NameSet,
+    pub star_externals: NameSet,
 }
 
 /// A parsed program: the functions, classes and CFGs of all its modules.

@@ -151,6 +151,7 @@ class ProgramBuilder:
                               scope_locals(tree.body, []), tuple(tree.body))
         by_node[id(tree)] = mod
         own: list[FuncInfo] = [funcs[mod]]
+        own_class_globals: set[str] = set()
 
         def walk(node: ast.AST, prefix: str, parent: FuncId, owner: ClassId | None = None) -> None:
             """Register every function and class found under `node`.
@@ -179,8 +180,10 @@ class ProgramBuilder:
                 walk(node.body, prefix, fid, None)
             elif isinstance(node, ast.ClassDef):
                 cid = ClassId(prefix + node.name, filename, node.lineno, node.col_offset, name)
+                c_glob, c_nonloc = scope_decls(node.body)
+                own_class_globals.update(c_glob)
                 classes[cid] = ClassInfo(cid, node, parent, tuple(node.body),
-                                         class_known_attrs(node.body))
+                                         class_known_attrs(node.body), c_glob, c_nonloc)
                 class_by_node[id(node)] = cid
                 for n in outer_parts(node):
                     walk(n, prefix, parent, None)
@@ -193,7 +196,7 @@ class ProgramBuilder:
         for s in tree.body:
             walk(s, "", mod)
         # `global x` makes x a module variable even if the module itself never assigns it
-        funcs[mod].locals |= frozenset(n for f in own for n in f.globals)
+        funcs[mod].locals |= frozenset(n for f in own for n in f.globals) | own_class_globals
         info = ModuleInfo(name, filename, mod, package)
         self.modules[name] = info
         self.sources[filename] = source
@@ -204,11 +207,13 @@ class ProgramBuilder:
 
         A star import makes the exported names module-level locals of the importer, so that
         `bind` and `lookup` see them. Star imports of star imports are followed until nothing
-        is added. Names from modules outside the program stay unknown.
+        is added. External (non-program) star imports are recorded on `ModuleInfo.star_externals`
+        and propagated transitively so the interpreter can re-export stub module names.
         """
         bodies: dict[str, FuncInfo] = {}  # module name -> module body
         literal: dict[str, frozenset[str] | None] = {}
-        stars: dict[str, list[str]] = {}  # module name -> modules it star-imports
+        stars: dict[str, list[str]] = {}  # module name -> program modules it star-imports
+        ext_stars: dict[str, set[str]] = {}  # module name -> external modules it star-imports
         for name, info in self.modules.items():
             tree = self.tree(info)
             if tree is None or info.func is None:
@@ -216,11 +221,14 @@ class ProgramBuilder:
             bodies[name] = self.funcs[info.func]
             literal[name] = module_all(tree.body)
             stars[name] = []
+            ext_stars[name] = set()
             for n in walk_scope(tree.body):
                 if isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names):
                     base = absolute_module(info, n.level, n.module)
                     if base is not None and base in self.modules:
                         stars[name].append(base)
+                    elif n.level == 0 and n.module is not None:
+                        ext_stars[name].add(n.module)
 
         def exports(name: str) -> frozenset[str]:
             """Return what `from <name> import *` binds, as far as is known now."""
@@ -240,8 +248,15 @@ class ProgramBuilder:
                 if new:
                     body.locals |= new
                     changed = True
+                new_ext = set[str]().union(*(ext_stars[b] for b in bases
+                                             if b in ext_stars and literal[b] is None)) - ext_stars[name]
+                if new_ext:
+                    ext_stars[name] |= new_ext
+                    changed = True
         for name, info in self.modules.items():
             info.exports = exports(name)
+            info.star_externals = (frozenset() if literal.get(name) is not None
+                                   else frozenset(ext_stars.get(name, ())))
 
     def finish(self, entries: Sequence[ModuleInfo]) -> Program:
         """Link star imports, build every CFG, and return the `Program` rooted at `entries`."""

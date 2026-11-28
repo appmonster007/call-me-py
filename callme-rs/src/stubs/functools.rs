@@ -87,9 +87,11 @@ fn update_wrapper(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
 /// Build bounded partial tokens (`name` or widened `wide_name`) for each callable in `fn_vals`.
 ///
 /// A partial of a partial is flattened into one. With more than `MAX_PARTIAL_ARGS` bound
-/// arguments, or `*` or `**` at construction, the order of arguments is lost and the token is
-/// widened to `wide_name`. Tokens at or past `MAX_PARTIAL_DEPTH` are widened into heap boxes
-/// (`shallow`) so nested partials stay finite without losing call edges.
+/// positional or keyword arguments, or `*` or `**` at construction, the token is widened to
+/// `wide_name`, keeping positional (`bound[1]`) and widened keyword (`bound[2]`) values separate
+/// and retaining exact `bound_kw` when only positional arguments widened. Tokens at or past
+/// `MAX_PARTIAL_DEPTH` are widened into heap boxes (`shallow`) so nested partials stay finite
+/// without losing call edges.
 #[allow(clippy::too_many_arguments)]
 pub fn make_partial(
     it: &mut dyn Host,
@@ -104,18 +106,53 @@ pub fn make_partial(
 ) -> Vals {
     let rest: Vec<Vals> = pos.iter().map(|&p| shallow(it, p, site)).collect();
     let kw_map: Vec<(Name, Vals)> = kws.iter().map(|(&k, &x)| (k, shallow(it, x, site))).collect();
-    let se = it.values().union(star.unwrap_or(EMPTY), kwstar.unwrap_or(EMPTY));
-    let extra = shallow(it, se, site);
+    let pos_extra = star.map_or(EMPTY, |s| shallow(it, s, site));
+    let kw_extra = kwstar.map_or(EMPTY, |s| shallow(it, s, site));
     let partials = [name!("<partial>"), name!("<partial*>"), name!("<partialmethod>"), name!("<partialmethod*>")];
     let mut out: Vec<TokId> = Vec::new();
     let mut deep_fns: Vec<TokId> = Vec::new();
+    let emit = |v: &mut Values,
+                out: &mut Vec<TokId>,
+                f: Vals,
+                args: Vec<Vals>,
+                mut kw: Vec<(Name, Vals)>,
+                widened_pos: bool,
+                prev_kw_wide: Vals| {
+        let widen_pos = widened_pos || star.is_some() || args.len() > MAX_PARTIAL_ARGS;
+        let widen_kw = prev_kw_wide != EMPTY || kwstar.is_some() || kw.len() > MAX_PARTIAL_ARGS;
+        if widen_pos || widen_kw {
+            let a = v.union_all(args.iter().copied());
+            let pos_wide = v.union(a, pos_extra);
+            let (kw_wide, kept_kw) = if widen_kw {
+                let k = v.union_all(kw.iter().map(|(_, x)| *x));
+                let k1 = v.union(prev_kw_wide, k);
+                (v.union(k1, kw_extra), Vec::new())
+            } else {
+                kw.sort_by_key(|x| x.0);
+                (EMPTY, kw)
+            };
+            out.push(builtin(v, wide_name, vec![f, pos_wide, kw_wide], kept_kw));
+        } else {
+            let mut bound = vec![f];
+            bound.extend(args);
+            kw.sort_by_key(|x| x.0);
+            out.push(builtin(v, name, bound, kw));
+        }
+    };
     {
         let v = it.values();
         for &t in v.toks(fn_vals).iter() {
-            let (f, args, mut kw, widened) = match v.get(t).clone() {
+            match v.get(t).clone() {
                 Token::Builtin { name: n, bound, bound_kw } if partials.contains(&n) => {
-                    let mut args: Vec<Vals> = bound.get(1..).unwrap_or(&[]).to_vec();
+                    let widened = n.ends_with("*>");
+                    let f = bound.first().copied().unwrap_or(EMPTY);
+                    let mut args: Vec<Vals> = if widened {
+                        vec![bound.get(1).copied().unwrap_or(EMPTY)]
+                    } else {
+                        bound.get(1..).unwrap_or(&[]).to_vec()
+                    };
                     args.extend(&rest);
+                    let prev_kw_wide = if widened { bound.get(2).copied().unwrap_or(EMPTY) } else { EMPTY };
                     let mut kw: Vec<(Name, Vals)> = bound_kw.to_vec();
                     for &(k, x) in &kw_map {
                         match kw.iter_mut().find(|(kk, _)| *kk == k) {
@@ -123,25 +160,15 @@ pub fn make_partial(
                             None => kw.push((k, x)),
                         }
                     }
-                    (bound.first().copied().unwrap_or(EMPTY), args, kw, n.ends_with("*>"))
+                    emit(v, &mut out, f, args, kw, widened, prev_kw_wide);
                 }
                 _ if v.depth(t) >= MAX_PARTIAL_DEPTH => {
                     deep_fns.push(t);
-                    continue;
                 }
-                _ => (v.single(t), rest.clone(), kw_map.clone(), false),
-            };
-            if widened || extra != EMPTY || args.len() > MAX_PARTIAL_ARGS {
-                let a = v.union_all(args.iter().copied());
-                let k = v.union_all(kw.iter().map(|(_, x)| *x));
-                let ak = v.union(a, k);
-                let everything = v.union(ak, extra);
-                out.push(builtin(v, wide_name, vec![f, everything], Vec::new()));
-            } else {
-                let mut bound = vec![f];
-                bound.extend(args);
-                kw.sort_by_key(|x| x.0);
-                out.push(builtin(v, name, bound, kw));
+                _ => {
+                    let f = v.single(t);
+                    emit(v, &mut out, f, rest.clone(), kw_map.clone(), false, EMPTY);
+                }
             }
         }
     }
@@ -157,19 +184,7 @@ pub fn make_partial(
         }
         let v = it.values();
         let f = v.single(b);
-        if extra != EMPTY || rest.len() > MAX_PARTIAL_ARGS {
-            let a = v.union_all(rest.iter().copied());
-            let k = v.union_all(kw_map.iter().map(|(_, x)| *x));
-            let ak = v.union(a, k);
-            let everything = v.union(ak, extra);
-            out.push(builtin(v, wide_name, vec![f, everything], Vec::new()));
-        } else {
-            let mut bound = vec![f];
-            bound.extend(rest);
-            let mut kw = kw_map;
-            kw.sort_by_key(|x| x.0);
-            out.push(builtin(v, name, bound, kw));
-        }
+        emit(v, &mut out, f, rest, kw_map, false, EMPTY);
     }
     it.values().of(out)
 }
@@ -188,14 +203,43 @@ fn partialmethod(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 
 /// Call a `<partial>` token: its function gets the bound arguments, then the call's own.
 fn call_partial(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
-    // a.pos = [f, *bound args, *call args]; bound keywords are already merged into a.kws
+    // a.pos = [f, *bound args, *call args]; bound keywords are already merged into a.kws.
+    // Call-site `**kwargs` may override any previously bound keyword.
+    if let Some(ks) = a.kwstar {
+        let mut kws = Kws::default();
+        for (&k, &val) in &a.kws {
+            let merged = it.values().union(val, ks);
+            kws.insert(k, merged);
+        }
+        return it.apply(a.p(0), a.from(1), a.star, &kws, a.kwstar, site);
+    }
     it.apply(a.p(0), a.from(1), a.star, &a.kws, a.kwstar, site)
 }
 
-/// Call a `<partial*>` token: every bound and call argument goes to the function as `*args`.
+/// Call a `<partial*>` token: positional args go as `*args` and widened kwargs as `**kwargs`.
 fn call_partial_widened(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
-    let rest = a.rest(it.values(), 1);
-    it.apply(a.p(0), &[], Some(rest), &a.kws, a.kwstar, site)
+    // a.pos = [f, pos_wide, kw_wide, *call_pos]
+    let (pos_star, kwstar) = {
+        let v = it.values();
+        let tail = a.rest(v, 3);
+        let pos_star = v.union(a.p(1), tail);
+        let kw_wide = a.p(2);
+        let kwstar = if a.kwstar.is_some() || kw_wide != EMPTY {
+            Some(v.union(a.kwstar.unwrap_or(EMPTY), kw_wide))
+        } else {
+            None
+        };
+        (pos_star, kwstar)
+    };
+    if let Some(ks) = kwstar {
+        let mut kws = Kws::default();
+        for (&k, &val) in &a.kws {
+            let merged = it.values().union(val, ks);
+            kws.insert(k, merged);
+        }
+        return it.apply(a.p(0), &[], Some(pos_star), &kws, kwstar, site);
+    }
+    it.apply(a.p(0), &[], Some(pos_star), &a.kws, kwstar, site)
 }
 
 /// Model `functools.cached_property(f)`: non-data descriptor calling `f(self)` on read.

@@ -5,7 +5,7 @@ The `itertools` functions that only filter or slice (`filterfalse`, `takewhile`,
 """
 from __future__ import annotations
 
-from ..model import EMPTY, Site, Vals
+from ..model import EMPTY, Alloc, Box, Site, Vals
 from .registry import Args, Host, call, stub
 
 
@@ -30,7 +30,7 @@ def _filter(it: Host, a: Args, site: Site) -> Vals:
 def _sorted(it: Host, a: Args, site: Site) -> Vals:
     """Model `sorted(xs, key=k)`: call `k` on the elements, then compare the keys with `__lt__`.
 
-    Without a key the elements themselves are compared. Return the elements.
+    Without a key the elements themselves are compared. Return the elements plus a new list `Box`.
     """
     elems = a.get(0)
     key = a.kw("key")
@@ -39,7 +39,7 @@ def _sorted(it: Host, a: Args, site: Site) -> Vals:
         it.invoke_dunder(keys, "__lt__", [keys], site)
     else:
         it.invoke_dunder(elems, "__lt__", [elems], site)
-    return elems
+    return elems | frozenset([Box("list", Alloc.of(site))])
 
 
 @stub("min", "max")
@@ -130,7 +130,10 @@ def _iter(it: Host, a: Args, site: Site) -> Vals:
         return call(it, a.pos[0], [], site)
     v = a.get(0)
     found, out = it.invoke_dunder(v, "__iter__", [], site)
-    return out if found else v
+    res = out if found else v
+    if a.star is not None:  # `iter(*pair)` may pass (callable, sentinel)
+        res |= call(it, v, [], site)
+    return res
 
 
 @stub("aiter")

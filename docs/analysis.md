@@ -95,7 +95,7 @@ takes the rest, so the contexts can differ. The function-level graph does not.
 |---|---|---|
 | contexts per function (`max_contexts`, `--max-contexts`) | 16 | further calls go to one widened node `f[*]` (`Ctx(merged=True)`), whose entry state is the union of all calls that reach it (`State.entry`); `0` makes the analysis context-insensitive |
 | closure parent depth (`analysis.MAX_DEPTH`) | 3 | the closure forgets its defining node (`parent=None`), and its free variables are read from the union over every context of the enclosing function |
-| arguments bound in a partial (`registry.MAX_PARTIAL_ARGS`) | 4 | the partial is widened to `<partial*>`, which passes every bound argument via `*` |
+| arguments bound in a partial (`registry.MAX_PARTIAL_ARGS`) | 4 | the partial is widened to `<partial*>`, passing positional arguments via `*` and widened keyword arguments via `**` (preserving exact `bound_kw` when only positional arguments widened) |
 | token nesting inside partial, property, classmethod, staticmethod and stub wrapper arguments (`registry.MAX_PARTIAL_DEPTH`) | 3 | tokens at or past the depth bound are widened into a depth-0 allocation-site heap `Box` (`State.heap`), expanded back via `State.deref` when invoked or read; cyclic wrapper dispatch in `Interp.apply` widens positional arguments into `*args` once and stops |
 
 ## 5. Names and scopes
@@ -104,13 +104,16 @@ takes the rest, so the contexts can differ. The function-level graph does not.
 imports, catches or binds in a pattern, minus names declared `global` or `nonlocal`.
 `Interp.lookup` then resolves a name in this order:
 
-1. inside a class body: the class namespace being built;
-2. a local of the current function: the current environment;
-3. the lexical parents (`FuncInfo.parent`; class bodies are skipped). The first function that
+1. inside a class body: the class namespace being built (respecting any `global` or `nonlocal`
+   declarations in that class body);
+2. a name declared `global` in the current function: the enclosing module's globals (falling
+   back to `stubs.BUILTIN_NAMES`);
+3. a local of the current function: the current environment;
+4. the lexical parents (`FuncInfo.parent`; class bodies are skipped). The first function that
    owns the name answers, with the environment of its node on the `ctx.parent` chain, or with
    the union over all of its nodes when the parent is unknown;
-4. a builtin that has a stub (`stubs.BUILTIN_NAMES`) and that nothing shadows;
-5. otherwise the empty set.
+5. a builtin that has a stub (`stubs.BUILTIN_NAMES`) and that nothing shadows;
+6. otherwise the empty set.
 
 `global x` writes go to `State.extern[module]`, the body of the writer's own module, and
 `nonlocal x` writes to `State.extern[owner]`. In flow mode, every node also records the

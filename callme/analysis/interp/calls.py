@@ -93,7 +93,7 @@ class CallLayer(ModuleLayer, ABC):
                 put(n, star)
             if sig.vararg:
                 put(sig.vararg, star)
-        names = set(sig.pos) | set(sig.kwonly)
+        names = set(sig.pos[sig.posonly:]) | set(sig.kwonly)
         for k, v in kws.items():
             if k in names:
                 if k in assigned:
@@ -109,7 +109,10 @@ class CallLayer(ModuleLayer, ABC):
                 put(n, kwstar)
             if sig.kwarg:
                 put(sig.kwarg, kwstar)
-        if any(n not in assigned for n in sig.required) and not (star is not None or kwstar is not None):
+        missing_posonly = any(n not in assigned for n in sig.pos[:sig.posonly] if n in sig.required)
+        if (missing_posonly and star is None) or (
+                any(n not in assigned for n in sig.required)
+                and star is None and kwstar is None):
             return None  # missing required argument
         for n, d in sig.defaults:
             if n not in assigned and not isinstance(d, ast.Constant):
@@ -256,7 +259,14 @@ class CallLayer(ModuleLayer, ABC):
                 if params is None:
                     continue
                 if self.readonly:
-                    target = Node(tok.func, Ctx(params, tok.parent))
+                    exact = Node(tok.func, Ctx(params, tok.parent))
+                    self.state.read(("contexts", tok.func))
+                    group = self.state.by_func.get(tok.func, ())
+                    if exact in group:
+                        target = exact
+                    else:
+                        merged = Node(tok.func, Ctx((), None, True))
+                        target = merged if merged in group else exact
                 else:
                     target = self.state.resolve(tok.func, params, tok.parent)
                     self.calls.append((site, target))

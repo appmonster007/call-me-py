@@ -134,6 +134,8 @@ struct ModuleWalk<'b> {
     name: &'b str,
     /// the functions of this module, module body first
     own: Vec<FuncId>,
+    /// names declared `global` inside class bodies of this module
+    own_class_globals: NameSet,
 }
 
 impl ModuleWalk<'_> {
@@ -222,12 +224,16 @@ impl ModuleWalk<'_> {
                     c.pos.col,
                     self.name,
                 );
+                let (c_glob, c_nonloc) = scope_decls(c.body.iter().map(NodeRef::Stmt));
+                self.own_class_globals.extend(c_glob.iter().copied());
                 self.b.classes.push(ClassInfo {
                     id: cid,
                     sym,
                     node: c.clone(),
                     parent,
                     known_attrs: class_known_attrs(&c.body),
+                    globals: c_glob,
+                    nonlocals: c_nonloc,
                 });
                 self.b.class_by_node.insert(c.key, cid);
                 for n in outer_parts(node) {
@@ -265,7 +271,14 @@ impl ProgramBuilder {
     /// Register namespace package `name`, which has no source of its own, and return its index.
     pub fn add_namespace(&mut self, name: Name) -> usize {
         let i = self.module_infos.len();
-        self.module_infos.push(ModuleInfo { name, file: None, func: None, package: true, exports: NameSet::default() });
+        self.module_infos.push(ModuleInfo {
+            name,
+            file: None,
+            func: None,
+            package: true,
+            exports: NameSet::default(),
+            star_externals: NameSet::default(),
+        });
         self.modules.insert(name, i);
         i
     }
@@ -297,14 +310,22 @@ impl ProgramBuilder {
             must_writes: NameSet::default(),
         });
         self.by_node.insert(tree.key, mod_id);
-        let mut w = ModuleWalk { b: self, filename, name: &name, own: vec![mod_id] };
+        let mut w = ModuleWalk {
+            b: self,
+            filename,
+            name: &name,
+            own: vec![mod_id],
+            own_class_globals: NameSet::default(),
+        };
         for s in &tree.body {
             w.walk(NodeRef::Stmt(s), "", mod_id, None);
         }
         let own = w.own;
+        let own_class_globals = w.own_class_globals;
         // `global x` makes x a module variable even if the module itself never assigns it
         let globals: Vec<Name> = own.iter().flat_map(|f| self.funcs[f.index()].globals.iter().copied()).collect();
         self.funcs[mod_id.index()].locals.extend(globals);
+        self.funcs[mod_id.index()].locals.extend(own_class_globals);
         let i = self.module_infos.len();
         self.module_infos.push(ModuleInfo {
             name,
@@ -312,6 +333,7 @@ impl ProgramBuilder {
             func: Some(mod_id),
             package,
             exports: NameSet::default(),
+            star_externals: NameSet::default(),
         });
         self.modules.insert(name, i);
         self.sources.insert(filename.to_owned(), source.to_owned());
@@ -322,11 +344,13 @@ impl ProgramBuilder {
     ///
     /// A star import makes the exported names module-level locals of the importer, so that
     /// `bind` and `lookup` see them. Star imports of star imports are followed until nothing
-    /// is added. Names from modules outside the program stay unknown.
+    /// is added. External (non-program) star imports are recorded on `ModuleInfo.star_externals`
+    /// and propagated transitively so the interpreter can re-export stub module names.
     pub fn link_star_imports(&mut self) {
         let mut bodies: IndexMap<Name, FuncId, FxBuildHasher> = IndexMap::default();
         let mut literal: FxHashMap<Name, Option<NameSet>> = FxHashMap::default();
         let mut stars: IndexMap<Name, Vec<Name>, FxBuildHasher> = IndexMap::default();
+        let mut ext_stars: IndexMap<Name, NameSet, FxBuildHasher> = IndexMap::default();
         for (&name, &i) in &self.modules {
             let info = &self.module_infos[i];
             let (Some(tree), Some(func)) = (self.tree(info), info.func) else {
@@ -335,16 +359,24 @@ impl ProgramBuilder {
             bodies.insert(name, func);
             literal.insert(name, module_all(&tree.body));
             let mut bases = Vec::new();
+            let mut exts = NameSet::default();
             for n in walk_scope(tree.body.iter().map(NodeRef::Stmt)) {
                 if let NodeRef::Stmt(Stmt::ImportFrom(f)) = n
                     && f.names.iter().any(|a| &*a.name == "*")
-                    && let Some(base) = absolute_module(info, f.level, f.module)
-                    && self.modules.contains_key(&base)
                 {
-                    bases.push(base);
+                    if let Some(base) = absolute_module(info, f.level, f.module)
+                        && self.modules.contains_key(&base)
+                    {
+                        bases.push(base);
+                    } else if f.level == 0
+                        && let Some(m) = f.module
+                    {
+                        exts.insert(m);
+                    }
                 }
             }
             stars.insert(name, bases);
+            ext_stars.insert(name, exts);
         }
         let exports = |b: &ProgramBuilder, name: Name| -> NameSet {
             let Some(&func) = bodies.get(&name) else {
@@ -358,8 +390,8 @@ impl ProgramBuilder {
         let mut changed = true;
         while changed {
             changed = false;
-            for (name, bases) in &stars {
-                let body = bodies[name];
+            for (&name, bases) in &stars {
+                let body = bodies[&name];
                 let mut new = NameSet::default();
                 for &b in bases {
                     new.extend(exports(self, b));
@@ -370,12 +402,31 @@ impl ProgramBuilder {
                     self.funcs[body.index()].locals.extend(new);
                     changed = true;
                 }
+                let mut new_ext = NameSet::default();
+                for &b in bases {
+                    if literal.get(&b).is_none_or(Option::is_none)
+                        && let Some(es) = ext_stars.get(&b)
+                    {
+                        new_ext.extend(es.iter().copied());
+                    }
+                }
+                let cur = ext_stars.entry(name).or_default();
+                let before = cur.len();
+                cur.extend(new_ext);
+                if cur.len() > before {
+                    changed = true;
+                }
             }
         }
         let names: Vec<(Name, usize)> = self.modules.iter().map(|(n, i)| (*n, *i)).collect();
         for (name, i) in names {
             let e = exports(self, name);
             self.module_infos[i].exports = e;
+            self.module_infos[i].star_externals = if literal.get(&name).is_some_and(Option::is_some) {
+                NameSet::default()
+            } else {
+                ext_stars.get(&name).cloned().unwrap_or_default()
+            };
         }
     }
 

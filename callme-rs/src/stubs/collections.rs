@@ -19,6 +19,8 @@ pub fn register(r: &mut Registry) {
     r.add(&["collections.namedtuple"], namedtuple);
     r.add(&["<namedtuple_cls>"], call_namedtuple);
     r.add(&["<namedtuple_cls>._make"], namedtuple_make);
+    r.add(&["<namedtuple>._replace"], namedtuple_replace);
+    r.add(&["<namedtuple>._asdict"], namedtuple_asdict);
 }
 
 /// Return `vals` plus a new container token of `kind` allocated at `site`.
@@ -31,7 +33,8 @@ fn with_box(it: &mut dyn Host, vals: Vals, kind: Name, site: Site) -> Vals {
 /// Model `collections.defaultdict(default_factory=None, ...)`: dict box plus factory hook.
 fn defaultdict(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let b = it.values().tok(Token::Box { kind: name!("dict"), alloc: Alloc::of(&site) });
-    let factory = if a.pos.is_empty() { EMPTY } else { shallow(it, a.pos[0], site) };
+    let raw_factory = a.pos.first().copied().or(a.star).unwrap_or(EMPTY);
+    let factory = shallow(it, raw_factory, site);
     let rest = a.rest(it.values(), 1);
     let iterated = it.iterate(rest, site, false);
     let v = it.values();
@@ -65,7 +68,7 @@ fn defaultdict_factory(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 
 /// Model `collections.deque(iterable=(), maxlen=None)`: elements plus a mutable deque box.
 fn deque(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
-    let x = a.get(it.values(), 0, None);
+    let x = a.get(it.values(), 0, Some(name!("iterable")));
     let elems = it.iterate(x, site, false);
     with_box(it, elems, name!("deque"), site)
 }
@@ -90,18 +93,47 @@ fn chainmap(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     with_box(it, maps, name!("dict"), site)
 }
 
-/// Model `collections.namedtuple(...)`: return a tuple-like constructor token.
-fn namedtuple(it: &mut dyn Host, _a: &Args, _site: Site) -> Vals {
-    builtin_val(it.values(), name!("<namedtuple_cls>"), Vec::new())
+/// Model `collections.namedtuple(..., defaults=...)`: return a namedtuple constructor token.
+fn namedtuple(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let d = a.kw(it.values(), name!("defaults"));
+    let defaults = shallow(it, d, site);
+    builtin_val(it.values(), name!("<namedtuple_cls>"), vec![defaults])
 }
 
-/// Model instantiating a `namedtuple` class: collapse its field values like a tuple.
-fn call_namedtuple(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    a.all(it.values())
+/// Model instantiating a `namedtuple` class: return field values plus a `<namedtuple>` token.
+fn call_namedtuple(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let elems = a.all(it.values());
+    let s = shallow(it, elems, site);
+    let v = it.values();
+    let tok = builtin(v, name!("<namedtuple>"), vec![s], Vec::new());
+    v.add(elems, tok)
 }
 
-/// Model `NT._make(iterable)`: return the iterable's elements like a tuple.
+/// Model `NT._make(iterable)`: return the iterable's elements plus a `<namedtuple>` token.
 fn namedtuple_make(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
-    let x = a.get(it.values(), 0, None);
-    it.iterate(x, site, false)
+    let x = a.get(it.values(), 1, None);
+    let elems = it.iterate(x, site, false);
+    let s = shallow(it, elems, site);
+    let v = it.values();
+    let tok = builtin(v, name!("<namedtuple>"), vec![s], Vec::new());
+    v.add(elems, tok)
+}
+
+/// Model `nt._replace(**kw)`: join updated field values into a new `<namedtuple>` token.
+fn namedtuple_replace(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let elems = {
+        let v = it.values();
+        let kv = v.union_all(a.kws.values().copied());
+        let u1 = v.union(a.p(0), kv);
+        v.union(u1, a.kwstar.unwrap_or(EMPTY))
+    };
+    let s = shallow(it, elems, site);
+    let v = it.values();
+    let tok = builtin(v, name!("<namedtuple>"), vec![s], Vec::new());
+    v.add(elems, tok)
+}
+
+/// Model `nt._asdict()`: return the namedtuple's field values plus a mutable dict box.
+fn namedtuple_asdict(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    with_box(it, a.p(0), name!("dict"), site)
 }

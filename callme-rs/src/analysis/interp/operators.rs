@@ -1,7 +1,7 @@
 //! Layer 6 of the interpreter: operators. The dunders behind binary and unary operators,
 //! comparisons, subscripts, f-string fields and augmented assignment.
 
-use crate::model::{EMPTY, SiteKind, TokId, Token, Vals};
+use crate::model::{Alloc, EMPTY, SiteKind, TokId, Token, Vals};
 use crate::name;
 use crate::stubs::{Kws, STUBS};
 use crate::syntax::Name;
@@ -51,6 +51,17 @@ fn cmp_dunders(op: CmpOp) -> Option<(Name, Name)> {
         CmpOp::Gt => Some((name!("__gt__"), name!("__lt__"))),
         CmpOp::GtE => Some((name!("__ge__"), name!("__le__"))),
         CmpOp::Is | CmpOp::IsNot | CmpOp::In | CmpOp::NotIn => None,
+    }
+}
+
+/// Return the container box kinds and whether the right operand contributes elements for `op`.
+fn container_binop(op: Operator) -> Option<(&'static [&'static str], bool)> {
+    match op {
+        Operator::Add | Operator::Mult => Some((&["list", "deque"], true)),
+        Operator::BitOr => Some((&["set", "dict"], true)),
+        Operator::BitXor | Operator::BitAnd => Some((&["set"], true)),
+        Operator::Sub => Some((&["set"], false)),
+        _ => None,
     }
 }
 
@@ -104,17 +115,74 @@ impl Interp<'_> {
         self.subscript_load(val, slc, outer)
     }
 
-    /// Evaluate `a op b` by calling `a.__op__(b)`, or `b.__rop__(a)` if `a` does not have it.
+    /// Evaluate `a op b` via dunders and built-in container binary operators.
+    ///
+    /// Calls `a.__op__(b)`, or `b.__rop__(a)` when `a` does not define it. For container
+    /// operators (`+`, `*`, `|`, `^`, `&`, `-`), combines the operand elements and allocates a
+    /// fresh container `Box` when either operand holds a matching mutable container.
     pub fn e_binop(&mut self, outer: &Expr, e: &BinOp) -> Vals {
         let left = self.eval(&e.left);
         let right = self.eval(&e.right);
         let (op, rop, _) = binop_dunders(e.op);
         let site = self.site(outer, SiteKind::Op);
-        let (found, out) = self.invoke_dunder(left, op, &[right], site);
-        if found {
-            return out;
+        let (mut found, mut out) = self.invoke_dunder(left, op, &[right], site);
+        if !found {
+            let (rf, rout) = self.invoke_dunder(right, rop, &[left], site);
+            found = rf;
+            out = rout;
         }
-        self.invoke_dunder(right, rop, &[left], site).1
+        if let Some((kinds, include_right)) = container_binop(e.op)
+            && (left != EMPTY || right != EMPTY)
+        {
+            let src = if include_right { self.u(left, right) } else { left };
+            let mut top_boxes: Vec<(TokId, Name)> = Vec::new();
+            for &t in self.toks(src).iter() {
+                if let Token::Box { kind, .. } = *self.state.values.get(t)
+                    && kinds.contains(&&*kind)
+                {
+                    top_boxes.push((t, kind));
+                }
+            }
+            if !top_boxes.is_empty() {
+                let dl = self.state.deref(left);
+                let elems = if include_right {
+                    let dr = self.state.deref(right);
+                    self.u(dl, dr)
+                } else {
+                    dl
+                };
+                let mut in_heap = EMPTY;
+                for &(b, _) in &top_boxes {
+                    if let Some(&stored) = self.state.heap.get(b) {
+                        in_heap = self.u(in_heap, stored);
+                    }
+                }
+                let strip: Vec<TokId> = top_boxes
+                    .iter()
+                    .map(|&(b, _)| b)
+                    .filter(|b| !self.state.values.slice(in_heap).contains(b))
+                    .collect();
+                let kept = self.state.values.filter(elems, |_, t| !strip.contains(&t));
+                let mut new_boxes: Vec<TokId> = Vec::new();
+                let alloc = Alloc::of(&site);
+                for &(_, kind) in &top_boxes {
+                    new_boxes.push(self.state.values.tok(Token::Box { kind, alloc }));
+                }
+                let nb = self.state.values.of(new_boxes);
+                let combined = self.u(kept, nb);
+                out = self.u(out, combined);
+            } else if !found {
+                let dl = self.state.deref(left);
+                let elems = if include_right {
+                    let dr = self.state.deref(right);
+                    self.u(dl, dr)
+                } else {
+                    dl
+                };
+                out = self.u(out, elems);
+            }
+        }
+        out
     }
 
     /// Evaluate `-a`, `+a`, `~a` or `not a` by calling the matching special method.

@@ -7,7 +7,7 @@ from typing import Final, override
 
 from ...frontend import make_site
 from ...model import EMPTY, Vals
-from ..state import mk_closure
+from ..state import join_envs, mk_closure
 from .attributes import AttributeLayer
 
 
@@ -67,6 +67,8 @@ class ExprLayer(AttributeLayer):
         for a in e.args:
             if isinstance(a, ast.Starred):
                 star = (star or EMPTY) | self.state.deref(self.eval(a.value))
+            elif star is not None:
+                star |= self.eval(a)
             else:
                 pos.append(self.eval(a))
         for k in e.keywords:
@@ -104,7 +106,7 @@ class ExprLayer(AttributeLayer):
                      | kws.get("default", EMPTY) | (star or EMPTY) | (kwstar or EMPTY))
             self.store(target, recv, added)
             return d(recv) | added
-        elif method == "update":
+        elif method in ("update", "symmetric_difference_update"):
             added = d((pos[0] if pos else EMPTY) | (star or EMPTY) | (kwstar or EMPTY))
             for v in kws.values():
                 added |= v
@@ -192,34 +194,6 @@ class ExprLayer(AttributeLayer):
 
     e_YieldFrom: Final = e_Yield
 
-    def _comp(self, gens: list[ast.comprehension]) -> dict[str, Vals | None]:
-        """Bind the targets of a comprehension's generators to the elements of their iterables.
-
-        Return the targets' values from the enclosing scope, so that `_end_comp` can restore
-        them in flow mode. The `if` conditions are evaluated for their calls.
-        """
-        saved: dict[str, Vals | None] = {}
-        if self.flow:
-            for g in gens:
-                for n in ast.walk(g.target):
-                    if isinstance(n, ast.Name):
-                        saved.setdefault(n.id, self.env.get(n.id))
-        for i, g in enumerate(gens):
-            if i > 0:
-                self._weak_depth += 1
-            try:
-                self.assign(g.target, self._iter_expr(g.iter, is_async=bool(g.is_async)))
-                self._weak_depth += 1
-                try:
-                    for c in g.ifs:
-                        self.eval(c)
-                finally:
-                    self._weak_depth -= 1
-            finally:
-                if i > 0:
-                    self._weak_depth -= 1
-        return saved
-
     def _end_comp(self, saved: dict[str, Vals | None]) -> None:
         """Restore the variables a comprehension rebound, since its targets have their own scope."""
         for name, vals in saved.items():
@@ -228,16 +202,55 @@ class ExprLayer(AttributeLayer):
             else:
                 self.env[name] = vals
 
+    def _run_comp(self, gens: list[ast.comprehension], body: Callable[[], Vals]) -> Vals:
+        """Run comprehension generators and `body`, iterating to a local fixpoint in flow mode.
+
+        The outermost iterable runs once before the loop; target bindings, `if` filters, inner
+        generators and `body` repeat while the enclosing environment grows (e.g. via `:=` or
+        side-effecting calls), then comprehension targets are restored to their prior bindings.
+        """
+        first_elems = self._iter_expr(gens[0].iter, is_async=bool(gens[0].is_async))
+        if not self.flow:
+            self.assign(gens[0].target, first_elems)
+            for c in gens[0].ifs:
+                self.eval(c)
+            for g in gens[1:]:
+                self.assign(g.target, self._iter_expr(g.iter, is_async=bool(g.is_async)))
+                for c in g.ifs:
+                    self.eval(c)
+            return body()
+        saved: dict[str, Vals | None] = {}
+        for g in gens:
+            for n in ast.walk(g.target):
+                if isinstance(n, ast.Name):
+                    saved.setdefault(n.id, self.env.get(n.id))
+        out = EMPTY
+        head = dict(self.env)
+        while True:
+            self.env = dict(head)
+            self._weak_depth += 1
+            try:
+                self.assign(gens[0].target, first_elems)
+                for c in gens[0].ifs:
+                    self.eval(c)
+                for g in gens[1:]:
+                    self.assign(g.target, self._iter_expr(g.iter, is_async=bool(g.is_async)))
+                    for c in g.ifs:
+                        self.eval(c)
+                out |= body()
+            finally:
+                self._weak_depth -= 1
+            self._end_comp(saved)
+            grown = join_envs([head, self.env])
+            if grown == head:
+                break
+            head = grown
+        self.env = head
+        return out
+
     def e_GeneratorExp(self, e: ast.ListComp | ast.SetComp | ast.GeneratorExp) -> Vals:
         """Evaluate a generator expression, or a list or set comprehension's body: its elements."""
-        saved = self._comp(e.generators)
-        self._weak_depth += 1
-        try:
-            out = self.eval(e.elt)
-        finally:
-            self._weak_depth -= 1
-        self._end_comp(saved)
-        return out
+        return self._run_comp(e.generators, lambda: self.eval(e.elt))
 
     def e_ListComp(self, e: ast.ListComp) -> Vals:
         """Evaluate a list comprehension: its elements plus a new list `Box`."""
@@ -249,12 +262,9 @@ class ExprLayer(AttributeLayer):
 
     def e_DictComp(self, e: ast.DictComp) -> Vals:
         """Evaluate a dict comprehension: its values plus a new dict `Box`."""
-        saved = self._comp(e.generators)
-        self._weak_depth += 1
-        try:
+        def body() -> Vals:
+            """Evaluate the key for its calls and return the value's tokens."""
             self.eval(e.key)
-            out = self.eval(e.value)
-        finally:
-            self._weak_depth -= 1
-        self._end_comp(saved)
-        return out | self.new_box("dict", e)
+            return self.eval(e.value)
+
+        return self._run_comp(e.generators, body) | self.new_box("dict", e)

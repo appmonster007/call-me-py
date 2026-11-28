@@ -4,7 +4,7 @@ from __future__ import annotations
 import ast
 
 from ...frontend import make_site
-from ...model import EMPTY, Builtin, Instance, Token, Vals
+from ...model import EMPTY, Alloc, Box, Builtin, Instance, Token, Vals
 from ...stubs import STUBS
 from .expressions import ExprLayer
 
@@ -36,6 +36,16 @@ CMP_DUNDERS: dict[type[ast.cmpop], tuple[str, str]] = {
     ast.LtE: ("__le__", "__ge__"),
     ast.Gt: ("__gt__", "__lt__"),
     ast.GtE: ("__ge__", "__le__"),
+}
+
+
+_CONTAINER_BINOPS: dict[type[ast.operator], tuple[frozenset[str], bool]] = {
+    ast.Add: (frozenset({"list", "deque"}), True),
+    ast.Mult: (frozenset({"list", "deque"}), True),
+    ast.BitOr: (frozenset({"set", "dict"}), True),
+    ast.BitXor: (frozenset({"set"}), True),
+    ast.BitAnd: (frozenset({"set"}), True),
+    ast.Sub: (frozenset({"set"}), False),
 }
 
 
@@ -83,7 +93,12 @@ class OperatorLayer(ExprLayer):
         return self._subscript_load(val, slc, e)
 
     def e_BinOp(self, e: ast.BinOp) -> Vals:
-        """Evaluate `a op b` by calling `a.__op__(b)`, or `b.__rop__(a)` if `a` does not have it."""
+        """Evaluate `a op b` via dunders and built-in container binary operators.
+
+        Calls `a.__op__(b)`, or `b.__rop__(a)` when `a` does not define it. For container
+        operators (`+`, `*`, `|`, `^`, `&`, `-`), combines the operand elements and allocates a
+        fresh container `Box` when either operand holds a matching mutable container.
+        """
         left = self.eval(e.left)
         right = self.eval(e.right)
         spec = BINOP_DUNDERS.get(type(e.op))
@@ -92,7 +107,21 @@ class OperatorLayer(ExprLayer):
         site = make_site(self.info.id, e, "op")
         found, out = self.invoke_dunder(left, spec[0], [right], site)
         if not found:
-            _, out = self.invoke_dunder(right, spec[1], [left], site)
+            found, out = self.invoke_dunder(right, spec[1], [left], site)
+        c_spec = _CONTAINER_BINOPS.get(type(e.op))
+        if c_spec is not None and (left or right):
+            kinds, include_right = c_spec
+            src = (left | right) if include_right else left
+            top_boxes = {t for t in src if isinstance(t, Box) and t.kind in kinds}
+            if top_boxes:
+                elems = (self.state.deref(left)
+                         | (self.state.deref(right) if include_right else EMPTY))
+                in_heap = {t for b in top_boxes for t in self.state.heap.get(b, EMPTY)}
+                new_boxes = frozenset(Box(b.kind, Alloc.of(site)) for b in top_boxes)
+                out |= (elems - (top_boxes - in_heap)) | new_boxes
+            elif not found:
+                out |= (self.state.deref(left)
+                        | (self.state.deref(right) if include_right else EMPTY))
         return out
 
     def e_UnaryOp(self, e: ast.UnaryOp) -> Vals:

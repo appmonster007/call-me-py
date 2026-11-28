@@ -232,9 +232,13 @@ pub fn bind_attr(v: &mut Values, tok: TokId, owner_cls: ClassId, receiver: TokId
                 let mut b = vec![bound[0], recv];
                 b.extend(&bound[1..]);
                 v.tok(Token::Builtin { name: name!("<partial>"), bound: Arc::from(b), bound_kw })
-            } else if name == name!("<partialmethod*>") && bound.len() >= 2 {
+            } else if name == name!("<partialmethod*>") && bound.len() >= 3 {
                 let rest = v.union(recv, bound[1]);
-                v.tok(Token::Builtin { name: name!("<partial*>"), bound: Arc::from(vec![bound[0], rest]), bound_kw })
+                v.tok(Token::Builtin {
+                    name: name!("<partial*>"),
+                    bound: Arc::from(vec![bound[0], rest, bound[2]]),
+                    bound_kw,
+                })
             } else if name == name!("<singledispatchmethod>") {
                 let inner =
                     v.tok(Token::Builtin { name: name!("<singledispatch>"), bound, bound_kw: Arc::from(Vec::new()) });

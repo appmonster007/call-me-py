@@ -158,6 +158,7 @@ def _smoke() -> list[Path]:
     return sorted(EXAMPLES.glob("*.py")) + sorted(mains)
 
 
+@pytest.mark.family("examples")
 @pytest.mark.parametrize("path", _smoke(), ids=lambda p: str(p.relative_to(EXAMPLES)))
 def test_example_runs(path: Path) -> None:
     analyze_file(path)

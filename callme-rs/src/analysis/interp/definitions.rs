@@ -32,20 +32,20 @@ impl Interp<'_> {
         EMPTY
     }
 
-    /// Run a def: evaluate its defaults, create its closure, apply its decorators, bind it.
+    /// Run a def: evaluate decorators top-down, then defaults, apply decorators, bind it.
     ///
-    /// Decorators are applied from the bottom one up, each at its own decorator site. A
-    /// decorator that remains unresolved after the fixpoint converges is assumed to be the
-    /// identity, so the function keeps its own value (`apply_decorator`).
+    /// Decorators are evaluated top-down and applied from the bottom one up, each at its own
+    /// decorator site. A decorator that remains unresolved after the fixpoint converges is
+    /// assumed to be the identity, so the function keeps its own value (`apply_decorator`).
     pub fn s_function_def(&mut self, s: &FunctionDef) {
         let fid = self.prog.by_node[&s.key];
+        let decs: Vec<Vals> = s.decorator_list.iter().map(|d| self.eval(d)).collect();
         for d in s.args.defaults.iter().chain(s.args.kw_defaults.iter().flatten()) {
             self.eval(d);
         }
         let c = mk_closure(&mut self.state.values, fid, self.node);
         let mut vals = self.single(c);
-        for dec in s.decorator_list.iter().rev() {
-            let callee = self.eval(dec);
+        for (dec, callee) in s.decorator_list.iter().zip(decs).rev() {
             vals = self.apply_decorator(dec, callee, vals);
         }
         self.bind(s.name, vals, false);

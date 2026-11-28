@@ -28,6 +28,7 @@ class Sig:
     defaults  (parameter, default expression) pairs; the expressions are evaluated where the
               function is defined
     required  parameters without a default
+    posonly   number of leading entries of `pos` that are positional-only (before `/`)
     """
 
     pos: tuple[str, ...]
@@ -36,6 +37,7 @@ class Sig:
     kwarg: str | None
     defaults: tuple[tuple[str, ast.expr], ...]
     required: tuple[str, ...]
+    posonly: int = 0
 
 
 @dataclass(eq=False)
@@ -75,6 +77,8 @@ class ClassInfo:
     parent       function (or module body) whose code runs the class statement
     body         statements of the class body
     known_attrs  names annotated in the class body or assigned as `self.<name>` in its methods
+    globals      names declared `global` in the class body
+    nonlocals    names declared `nonlocal` in the class body
     """
 
     id: ClassId
@@ -82,18 +86,22 @@ class ClassInfo:
     parent: FuncId  # lexical enclosing function (or module)
     body: tuple[ast.stmt, ...]
     known_attrs: frozenset[str] = frozenset()  # statically declared / self-assigned attrs
+    globals: frozenset[str] = frozenset()  # names declared `global` in the class body
+    nonlocals: frozenset[str] = frozenset()  # names declared `nonlocal` in the class body
 
 
 @dataclass(eq=False)
 class ModuleInfo:
     """One module of the program: a source file, or a namespace package that has none.
 
-    name     dotted module name, e.g. "pkg.util"
-    file     source path, or None for a namespace package (a directory without `__init__.py`)
-    func     id of the module body, or None for a namespace package
-    package  True for a package; relative imports in its `__init__` resolve against itself
-    exports  names that `from <name> import *` binds: the literal `__all__` when there is
-             one, otherwise every module-level name that does not start with "_"
+    name            dotted module name, e.g. "pkg.util"
+    file            source path, or None for a namespace package (a directory without `__init__.py`)
+    func            id of the module body, or None for a namespace package
+    package         True for a package; relative imports in its `__init__` resolve against itself
+    exports         names that `from <name> import *` binds: the literal `__all__` when there is
+                    one, otherwise every module-level name that does not start with "_"
+    star_externals  external (non-program) modules whose `*` exports are re-exported by this
+                    module (directly or transitively, when no literal `__all__` restricts them)
     """
 
     name: str
@@ -101,6 +109,7 @@ class ModuleInfo:
     func: FuncId | None
     package: bool
     exports: frozenset[str] = frozenset()
+    star_externals: frozenset[str] = frozenset()
 
 
 @dataclass(eq=False)

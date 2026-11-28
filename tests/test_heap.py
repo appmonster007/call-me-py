@@ -308,6 +308,124 @@ def test_displays_unpacking_comprehensions_and_chained_assign() -> None:
     assert {("<module>", "kfn"), ("<module>", "vfn")} <= cg.function_edges()
 
 
+def test_container_binops_methods_sorted_box_and_unbound_mutators() -> None:
+    """Container binary ops, set/dict methods, `sorted` list box and unbound container mutators."""
+    import warnings
+    from callme.analysis import solve
+    from callme.frontend import build_program
+
+    src = textwrap.dedent("""\
+        import collections
+
+        def f_add_l(): pass
+        def f_add_r(): pass
+        def f_add_mut(): pass
+        def f_tup_l(): pass
+        def f_tup_r(): pass
+        def f_mul(): pass
+        def f_or_l(): pass
+        def f_or_r(): pass
+        def f_dor_l(): pass
+        def f_dor_r(): pass
+        def f_sub(): pass
+        def f_sub_drop(): pass
+        def f_union(): pass
+        def f_symdiff(): pass
+        def f_fromkeys(): pass
+        def f_pop_star(): pass
+        def f_sorted_a(): pass
+        def f_sorted_b(): pass
+        def f_unb_append(): pass
+        def f_unb_extend(): pass
+        def f_unb_insert(): pass
+        def f_unb_set_add(): pass
+        def f_unb_dict_upd(): pass
+        def f_unb_dq(): pass
+
+        xs = [f_add_l]
+        zs = xs + [f_add_r]
+        zs.append(f_add_mut)
+        xs[0]()
+        zs[0]()
+
+        t = (f_tup_l,) + (f_tup_r,)
+        t[0]()
+
+        m = [f_mul] * 2
+        m[0]()
+
+        for h_or in ({f_or_l} | {f_or_r}):
+            h_or()
+        for h_dor in ({"a": f_dor_l} | {"b": f_dor_r}).values():
+            h_dor()
+        for h_sub in ({f_sub} - {f_sub_drop}):
+            h_sub()
+
+        for h_un in {f_or_l}.union([f_union]):
+            h_un()
+        s_mut = set()
+        s_mut.symmetric_difference_update([f_symdiff])
+        for h_sd in s_mut:
+            h_sd()
+
+        fk = dict.fromkeys(["k"], f_fromkeys)
+        fk["k"]()
+
+        d_pop = {}
+        pop_args = ("k", f_pop_star)
+        d_pop.pop(*pop_args)()
+
+        def add_sorted(lst):
+            lst.append(f_sorted_b)
+        ys = sorted((f_sorted_a,))
+        add_sorted(ys)
+        ys[0]()
+
+        u_list = []
+        list.append(u_list, f_unb_append)
+        list.extend(u_list, [f_unb_extend])
+        list.insert(u_list, 0, f_unb_insert)
+        u_list[0]()
+
+        u_set = set()
+        set.add(u_set, f_unb_set_add)
+        for h_us in u_set:
+            h_us()
+
+        u_dict = {}
+        dict.update(u_dict, k=f_unb_dict_upd)
+        u_dict["k"]()
+
+        u_dq = collections.deque()
+        collections.deque.append(u_dq, f_unb_dq)
+        u_dq[0]()
+    """)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        prog = build_program(src, "t.py")
+        s_rounds = solve(prog)
+        s_wl = solve(prog, solver="worklist")
+        assert s_wl.same_result(s_rounds)
+        assert solve(prog, s_rounds).same_result(s_rounds)
+
+    assert at(src, "xs[0]()") == {"f_add_l"}  # mutating zs did not mutate xs
+    assert at(src, "zs[0]()") == {"f_add_l", "f_add_r", "f_add_mut"}
+    assert at(src, "t[0]()") == {"f_tup_l", "f_tup_r"}
+    assert at(src, "m[0]()") == {"f_mul"}
+    assert at(src, "h_or()") == {"f_or_l", "f_or_r"}
+    assert at(src, "h_dor()") == {"f_dor_l", "f_dor_r"}
+    assert at(src, "h_sub()") == {"f_sub"}
+    assert at(src, "h_un()") == {"f_or_l", "f_union"}
+    assert at(src, "h_sd()") == {"f_symdiff"}
+    assert at(src, "fk['k']()") == {"f_fromkeys"}
+    assert at(src, "d_pop.pop(*pop_args)()") == {"f_pop_star"}
+    assert at(src, "ys[0]()") == {"f_sorted_a", "f_sorted_b"}
+    assert at(src, "u_list[0]()") == {"f_unb_append", "f_unb_extend", "f_unb_insert"}
+    assert at(src, "h_us()") == {"f_unb_set_add"}
+    assert at(src, "u_dict['k']()") == {"f_unb_dict_upd"}
+    assert at(src, "u_dq[0]()") == {"f_unb_dq"}
+
+
 def test_cyclic_box_deref_terminates() -> None:
     src = """
     def f(): pass

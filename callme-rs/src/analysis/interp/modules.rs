@@ -15,6 +15,24 @@ fn builtin(name: Name) -> Token {
     Token::Builtin { name, bound: Vec::new().into(), bound_kw: Vec::new().into() }
 }
 
+/// Return `(export_name, Builtin)` pairs for `from <module> import *` on a stub module.
+fn stub_star_names(module: Name) -> Vec<(Name, Token)> {
+    if &*module == "builtins" {
+        let mut names: Vec<Name> = BUILTIN_NAMES.iter().copied().collect();
+        names.sort();
+        return names.into_iter().map(|n| (n, builtin(n))).collect();
+    }
+    if STUB_MODULES.contains(&module) {
+        let prefix = format!("{module}.");
+        return STUBS
+            .names()
+            .filter(|f| f.starts_with(&prefix) && !f[prefix.len()..].contains('.'))
+            .map(|full| (Name::new(&full[prefix.len()..]), builtin(full)))
+            .collect();
+    }
+    Vec::new()
+}
+
 impl Interp<'_> {
     /// Run the body of program module `name` and of its parent packages, as an import does.
     ///
@@ -117,23 +135,38 @@ impl Interp<'_> {
             && let Some(info) = self.prog.module(base)
         {
             let exports = info.exports.clone();
+            let star_externals = info.star_externals.clone();
             self.run_module(base);
             for a in &s.names {
-                let star = &*a.name == "*";
-                let names: Vec<Name> = if star {
-                    let mut e: Vec<Name> = exports.iter().copied().collect();
-                    e.sort();
-                    e
+                if &*a.name == "*" {
+                    let mut names: Vec<Name> = exports.iter().copied().collect();
+                    names.sort();
+                    for n in names {
+                        let sub = Name::new(&format!("{base}.{n}"));
+                        if self.prog.module(sub).is_some() {
+                            self.run_module(sub);
+                        }
+                        let v = self.module_attr(base, n);
+                        self.bind(n, v, false);
+                    }
+                    let mut seen = exports.clone();
+                    let mut exts: Vec<Name> = star_externals.iter().copied().collect();
+                    exts.sort();
+                    for ext in exts {
+                        for (n, _) in stub_star_names(ext) {
+                            if seen.insert(n) {
+                                let v = self.module_attr(base, n);
+                                self.bind(n, v, false);
+                            }
+                        }
+                    }
                 } else {
-                    vec![a.name]
-                };
-                for n in names {
-                    let sub = Name::new(&format!("{base}.{n}"));
+                    let sub = Name::new(&format!("{base}.{}", a.name));
                     if self.prog.module(sub).is_some() {
                         self.run_module(sub);
                     }
-                    let v = self.module_attr(base, n);
-                    self.bind(if star { n } else { a.asname.unwrap_or(n) }, v, false);
+                    let v = self.module_attr(base, a.name);
+                    self.bind(a.asname.unwrap_or(a.name), v, false);
                 }
             }
             return;
@@ -146,19 +179,9 @@ impl Interp<'_> {
         }
         for a in &s.names {
             if &*a.name == "*" {
-                if &*module == "builtins" {
-                    for &n in BUILTIN_NAMES.iter() {
-                        let b = self.one(builtin(n));
-                        self.bind(n, b, false);
-                    }
-                } else {
-                    let prefix = format!("{module}.");
-                    let full_names: Vec<Name> =
-                        STUBS.names().filter(|f| f.starts_with(&prefix) && !f[prefix.len()..].contains('.')).collect();
-                    for full in full_names {
-                        let b = self.one(builtin(full));
-                        self.bind(Name::new(&full[prefix.len()..]), b, false);
-                    }
+                for (n, tok) in stub_star_names(module) {
+                    let b = self.one(tok);
+                    self.bind(n, b, false);
                 }
                 continue;
             }

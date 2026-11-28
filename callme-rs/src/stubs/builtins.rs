@@ -1,6 +1,6 @@
 //! Stubs for builtin functions that call back into the program or call special methods.
 
-use crate::model::{EMPTY, Site, Vals};
+use crate::model::{Alloc, EMPTY, Site, Token, Vals};
 use crate::name;
 
 use super::registry::{Args, Host, Registry, call};
@@ -65,12 +65,14 @@ fn compare_sorted(it: &mut dyn Host, elems: Vals, key: Vals, site: Site) {
 
 /// Model `sorted(xs, key=k)`: call `k` on the elements, then compare the keys with `__lt__`.
 ///
-/// Without a key the elements themselves are compared. Return the elements.
+/// Without a key the elements themselves are compared. Return the elements plus a new list `Box`.
 fn sorted(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let elems = a.get(it.values(), 0, None);
     let key = a.kw(it.values(), name!("key"));
     compare_sorted(it, elems, key, site);
-    elems
+    let v = it.values();
+    let b = v.tok(Token::Box { kind: name!("list"), alloc: Alloc::of(&site) });
+    v.add(elems, b)
 }
 
 /// Model `min` and `max`: call `key` on the elements and compare the keys with `__lt__`.
@@ -152,7 +154,13 @@ fn iter(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     }
     let v = a.get(it.values(), 0, None);
     let (found, out) = it.invoke_dunder(v, name!("__iter__"), &[], site);
-    if found { out } else { v }
+    let mut res = if found { out } else { v };
+    if a.star.is_some() {
+        // `iter(*pair)` may pass (callable, sentinel)
+        let called = call(it, v, &[], site, None);
+        res = it.values().union(res, called);
+    }
+    res
 }
 
 /// Model `aiter(x)`: return what `x.__aiter__` returns, or `x` itself for non-instances.

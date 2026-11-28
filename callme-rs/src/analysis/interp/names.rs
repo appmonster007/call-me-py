@@ -26,15 +26,91 @@ impl Interp<'_> {
         }
     }
 
+    /// Bind `name` to `vals` in the current function's (or module's) own environment.
+    fn bind_local(&mut self, name: Name, vals: Vals, weak: bool) {
+        if self.flow && !weak {
+            // strong update: this binding replaces the old one
+            if vals == EMPTY {
+                self.env.shift_remove(&name);
+            } else {
+                self.env.insert(name, vals);
+            }
+        } else if vals != EMPTY {
+            State::join_into(&mut self.state.values, &mut self.env, name, vals);
+        }
+        if self.flow && vals != EMPTY {
+            self.join_summary(name, vals);
+        }
+    }
+
+    /// Bind `name` to `vals` in the enclosing module's globals.
+    fn bind_global(&mut self, name: Name, vals: Vals, weak: bool) {
+        if self.info.kind == FuncKind::Module {
+            self.bind_local(name, vals, weak);
+        } else if vals != EMPTY && !self.readonly {
+            let owner = self.prog.module_body(&self.info.sym);
+            self.state.add_extern(owner, name, vals);
+            if self.flow
+                && let Some(n) = self.node
+            {
+                self.state.add_write(n, owner, name, vals);
+            }
+        }
+    }
+
+    /// Return the value of module global `name`, falling back to `BUILTIN_NAMES`.
+    fn lookup_global(&mut self, name: Name) -> Vals {
+        let val = if self.info.kind == FuncKind::Module {
+            match self.node {
+                None => self.state.union_env(self.info.id, name),
+                Some(_) => self.env.get(&name).copied().unwrap_or(EMPTY),
+            }
+        } else {
+            let mod_id = self.prog.module_body(&self.info.sym);
+            let mod_node = self.state.node_of(mod_id, &[], None, false);
+            self.state.read(DepKey::Env(mod_node));
+            self.state.envs.get(mod_node).and_then(|e| e.get(&name)).copied().unwrap_or(EMPTY)
+        };
+        if val != EMPTY {
+            return val;
+        }
+        if BUILTIN_NAMES.contains(&name) {
+            return self.one(Token::Builtin { name, bound: Vec::new().into(), bound_kw: Vec::new().into() });
+        }
+        EMPTY
+    }
+
     /// Bind `name` to `vals` in the current scope.
     ///
-    /// In a class body the name becomes a class attribute; `__new__` is wrapped as a
-    /// staticmethod and `__init_subclass__` as a classmethod, as Python does. A local is
-    /// replaced in flow mode (a strong update) unless `weak` is set, and joined otherwise; flow
-    /// mode also joins it into the summary and the enclosing `try` bodies. Names declared
-    /// `global` or `nonlocal` are joined into `State.extern_` of the function that owns them.
+    /// In a class body the name becomes a class attribute unless declared `global` or `nonlocal`
+    /// in that class body; `__new__` is wrapped as a staticmethod and `__init_subclass__` as a
+    /// classmethod, as Python does. A local is replaced in flow mode (a strong update) unless
+    /// `weak` is set, and joined otherwise; flow mode also joins it into the summary and the
+    /// enclosing `try` bodies. Names declared `global` or `nonlocal` are joined into
+    /// `State.extern_` of the function that owns them.
     pub fn bind(&mut self, name: Name, vals: Vals, weak: bool) {
-        if !self.class_stack.is_empty() {
+        if let Some(&(cid, _)) = self.class_stack.last() {
+            let cinfo = self.prog.class(cid);
+            if cinfo.globals.contains(&name) {
+                self.bind_global(name, vals, weak);
+                return;
+            }
+            if cinfo.nonlocals.contains(&name) {
+                if self.info.locals.contains(&name) {
+                    self.bind_local(name, vals, weak);
+                } else if vals != EMPTY
+                    && !self.readonly
+                    && let Some(owner) = self.nonlocal_owner(name)
+                {
+                    self.state.add_extern(owner, name, vals);
+                    if self.flow
+                        && let Some(n) = self.node
+                    {
+                        self.state.add_write(n, owner, name, vals);
+                    }
+                }
+                return;
+            }
             let mut vals = vals;
             if name == name!("__new__") {
                 vals = self.map_vals(vals, |it, t| match it.state.values.get(t) {
@@ -54,27 +130,9 @@ impl Interp<'_> {
                 self.state.add_class_attr(cid, name, vals);
             }
         } else if self.info.locals.contains(&name) || self.info.kind == FuncKind::Module {
-            if self.flow && !weak {
-                // strong update: this binding replaces the old one
-                if vals == EMPTY {
-                    self.env.shift_remove(&name);
-                } else {
-                    self.env.insert(name, vals);
-                }
-            } else if vals != EMPTY {
-                State::join_into(&mut self.state.values, &mut self.env, name, vals);
-            }
-            if self.flow && vals != EMPTY {
-                self.join_summary(name, vals);
-            }
-        } else if vals != EMPTY && !self.readonly && self.info.globals.contains(&name) {
-            let owner = self.prog.module_body(&self.info.sym);
-            self.state.add_extern(owner, name, vals);
-            if self.flow
-                && let Some(n) = self.node
-            {
-                self.state.add_write(n, owner, name, vals);
-            }
+            self.bind_local(name, vals, weak);
+        } else if self.info.globals.contains(&name) {
+            self.bind_global(name, vals, weak);
         } else if vals != EMPTY
             && !self.readonly
             && self.info.nonlocals.contains(&name)
@@ -107,16 +165,25 @@ impl Interp<'_> {
 
     /// Return the value of variable `name` in the current scope.
     ///
-    /// The search follows Python's scoping. The class body being run comes first, then the
-    /// function's locals, including writes from inner scopes in flow mode. Then come the
-    /// enclosing functions: the summary of the context the closure was created in, or every
-    /// context when that is unknown. Then the module, and finally a builtin with that name. An
-    /// unresolved name gives `EMPTY`, so calling it adds no edge.
+    /// The search follows Python's scoping. The class body being run comes first (respecting its
+    /// own `global` / `nonlocal` declarations), then `global` declarations of the current
+    /// function, then the function's locals, then enclosing functions, then the module, and
+    /// finally a builtin with that name. An unresolved name gives `EMPTY`, so calling it adds no
+    /// edge.
     pub fn lookup(&mut self, name: Name) -> Vals {
-        if let Some((_, ns)) = self.class_stack.last()
-            && let Some(&v) = ns.get(&name)
-        {
-            return v;
+        if let Some((cid, ns)) = self.class_stack.last() {
+            let cinfo = self.prog.class(*cid);
+            if cinfo.globals.contains(&name) {
+                return self.lookup_global(name);
+            }
+            if !cinfo.nonlocals.contains(&name)
+                && let Some(&v) = ns.get(&name)
+            {
+                return v;
+            }
+        }
+        if self.info.globals.contains(&name) && self.info.kind != FuncKind::Module {
+            return self.lookup_global(name);
         }
         if self.info.locals.contains(&name) {
             return match self.node {

@@ -65,42 +65,52 @@ def make_partial(it: Host, fn_vals: Vals, pos: Sequence[Vals], star: Vals | None
     """Build bounded partial tokens (`name` or widened `wide_name`) for each callable in `fn_vals`.
 
     A partial of a partial is flattened into one. With more than `MAX_PARTIAL_ARGS` bound
-    arguments, or `*` or `**` at construction, the order of arguments is lost and the token is
-    widened to `wide_name`. Tokens at or past `MAX_PARTIAL_DEPTH` are widened into heap boxes
-    (`shallow`) so nested partials stay finite without losing call edges.
+    positional or keyword arguments, or `*` or `**` at construction, the token is widened to
+    `wide_name`, keeping positional (`bound[1]`) and widened keyword (`bound[2]`) values separate
+    and retaining exact `bound_kw` when only positional arguments widened. Tokens at or past
+    `MAX_PARTIAL_DEPTH` are widened into heap boxes (`shallow`) so nested partials stay finite
+    without losing call edges.
     """
     out: set[Builtin] = set()
     rest = [shallow(it, v, site) for v in pos]
     kw_map = {k: shallow(it, v, site) for k, v in kws.items()}
-    extra = shallow(it, (star or EMPTY) | (kwstar or EMPTY), site)
+    pos_extra = shallow(it, star, site) if star is not None else EMPTY
+    kw_extra = shallow(it, kwstar, site) if kwstar is not None else EMPTY
     deep_fns: set[Token] = set()
+
+    def emit(f: Vals, args: list[Vals], kw: dict[str, Vals],
+             widened_pos: bool, prev_kw_wide: Vals) -> None:
+        """Add the bounded `<partial>` or widened `<partial*>` token for `(f, args, kw)`."""
+        widen_pos = widened_pos or star is not None or len(args) > MAX_PARTIAL_ARGS
+        widen_kw = bool(prev_kw_wide) or kwstar is not None or len(kw) > MAX_PARTIAL_ARGS
+        if widen_pos or widen_kw:
+            pos_wide = union(args) | pos_extra
+            kw_wide = (prev_kw_wide | union(kw.values()) | kw_extra) if widen_kw else EMPTY
+            kept_kw = () if widen_kw else tuple(sorted(kw.items(), key=lambda p: p[0]))
+            out.add(Builtin(wide_name, (f, pos_wide, kw_wide), kept_kw))
+        else:
+            out.add(Builtin(name, (f, *args), tuple(sorted(kw.items(), key=lambda p: p[0]))))
+
     for t in fn_vals:
         if isinstance(t, Builtin) and t.name in ("<partial>", "<partial*>",
                                                  "<partialmethod>", "<partialmethod*>"):
-            f, args, kw = t.bound[0], [*t.bound[1:], *rest], dict(t.bound_kw)
+            widened = t.name.endswith("*>")
+            f = t.bound[0]
+            args = [t.bound[1], *rest] if widened else [*t.bound[1:], *rest]
+            prev_kw_wide = t.bound[2] if widened and len(t.bound) > 2 else EMPTY
+            kw = dict(t.bound_kw)
             for k, v in kw_map.items():
                 kw[k] = kw.get(k, EMPTY) | v
-            widened = t.name.endswith("*>")
+            emit(f, args, kw, widened, prev_kw_wide)
         elif t.depth >= MAX_PARTIAL_DEPTH:
             deep_fns.add(t)
-            continue
         else:
-            f, args, kw, widened = frozenset([t]), list(rest), dict(kw_map), False
-        if widened or extra or len(args) > MAX_PARTIAL_ARGS:
-            everything = union(args) | union(kw.values()) | extra
-            out.add(Builtin(wide_name, (f, everything)))
-        else:
-            out.add(Builtin(name, (f, *args), tuple(sorted(kw.items(), key=lambda p: p[0]))))
+            emit(frozenset([t]), list(rest), dict(kw_map), False, EMPTY)
     if deep_fns:
         box = Box("widen:fn", Alloc.of(site))
         if not it.readonly:
             it.state.add_heap(box, frozenset(deep_fns))
-        f = frozenset([box])
-        if extra or len(rest) > MAX_PARTIAL_ARGS:
-            everything = union(rest) | union(kw_map.values()) | extra
-            out.add(Builtin(wide_name, (f, everything)))
-        else:
-            out.add(Builtin(name, (f, *rest), tuple(sorted(kw_map.items(), key=lambda p: p[0]))))
+        emit(frozenset([box]), list(rest), dict(kw_map), False, EMPTY)
     return frozenset(out)
 
 
@@ -120,14 +130,21 @@ def _partialmethod(it: Host, a: Args, site: Site) -> Vals:
 @stub("<partial>", "<partialmethod>")
 def _call_partial(it: Host, a: Args, site: Site) -> Vals:
     """Call a `<partial>` token: its function gets the bound arguments, then the call's own."""
-    # a.pos = [f, *bound args, *call args]; bound keywords are already merged into a.kws
-    return it.apply(a.pos[0], a.pos[1:], a.star, a.kws, a.kwstar, site)
+    # a.pos = [f, *bound args, *call args]; bound keywords are already merged into a.kws.
+    # Call-site `**kwargs` may override any previously bound keyword.
+    kws = {k: v | a.kwstar for k, v in a.kws.items()} if a.kwstar is not None else a.kws
+    return it.apply(a.pos[0], a.pos[1:], a.star, kws, a.kwstar, site)
 
 
 @stub("<partial*>", "<partialmethod*>")
 def _call_partial_widened(it: Host, a: Args, site: Site) -> Vals:
-    """Call a `<partial*>` token: every bound and call argument goes to the function as `*args`."""
-    return it.apply(a.pos[0], [], a.rest(1), a.kws, a.kwstar, site)
+    """Call a `<partial*>` token: positional args go as `*args` and widened kwargs as `**kwargs`."""
+    # a.pos = [f, pos_wide, kw_wide, *call_pos]
+    pos_star = a.pos[1] | a.rest(3)
+    kw_wide = a.pos[2]
+    kwstar = ((a.kwstar or EMPTY) | kw_wide) if (a.kwstar is not None or kw_wide) else None
+    kws = {k: v | kwstar for k, v in a.kws.items()} if kwstar is not None else a.kws
+    return it.apply(a.pos[0], [], pos_star, kws, kwstar, site)
 
 
 @stub("functools.cached_property")

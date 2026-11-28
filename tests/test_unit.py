@@ -725,3 +725,161 @@ def test_self_analysis_of_cli_converges() -> None:
     cli_path = Path(__file__).resolve().parent.parent / "callme" / "__main__.py"
     cg = analyze_file(cli_path, max_rounds=100)
     assert len(cg.nodes) > 0 and len(cg.edges) > 0
+
+
+def test_scoping_global_in_nested_def_class_body_comp_fixpoint_and_deco_order() -> None:
+    """Nested `global`, class-body `global`/`nonlocal`, comp fixpoint and top-down def decorators."""
+    import warnings
+    from callme.analysis import solve
+    from callme.frontend import build_program
+
+    src = textwrap.dedent("""\
+        def ga(): pass
+        def gb(): pass
+        def gc(): pass
+        def gd(): pass
+        def ge(): pass
+        def gf(): pass
+        def gg(): pass
+
+        # 1. `global` in nested def reads module global, not enclosing local.
+        gx = ga
+        def outer_g():
+            gx = gb
+            def inner_g():
+                global gx
+                gx()
+            inner_g()
+        outer_g()
+
+        # 2. `global` and `nonlocal` inside class bodies.
+        cg = ga
+        class ModCls:
+            global cg
+            cg = gc
+        cg()
+
+        def outer_c():
+            nl = ga
+            class InnerCls:
+                nonlocal nl
+                nl = gd
+            nl()
+            def mid_c():
+                class DeepCls:
+                    nonlocal nl
+                    nl = ge
+            mid_c()
+            nl()
+        outer_c()
+
+        def outer_cg():
+            gx = gb
+            class ReadGlobalCls:
+                global gx
+                saved = gx
+            ReadGlobalCls.saved()
+        outer_cg()
+
+        # 4. Comprehension loop fixpoint propagates `:=` across iterations.
+        def comp_loop():
+            f = ga
+            [(f(), (f := gf)) for _ in [1, 2]]
+            g = ga
+            {g(): (g := gg) for _ in [1, 2]}
+            p = ga
+            [p for p in [gb]]
+            p()
+        comp_loop()
+
+        # 6. `def` decorators evaluate top-down before bottom-up application.
+        deco_cb = ga
+        def id_deco(fn): return fn
+        def top_deco():
+            global deco_cb
+            deco_cb = gd
+            return id_deco
+        def bot_deco():
+            deco_cb()
+            return id_deco
+        @top_deco()
+        @bot_deco()
+        def target_deco():
+            pass
+    """)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        prog = build_program(src, "t.py")
+        s_rounds = solve(prog)
+        s_wl = solve(prog, solver="worklist")
+        assert s_wl.same_result(s_rounds)
+        assert solve(prog, s_rounds).same_result(s_rounds)
+
+    cg = analyze_source(src, "t.py", "short")
+    got = cg.function_edges()
+    assert ("outer_g.inner_g", "ga") in got and ("outer_g.inner_g", "gb") not in got
+    assert ("<module>", "gc") in got
+    assert ("outer_c", "gd") in got and ("outer_c", "ge") in got
+    assert ("outer_cg", "ga") in got and ("outer_cg", "gb") not in got
+    assert ("comp_loop", "ga") in got and ("comp_loop", "gf") in got and ("comp_loop", "gg") in got
+    assert ("comp_loop", "gb") not in got
+    assert ("bot_deco", "gd") in got
+
+
+def test_call_binding_post_star_posonly_and_widened_default() -> None:
+    """Post-`*args` positional args, positional-only params and widened callees in defaults."""
+    import functools
+    import warnings
+    from callme.analysis import solve
+    from callme.frontend import build_program
+
+    _ = functools  # silence unused-import checks if linted
+    src = textwrap.dedent("""\
+        import functools
+
+        def leaf_star(): pass
+        def leaf_partial(): pass
+        def leaf_posonly(): pass
+        def leaf_rejected(): pass
+        def leaf_default(): pass
+
+        def take_two(x, y):
+            return y()
+
+        xs = (1,)
+        take_two(*xs, leaf_star)
+        functools.partial(*(take_two, 1), leaf_partial)()
+
+        def with_posonly(x, /, **kw):
+            return kw["x"]()
+
+        def strict_posonly(x, /):
+            return leaf_rejected()
+
+        with_posonly(1, x=leaf_posonly)
+        strict_posonly(x=1)
+
+        def identity(x):
+            return x
+
+        def uses_default(cb=identity(leaf_default)):
+            return cb()
+
+        uses_default()
+    """)
+    for max_ctx in (16, 0):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            prog = build_program(src, "t.py")
+            s_rounds = solve(prog, max_contexts=max_ctx)
+            s_wl = solve(prog, max_contexts=max_ctx, solver="worklist")
+            assert s_wl.same_result(s_rounds)
+            assert solve(prog, s_rounds).same_result(s_rounds)
+        got = analyze_source(src, "t.py", "short", max_contexts=max_ctx).function_edges()
+        assert {
+            ("take_two", "leaf_star"),
+            ("take_two", "leaf_partial"),
+            ("with_posonly", "leaf_posonly"),
+            ("uses_default", "leaf_default"),
+        } <= got
+        assert ("strict_posonly", "leaf_rejected") not in got

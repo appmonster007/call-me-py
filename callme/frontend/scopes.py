@@ -55,7 +55,7 @@ def make_sig(args: ast.arguments) -> Sig:
         tuple(pos), tuple(kwonly),
         args.vararg.arg if args.vararg else None,
         args.kwarg.arg if args.kwarg else None,
-        tuple(defaults.items()), required,
+        tuple(defaults.items()), required, len(args.posonlyargs),
     )
 
 

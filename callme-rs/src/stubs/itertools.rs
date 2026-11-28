@@ -46,12 +46,12 @@ fn starmap(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     call(it, f, &[], site, Some(xs))
 }
 
-/// Model `itertools.groupby(xs, key)`: call `key` on the elements; return the elements.
+/// Model `itertools.groupby(xs, key)`: call `key` on the elements; return elements and keys.
 fn groupby(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let elems = a.get(it.values(), 0, None);
     let key = a.get(it.values(), 1, Some(name!("key")));
-    call(it, key, &[elems], site, None);
-    elems
+    let keys = call(it, key, &[elems], site, None);
+    it.values().union(elems, keys)
 }
 
 /// Model `itertools.chain.from_iterable(iterables)`: flatten one level of iterables.
@@ -61,9 +61,9 @@ fn chain_from_iterable(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     it.iterate(inner, site, false)
 }
 
-/// Model `itertools.repeat(obj, times)`: yield `obj` itself without iterating it.
+/// Model `itertools.repeat(object, times)`: yield `object` itself without iterating it.
 fn repeat(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    a.get(it.values(), 0, None)
+    a.get(it.values(), 0, Some(name!("object")))
 }
 
 /// Model `itertools.compress(data, selectors)`: iterate both and return elements of `data`.

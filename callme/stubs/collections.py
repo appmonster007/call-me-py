@@ -10,7 +10,7 @@ from .registry import Args, Host, boxes_of, call, shallow, stub, union
 def _defaultdict(it: Host, a: Args, site: Site) -> Vals:
     """Model `collections.defaultdict(default_factory=None, ...)`: dict box plus factory hook."""
     box = Box("dict", Alloc.of(site))
-    factory = shallow(it, a.pos[0], site) if a.pos else EMPTY
+    factory = shallow(it, a.pos[0] if a.pos else (a.star or EMPTY), site)
     elems = it.iterate(a.rest(1), site) | union(a.kws.values()) | (a.kwstar or EMPTY)
     if factory:
         return elems | frozenset([box, Builtin("<defaultdict>", (factory, frozenset([box])))])
@@ -36,7 +36,7 @@ def _defaultdict_factory(it: Host, a: Args, site: Site) -> Vals:
 @stub("collections.deque")
 def _deque(it: Host, a: Args, site: Site) -> Vals:
     """Model `collections.deque(iterable=(), maxlen=None)`: elements plus a mutable deque box."""
-    return it.iterate(a.get(0), site) | frozenset([Box("deque", Alloc.of(site))])
+    return it.iterate(a.get(0, "iterable"), site) | frozenset([Box("deque", Alloc.of(site))])
 
 
 @stub("collections.OrderedDict", "collections.Counter", "collections.UserDict")
@@ -58,18 +58,34 @@ def _chainmap(_it: Host, a: Args, site: Site) -> Vals:
 
 
 @stub("collections.namedtuple")
-def _namedtuple(_it: Host, _a: Args, _site: Site) -> Vals:
-    """Model `collections.namedtuple(...)`: return a tuple-like constructor token."""
-    return frozenset([Builtin("<namedtuple_cls>")])
+def _namedtuple(it: Host, a: Args, site: Site) -> Vals:
+    """Model `collections.namedtuple(..., defaults=...)`: return a namedtuple constructor token."""
+    defaults = shallow(it, a.kw("defaults"), site)
+    return frozenset([Builtin("<namedtuple_cls>", (defaults,))])
 
 
 @stub("<namedtuple_cls>")
-def _call_namedtuple(_it: Host, a: Args, _site: Site) -> Vals:
-    """Model instantiating a `namedtuple` class: collapse its field values like a tuple."""
-    return a.all()
+def _call_namedtuple(it: Host, a: Args, site: Site) -> Vals:
+    """Model instantiating a `namedtuple` class: return field values plus a `<namedtuple>` token."""
+    elems = a.all()
+    return elems | frozenset([Builtin("<namedtuple>", (shallow(it, elems, site),))])
 
 
 @stub("<namedtuple_cls>._make")
 def _namedtuple_make(it: Host, a: Args, site: Site) -> Vals:
-    """Model `NT._make(iterable)`: return the iterable's elements like a tuple."""
-    return it.iterate(a.get(0), site)
+    """Model `NT._make(iterable)`: return the iterable's elements plus a `<namedtuple>` token."""
+    elems = it.iterate(a.get(1), site)
+    return elems | frozenset([Builtin("<namedtuple>", (shallow(it, elems, site),))])
+
+
+@stub("<namedtuple>._replace")
+def _namedtuple_replace(it: Host, a: Args, site: Site) -> Vals:
+    """Model `nt._replace(**kw)`: join updated field values into a new `<namedtuple>` token."""
+    elems = a.pos[0] | union(a.kws.values()) | (a.kwstar or EMPTY)
+    return elems | frozenset([Builtin("<namedtuple>", (shallow(it, elems, site),))])
+
+
+@stub("<namedtuple>._asdict")
+def _namedtuple_asdict(_it: Host, a: Args, site: Site) -> Vals:
+    """Model `nt._asdict()`: return the namedtuple's field values plus a mutable dict box."""
+    return a.pos[0] | frozenset([Box("dict", Alloc.of(site))])

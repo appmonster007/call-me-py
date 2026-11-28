@@ -7,7 +7,9 @@ from abc import ABC
 from ...frontend import make_site
 from ...model import (
     EMPTY,
+    Alloc,
     BoundMethod,
+    Box,
     Builtin,
     ClassObj,
     Closure,
@@ -70,6 +72,21 @@ class AttributeLayer(CallLayer, ABC):
                         out.add(Builtin(full, t.bound, t.bound_kw))
                     elif t.name == "builtins" and e.attr in BUILTIN_NAMES:
                         out.add(Builtin(e.attr))
+                    elif t.name in ("<partial>", "<partial*>", "<partialmethod>", "<partialmethod*>"):
+                        if e.attr == "func":
+                            out.update(self.state.deref(t.bound[0]))
+                        elif e.attr == "args":
+                            pos_slice = t.bound[1:2] if t.name.endswith("*>") else t.bound[1:]
+                            for bv in pos_slice:
+                                out.update(self.state.deref(bv))
+                        elif e.attr == "keywords":
+                            out.add(Box("dict", Alloc.of(site)))
+                            for _, bv in t.bound_kw:
+                                out.update(self.state.deref(bv))
+                            if t.name.endswith("*>") and len(t.bound) > 2:
+                                out.update(self.state.deref(t.bound[2]))
+                    elif t.name == "<namedtuple>":
+                        out.update(self.state.deref(t.bound[0]))
                 elif isinstance(t, Module):
                     out.update(self.module_attr(t.name, e.attr))
                 elif isinstance(t, Property):

@@ -33,18 +33,19 @@ class DefLayer(StmtLayer):
         return EMPTY
 
     def s_FunctionDef(self, s: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        """Run a def: evaluate its defaults, create its closure, apply its decorators, bind it.
+        """Run a def: evaluate decorators top-down, then defaults, apply decorators, bind it.
 
-        Decorators are applied from the bottom one up, each at its own decorator site. A
-        decorator that remains unresolved after the fixpoint converges is assumed to be the
-        identity, so the function keeps its own value (`_apply_decorator`).
+        Decorators are evaluated top-down and applied from the bottom one up, each at its own
+        decorator site. A decorator that remains unresolved after the fixpoint converges is
+        assumed to be the identity, so the function keeps its own value (`_apply_decorator`).
         """
         fid = self.prog.by_node[id(s)]
+        decs = [self.eval(dec) for dec in s.decorator_list]
         for d in [*s.args.defaults, *[k for k in s.args.kw_defaults if k is not None]]:
             self.eval(d)
         vals: Vals = frozenset([mk_closure(fid, self.node)])
-        for dec in reversed(s.decorator_list):
-            vals = self._apply_decorator(dec, self.eval(dec), vals)
+        for dec, callee in reversed(list(zip(s.decorator_list, decs))):
+            vals = self._apply_decorator(dec, callee, vals)
         self.bind(s.name, vals)
 
     s_AsyncFunctionDef: Final = s_FunctionDef

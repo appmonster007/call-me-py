@@ -21,10 +21,10 @@ def _starmap(it: Host, a: Args, site: Site) -> Vals:
 
 @stub("itertools.groupby")
 def _groupby(it: Host, a: Args, site: Site) -> Vals:
-    """Model `itertools.groupby(xs, key)`: call `key` on the elements; return the elements."""
+    """Model `itertools.groupby(xs, key)`: call `key` on the elements; return elements and keys."""
     elems = a.get(0)
-    call(it, a.get(1, "key"), [elems], site)
-    return elems
+    keys = call(it, a.get(1, "key"), [elems], site)
+    return elems | keys
 
 
 @stub("itertools.chain.from_iterable")
@@ -35,8 +35,8 @@ def _chain_from_iterable(it: Host, a: Args, site: Site) -> Vals:
 
 @stub("itertools.repeat")
 def _repeat(_it: Host, a: Args, _site: Site) -> Vals:
-    """Model `itertools.repeat(obj, times)`: yield `obj` itself without iterating it."""
-    return a.get(0)
+    """Model `itertools.repeat(object, times)`: yield `object` itself without iterating it."""
+    return a.get(0, "object")
 
 
 @stub("itertools.compress")

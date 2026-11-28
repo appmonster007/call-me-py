@@ -1,7 +1,7 @@
 //! Layer 4 of the interpreter: attribute reads. Methods and binding, descriptors and
 //! properties, `__getattr__`, `super()`, module attributes and stub methods.
 
-use crate::model::{ClassId, EMPTY, SiteKind, TokId, Token, Vals};
+use crate::model::{Alloc, ClassId, EMPTY, SiteKind, TokId, Token, Vals};
 use crate::name;
 use crate::stubs::{BUILTIN_NAMES, Kws, METHOD_STUBS, STUB_MODULES, STUB_PACKAGES, STUBS, shallow};
 use crate::syntax::Name;
@@ -66,6 +66,48 @@ impl Interp<'_> {
                             bound: Vec::new().into(),
                             bound_kw: Vec::new().into(),
                         }));
+                    } else if matches!(&*name, "<partial>" | "<partial*>" | "<partialmethod>" | "<partialmethod*>") {
+                        match &*attr {
+                            "func" => {
+                                if let Some(&fv) = bound.first() {
+                                    let d = self.state.deref(fv);
+                                    out.extend(self.toks(d).iter());
+                                }
+                            }
+                            "args" => {
+                                let slice = if name.ends_with("*>") {
+                                    bound.get(1..2).unwrap_or(&[])
+                                } else {
+                                    bound.get(1..).unwrap_or(&[])
+                                };
+                                for &bv in slice {
+                                    let d = self.state.deref(bv);
+                                    out.extend(self.toks(d).iter());
+                                }
+                            }
+                            "keywords" => {
+                                out.push(self.state.values.tok(Token::Box {
+                                    kind: name!("dict"),
+                                    alloc: Alloc::of(&site),
+                                }));
+                                for &(_, bv) in bound_kw.iter() {
+                                    let d = self.state.deref(bv);
+                                    out.extend(self.toks(d).iter());
+                                }
+                                if name.ends_with("*>")
+                                    && let Some(&kw) = bound.get(2)
+                                {
+                                    let d = self.state.deref(kw);
+                                    out.extend(self.toks(d).iter());
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if &*name == "<namedtuple>"
+                        && let Some(&elems) = bound.first()
+                    {
+                        let d = self.state.deref(elems);
+                        out.extend(self.toks(d).iter());
                     }
                 }
                 Token::Module(m) => {

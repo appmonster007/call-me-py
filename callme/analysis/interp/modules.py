@@ -10,6 +10,17 @@ from ...stubs import BUILTIN_NAMES, STUBS, STUB_MODULES, STUB_PACKAGES
 from .names import NameLayer
 
 
+def _stub_star_names(module: str) -> list[tuple[str, Builtin]]:
+    """Return `(export_name, Builtin)` pairs for `from <module> import *` on a stub module."""
+    if module == "builtins":
+        return [(n, Builtin(n)) for n in sorted(BUILTIN_NAMES)]
+    if module in STUB_MODULES:
+        prefix = f"{module}."
+        return [(full[len(prefix):], Builtin(full))
+                for full in STUBS if full.startswith(prefix) and "." not in full[len(prefix):]]
+    return []
+
+
 class ModuleLayer(NameLayer, ABC):
     """Layer 2: modules. Running an imported module's body, reading `mod.attr`,
     and the `import` statements.
@@ -94,25 +105,31 @@ class ModuleLayer(NameLayer, ABC):
         base = absolute_module(self.prog.module_of(self.info.id), s.level, s.module)
         if base is not None and base in self.prog.modules:
             self.run_module(base)
+            mod_info = self.prog.modules[base]
             for a in s.names:
-                star = a.name == "*"
-                for n in sorted(self.prog.modules[base].exports) if star else [a.name]:
-                    if f"{base}.{n}" in self.prog.modules:
-                        self.run_module(f"{base}.{n}")
-                    self.bind(n if star else a.asname or n, self.module_attr(base, n))
+                if a.name == "*":
+                    for n in sorted(mod_info.exports):
+                        if f"{base}.{n}" in self.prog.modules:
+                            self.run_module(f"{base}.{n}")
+                        self.bind(n, self.module_attr(base, n))
+                    seen = set(mod_info.exports)
+                    for ext in sorted(mod_info.star_externals):
+                        for n, _ in _stub_star_names(ext):
+                            if n not in seen:
+                                seen.add(n)
+                                self.bind(n, self.module_attr(base, n))
+                else:
+                    if f"{base}.{a.name}" in self.prog.modules:
+                        self.run_module(f"{base}.{a.name}")
+                    self.bind(a.asname or a.name, self.module_attr(base, a.name))
             return
         if s.level or (s.module not in STUB_MODULES and s.module not in STUB_PACKAGES):
             return
+        assert s.module is not None
         for a in s.names:
             if a.name == "*":
-                if s.module == "builtins":
-                    for n in BUILTIN_NAMES:
-                        self.bind(n, frozenset([Builtin(n)]))
-                else:
-                    prefix = f"{s.module}."
-                    for full in STUBS:
-                        if full.startswith(prefix) and "." not in full[len(prefix):]:
-                            self.bind(full[len(prefix):], frozenset([Builtin(full)]))
+                for n, tok in _stub_star_names(s.module):
+                    self.bind(n, frozenset([tok]))
                 continue
             full = f"{s.module}.{a.name}"
             if full in STUBS or full in STUB_MODULES or full in STUB_PACKAGES:

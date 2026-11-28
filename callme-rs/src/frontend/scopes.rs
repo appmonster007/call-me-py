@@ -100,6 +100,7 @@ pub fn make_sig(args: &Arguments) -> Sig {
         kwarg: args.kwarg.as_ref().map(|a| a.arg),
         defaults,
         required,
+        posonly: args.posonlyargs.len(),
     }
 }
 

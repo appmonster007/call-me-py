@@ -60,6 +60,7 @@ class State:
     unknown_decos: set[tuple[Node, Site]]  # decorator sites confirmed unresolved -> identity
     pending_decos: set[tuple[Node, Site]]  # transient: empty decorator sites seen in current round
     _mro_cache: dict[ClassId, tuple[ClassId, ...]]
+    _deref_cache: dict[Vals, tuple[Vals, tuple[Box, ...]]]
     changed: bool
     deps: Deps | None  # dependency tracking, while the worklist solver runs
 
@@ -89,6 +90,7 @@ class State:
         self.unknown_decos = set()
         self.pending_decos = set()
         self._mro_cache = {}
+        self._deref_cache = {}
         self.changed = False
         self.deps = None
 
@@ -158,6 +160,7 @@ class State:
         old = self.heap.get(box, EMPTY)
         if not vals <= old:
             self.heap[box] = old | vals
+            self._deref_cache.clear()
             self.grew(("heap", box))
 
     def add_extern(self, func: FuncId, name: str, vals: Vals) -> None:
@@ -192,31 +195,53 @@ class State:
         Containers found among the stored values are read too, so a list of lists yields the
         elements of both. Internal widening boxes (`is_widen_kind`) are expanded and stripped
         from the result so they do not leak into user values or contexts. Every box looked at
-        is recorded as read, even while the heap is still empty.
+        is recorded as read, even while the heap is still empty. Results are memoised until
+        the heap next grows.
         """
+        if not vals:
+            return EMPTY
+        cached = self._deref_cache.get(vals)
+        if cached is not None:
+            res, boxes = cached
+            if self.deps is not None:
+                for b in boxes:
+                    self.read(("heap", b))
+            return res
         todo = [t for t in vals if isinstance(t, Box)]
         if not todo:
             return vals
         has_widen = any(is_widen_kind(t.kind) for t in todo)
         if not self.heap and self.deps is None and not has_widen:
             return vals
-        out = {t for t in vals if not (isinstance(t, Box) and is_widen_kind(t.kind))}
+        out = ({t for t in vals if not (isinstance(t, Box) and is_widen_kind(t.kind))}
+               if has_widen else set(vals))
         seen: set[Box] = set()
         while todo:
             box = todo.pop()
             if box in seen:
                 continue
             seen.add(box)
-            self.read(("heap", box))
-            for t in self.heap.get(box, EMPTY):
+            stored = self.heap.get(box)
+            if not stored:
+                continue
+            stored_has_widen = False
+            for t in stored:
                 if isinstance(t, Box):
                     if t not in seen:
                         todo.append(t)
-                    if not is_widen_kind(t.kind):
-                        out.add(t)
-                else:
-                    out.add(t)
-        return frozenset(out)
+                    if is_widen_kind(t.kind):
+                        stored_has_widen = True
+            if stored_has_widen:
+                out.update(t for t in stored if not (isinstance(t, Box) and is_widen_kind(t.kind)))
+            else:
+                out.update(stored)
+        res = frozenset(out)
+        boxes = tuple(seen)
+        if self.deps is not None:
+            for b in boxes:
+                self.read(("heap", b))
+        self._deref_cache[vals] = (res, boxes)
+        return res
 
     def add_bases(self, cls: ClassId, new_bases: Sequence[ClassId]) -> None:
         """Append new direct base classes to those of `cls`, in order, and clear the MRO cache."""

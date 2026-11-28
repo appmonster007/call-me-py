@@ -35,6 +35,9 @@ STUB_PACKAGES = frozenset(
 )
 METHOD_STUBS = {  # attribute name -> stub (receiver is bound first)
     "sort": "list.sort", "get": "dict.get",
+    "union": "set.union", "intersection": "set.intersection",
+    "difference": "set.difference", "symmetric_difference": "set.symmetric_difference",
+    "fromkeys": "<dict_fromkeys>",
     **{m: "<elements>" for m in ("values", "items", "keys", "copy", "pop", "popleft", "popitem")},
 }
 MAX_PARTIAL_ARGS = 4  # bound arguments before a partial is widened to <partial*>

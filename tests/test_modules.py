@@ -416,3 +416,32 @@ def test_star_import_from_stub_module_binds_stubs(tmp_path: Path) -> None:
         ("main.<module>", "helpers.use_inside"),
         ("helpers.use_inside", "helpers.id_fn"),
     }
+
+
+def test_transitive_star_import_reexports_stub_modules(tmp_path: Path) -> None:
+    import warnings
+    from callme.analysis import solve
+
+    make(tmp_path, {
+        "a.py": "from functools import *\n",
+        "b.py": "from a import *\n",
+        "c.py": "from functools import *\n__all__ = ['only']\ndef only(): pass\n",
+        "main.py": """\
+            from b import *
+            from c import *
+            def leaf(): return 1
+            partial(leaf)()
+            only()
+            """,
+    })
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        prog = parse_file(tmp_path / "main.py")
+        s_rounds = solve(prog)
+        s_wl = solve(prog, solver="worklist")
+        assert s_wl.same_result(s_rounds)
+        assert solve(prog, s_rounds).same_result(s_rounds)
+    assert edges(tmp_path / "main.py") == {
+        ("main.<module>", "main.leaf"),
+        ("main.<module>", "c.only"),
+    }

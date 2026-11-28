@@ -82,7 +82,8 @@ impl Interp<'_> {
                 State::join_into(values, &mut vals, va, s);
             }
         }
-        let is_param = |n: &Name| sig.pos.contains(n) || sig.kwonly.contains(n);
+        let kw_pos = &sig.pos[sig.posonly..];
+        let is_param = |n: &Name| kw_pos.contains(n) || sig.kwonly.contains(n);
         for (&k, &v) in kws {
             if is_param(&k) {
                 if assigned.contains(&k) {
@@ -96,7 +97,7 @@ impl Interp<'_> {
             }
         }
         if let Some(ks) = kwstar {
-            for &n in sig.pos.iter().chain(&sig.kwonly) {
+            for &n in kw_pos.iter().chain(&sig.kwonly) {
                 if !assigned.contains(&n) {
                     State::join_into(values, &mut vals, n, ks);
                 }
@@ -105,7 +106,11 @@ impl Interp<'_> {
                 State::join_into(values, &mut vals, kw, ks);
             }
         }
-        if sig.required.iter().any(|n| !assigned.contains(n)) && star.is_none() && kwstar.is_none() {
+        let missing_posonly =
+            sig.pos[..sig.posonly].iter().any(|n| sig.required.contains(n) && !assigned.contains(n));
+        if (missing_posonly && star.is_none())
+            || (sig.required.iter().any(|n| !assigned.contains(n)) && star.is_none() && kwstar.is_none())
+        {
             return None; // missing required argument
         }
         for &(n, d) in &sig.defaults {
@@ -350,7 +355,18 @@ impl Interp<'_> {
                         continue;
                     };
                     let target = if self.readonly {
-                        self.state.node_of(func, &params, parent, false)
+                        let exact = self.state.node_of(func, &params, parent, false);
+                        self.state.read(DepKey::Contexts(func));
+                        if self.state.by_func.get(func).is_some_and(|g| g.contains(&exact)) {
+                            exact
+                        } else {
+                            let merged = self.state.node_of(func, &[], None, true);
+                            if self.state.by_func.get(func).is_some_and(|g| g.contains(&merged)) {
+                                merged
+                            } else {
+                                exact
+                            }
+                        }
                     } else {
                         let target = self.state.resolve(func, &params, parent);
                         self.calls.push((site, target));

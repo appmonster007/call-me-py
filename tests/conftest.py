@@ -89,7 +89,8 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     known = case_families()
-    known += sorted({f for it in items if (f := _family(it)) is not None} - set(known))
+    extra = {"examples"} | {f for it in items if (f := _family(it)) is not None}
+    known += sorted(extra - set(known))
     selected, excluded = _selection(config, known)
     config.stash[_SELECTION] = (selected, excluded)
 
