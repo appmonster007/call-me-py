@@ -46,7 +46,7 @@ python -m callme prog.py --format dot -o graph.dot           # one node per func
 python -m callme prog.py --format dot --contexts -o ctx.dot  # one node per (function, context)
 python -m callme prog.py --format icfg -o icfg.dot           # interprocedural CFG
 python -m callme prog.py --id-style short --include-unreachable -o graph.json
-python -m callme examples/project/main.py --id-style module --format dot -o /dev/stdout
+python -m callme examples/project-1/main.py --id-style module --format dot -o /dev/stdout
 python -m callme a.py b.py --path src -o graph.json         # two entry files, imports also from src/
 python -m callme prog.py --solver worklist -o graph.json     # re-analyse only nodes whose inputs changed
 ```
@@ -56,6 +56,9 @@ module it imports, looking in the entry's directory (as Python does with `sys.pa
 each `--path`. Imports it cannot find there, such as the standard library, stay external.
 Nothing is written without `-o` (use `-o /dev/stdout` to print). For every flag and the
 output layouts, see [docs/output.md](docs/output.md).
+
+To see how the two fixpoint algorithms progress, `python -m visualize prog.py` writes an HTML
+page that compares them visit by visit (see [visualize/README.md](visualize/README.md)).
 
 ```python
 from callme import analyze_file, to_dot
@@ -124,7 +127,7 @@ callme/                    the analyzer (map: docs/architecture.md)
 callme-rs/                 the Rust port: same CLI, files and results, 15-160x faster (see its README)
 tests/                     pytest suite
 examples/cases/            ground-truth programs, one feature each, grouped by family (see its README)
-examples/*.py              loose programs (and examples/project/main.py); tests only check they analyse
+examples/*.py              loose programs (and examples/project-*/main.py); tests only check they analyse
 info/                      interactive explainer: open info/index.html (rebuild: python info/build.py)
 docs/                      reference documentation (below)
 project_description.md     the original project proposal

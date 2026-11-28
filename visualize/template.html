@@ -1,0 +1,756 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Solver progress</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --surface-2: #f1f1f1;
+  --ink: #191919; --ink-2: #666666; --ink-3: #9a9a9a;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11, 11, 11, 0.10);
+  --s1: #257de0; --s2: #f47230; --w1: rgba(37, 125, 224, 0.16); --w2: rgba(244, 114, 48, 0.18);
+  --idle: #d3d3d3; --band: #f4f4f4;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --surface-2: #242424;
+    --ink: #efefef; --ink-2: #9c9c9c; --ink-3: #6c6c6c;
+    --grid: #303030; --axis: #474747; --border: rgba(255, 255, 255, 0.10);
+    --s1: #338ced; --s2: #e76624; --w1: rgba(51, 140, 237, 0.24); --w2: rgba(231, 102, 36, 0.26);
+    --idle: #414141; --band: #212121;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface: #191919; --surface-2: #242424;
+  --ink: #efefef; --ink-2: #9c9c9c; --ink-3: #6c6c6c;
+  --grid: #303030; --axis: #474747; --border: rgba(255, 255, 255, 0.10);
+  --s1: #338ced; --s2: #e76624; --w1: rgba(51, 140, 237, 0.24); --w2: rgba(231, 102, 36, 0.26);
+  --idle: #414141; --band: #212121;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--page); color: var(--ink);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 1180px; margin: 0 auto; padding: 28px 16px 72px; }
+h1 { font-size: 22px; font-weight: 600; margin: 0 0 4px; }
+h2 { font-size: 15px; font-weight: 600; margin: 0; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+.sub { color: var(--ink-2); margin: 0; }
+.headline { font-size: 17px; margin: 14px 0 2px; max-width: 75ch; }
+.verdict { color: var(--ink-2); margin: 2px 0 0; max-width: 90ch; }
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  padding: 18px 20px 20px; margin-top: 16px;
+}
+.card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; justify-content: space-between; }
+.note { color: var(--ink-2); margin: 6px 0 12px; max-width: 80ch; font-size: 13px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--ink-2); font-size: 12.5px; margin-bottom: 8px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.key-line { width: 16px; height: 2px; border-radius: 1px; display: inline-block; }
+.key-box { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--grid); }
+th { color: var(--ink-2); font-weight: 500; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.stats th:first-child, .stats td:first-child { padding-left: 0; }
+.stats td.num { font-size: 14px; }
+.stats .sw { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+.seg button {
+  font: inherit; font-size: 12.5px; border: 0; background: transparent; color: var(--ink-2);
+  padding: 5px 10px; cursor: pointer;
+}
+.seg button[aria-pressed="true"] { background: var(--surface-2); color: var(--ink); font-weight: 500; }
+.chart { position: relative; }
+.chart svg { display: block; overflow: visible; }
+.axis-text { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.map { margin-top: 14px; }
+.map-head { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; margin-bottom: 6px; }
+.map-head .meta { color: var(--ink-2); font-size: 12.5px; }
+.map-wrap { position: relative; }
+.map canvas { display: block; width: 100%; cursor: crosshair; }
+.cursor { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--ink); opacity: .55; pointer-events: none; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin: 4px 0 14px; }
+.controls button {
+  font: inherit; font-size: 13px; min-width: 34px; height: 32px; padding: 0 10px; border-radius: 7px;
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--ink); cursor: pointer;
+}
+.controls button.primary { min-width: 72px; font-weight: 500; }
+.controls input[type=range] { flex: 1 1 220px; min-width: 160px; accent-color: var(--ink-2); }
+.controls select { font: inherit; font-size: 13px; height: 32px; border-radius: 7px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); padding: 0 6px; }
+.controls .pos { color: var(--ink-2); font-variant-numeric: tabular-nums; min-width: 150px; }
+.panels { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 760px) { .panels { grid-template-columns: 1fr; } }
+.panel { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px 14px; min-width: 0; }
+.panel[data-s="rounds"] { --c: var(--s1); --wash: var(--w1); }
+.panel[data-s="worklist"] { --c: var(--s2); --wash: var(--w2); }
+.panel-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.panel-head .status { color: var(--ink-2); font-size: 12.5px; margin-left: auto; font-variant-numeric: tabular-nums; }
+.phase-line { color: var(--ink-2); font-size: 12.5px; margin: 8px 0 0; min-height: 3.2em; }
+.event { margin: 8px 0 10px; font-size: 13px; min-height: 5.4em; }
+.event .what { font-weight: 500; overflow-wrap: anywhere; }
+.event ul { margin: 4px 0 0; padding-left: 18px; color: var(--ink-2); }
+.event li { overflow-wrap: anywhere; }
+.queue { font-size: 12.5px; color: var(--ink-2); margin: 0 0 10px; overflow-wrap: anywhere; min-height: 1.5em; }
+.tiles { display: flex; flex-wrap: wrap; gap: 4px; }
+.tile {
+  font: 11px/14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 2px 6px;
+  border-radius: 4px; background: var(--surface-2); color: var(--ink); border: 2px solid transparent;
+  white-space: nowrap; max-width: 24ch; overflow: hidden; text-overflow: ellipsis;
+}
+.tiles.dense { gap: 3px; }
+.tiles.dense .tile { width: 12px; height: 12px; padding: 0; border-radius: 2px; border-width: 1px; }
+.tile.hidden { background: transparent; border: 1px dashed var(--axis); color: var(--ink-3); }
+.tiles:not(.dense) .tile.hidden { border-width: 2px; }
+.tile.done { background: var(--wash); }
+.tile.queued { border-color: var(--c); border-style: solid; }
+.tile.cur { background: var(--c); border-color: var(--c); color: #fff; }
+.tile.touched { outline: 2px solid var(--ink); outline-offset: 1px; }
+.tiles.dense .tile.touched { outline-width: 1px; }
+.tile-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; color: var(--ink-2); font-size: 12.5px; margin-top: 14px; }
+.tile-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.tile-legend .tile { padding: 0; width: 14px; height: 14px; display: inline-block; }
+.tile-legend .both { background: linear-gradient(135deg, var(--s1) 50%, var(--s2) 50%); border: 0; }
+.tile-legend .both-q { border: 2px solid var(--s1); border-right-color: var(--s2); border-bottom-color: var(--s2); background: var(--surface-2); }
+.tile-legend .both-w { background: linear-gradient(135deg, var(--w1) 50%, var(--w2) 50%); }
+details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; margin-top: 4px; }
+.tip {
+  position: fixed; z-index: 10; pointer-events: none; max-width: 340px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14); padding: 8px 10px; font-size: 12.5px;
+}
+.tip .row { display: flex; align-items: center; gap: 8px; }
+.tip .val { font-weight: 600; font-variant-numeric: tabular-nums; }
+.tip .dim { color: var(--ink-2); }
+.tip .head { color: var(--ink-2); margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1 id="title">Rounds vs worklist</h1>
+    <p class="sub" id="sub"></p>
+    <p class="headline" id="headline"></p>
+    <p class="verdict" id="verdict"></p>
+  </header>
+
+  <section class="card" aria-labelledby="h-work">
+    <h2 id="h-work">Work done</h2>
+    <p class="note">A <em>visit</em> is one call of <code>solver.visit</code>, which analyses one node: one
+      function in one context. Both solvers stop after a full round that changes nothing. The worklist
+      solver also runs again in the pipeline's last round, which starts with every node queued.</p>
+    <table class="stats" id="stats"></table>
+  </section>
+
+  <section class="card" aria-labelledby="h-line">
+    <div class="card-head">
+      <h2 id="h-line">How much is known after each visit</h2>
+      <div class="seg" id="metric" role="group" aria-label="Measure"></div>
+    </div>
+    <p class="note" id="line-note"></p>
+    <div class="legend" id="line-legend"></div>
+    <div class="chart" id="line"></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-map">
+    <h2 id="h-map">Visit map</h2>
+    <p class="note">One row per node, in the order the round solver found them, and one column per visit,
+      on the same scale for both solvers. A coloured mark is a visit that changed the state; a grey one
+      changed nothing. The band on top names the phases. Click a column to replay from there.</p>
+    <div id="maps"></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-replay" id="replay">
+    <h2 id="h-replay">Replay</h2>
+    <p class="note">Both solvers side by side after the same number of visits. Nodes are in the same
+      places in both panels.</p>
+    <div class="controls">
+      <button type="button" id="b-start" aria-label="Back to the start">⏮</button>
+      <button type="button" id="b-prev" aria-label="One visit back">◀</button>
+      <button type="button" id="b-play" class="primary">Play</button>
+      <button type="button" id="b-next" aria-label="One visit forward">▶</button>
+      <button type="button" id="b-end" aria-label="Jump to the end">⏭</button>
+      <input type="range" id="slider" min="0" value="0" aria-label="Visits done">
+      <label class="mono" style="color:var(--ink-2)">speed
+        <select id="speed" aria-label="Visits per second"></select></label>
+      <span class="pos" id="pos"></span>
+    </div>
+    <div class="panels" id="panels"></div>
+    <div class="tile-legend" id="tile-legend"></div>
+  </section>
+
+  <section class="card" aria-labelledby="h-phases">
+    <h2 id="h-phases">Visits per phase</h2>
+    <details id="phase-details"><summary>Show the table</summary>
+      <table id="phases"></table>
+    </details>
+  </section>
+</main>
+<div class="tip" id="tip" role="tooltip" hidden></div>
+<script id="trace" type="application/json">__TRACE_JSON__</script>
+<script>
+'use strict';
+const T = JSON.parse(document.getElementById('trace').textContent);
+const $ = id => document.getElementById(id);
+const fmt = n => n.toLocaleString('en-US');
+const pct = (a, b) => (b ? Math.round(100 * a / b) : 0) + '%';
+const plural = (n, word) => `${fmt(n)} ${word}${n === 1 ? '' : 's'}`;
+const NAME = {rounds: 'Rounds', worklist: 'Worklist'};
+const SERIES = {rounds: '--s1', worklist: '--s2'};
+const WASH = {rounds: '--w1', worklist: '--w2'};
+const KIND = {
+  ret: 'return value of', env: 'environment of', entry: 'entry state of', writes: 'writes of',
+  contexts: 'contexts of', func_env: 'environments of', extern: 'writes from outside into',
+  class: 'attributes of class', hierarchy: 'class hierarchy', inst: 'attributes of', heap: 'contents of',
+};
+const FROM_QUEUE = new Set(['queue', 'decorators', 'requeue']);
+const SWEEP = new Set(['round', 'confirm']);
+const N = T.nodes.length;
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const SVG = 'http://www.w3.org/2000/svg';
+const sv = (tag, attrs) => {
+  const e = document.createElementNS(SVG, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+};
+
+// ---- derived data: visit = [node, phase, changed, grew, new, edges, queued] ----
+const runs = T.solvers.map(S => {
+  const V = S.visits, n = V.length;
+  const m = {edges: new Int32Array(n + 1), nodes: new Int32Array(n + 1), growth: new Int32Array(n + 1)};
+  m.nodes[0] = S.roots.length;
+  let last = 0, useful = 0;
+  for (let i = 0; i < n; i++) {
+    const v = V[i];
+    m.edges[i + 1] = m.edges[i] + v[5];
+    m.nodes[i + 1] = m.nodes[i] + v[4].length;
+    m.growth[i + 1] = m.growth[i] + v[3].length;
+    if (v[2]) { useful++; last = i + 1; }
+  }
+  S.phases.forEach((p, k) => {
+    p.end = k + 1 < S.phases.length ? S.phases[k + 1].start : n;
+    p.useful = 0;
+    for (let i = p.start; i < p.end; i++) p.useful += V[i][2];
+  });
+  const seen = new Int32Array(N).fill(-1);  // visits done when the node first exists
+  S.roots.forEach(x => { seen[x] = 0; });
+  V.forEach((v, i) => v[4].forEach(x => { if (seen[x] < 0) seen[x] = i + 1; }));
+  return {...S, n, m, last, useful, seen, runsTotal: Math.max(0, ...S.phases.map(p => p.run))};
+});
+const maxVisits = Math.max(1, ...runs.map(r => r.n));
+
+function phaseLabel(p) {
+  switch (p.kind) {
+    case 'round': return `round ${p.run}`;
+    case 'queue': return p.run === 1 ? 'worklist' : `worklist again (pipeline round ${p.run})`;
+    case 'decorators': return 'decorators confirmed';
+    case 'confirm': return `confirming round${p.run > 1 ? ` (pipeline round ${p.run})` : ''}`;
+    case 'requeue': return 'every node requeued';
+  }
+  return p.kind;
+}
+function phaseShort(p) {
+  return {round: `r${p.run}`, queue: p.run === 1 ? 'queue' : `queue ${p.run}`, decorators: 'deco',
+          confirm: 'confirm', requeue: 'requeue'}[p.kind] || p.kind;
+}
+function phaseText(r, p) {
+  const sites = plural(p.decos, 'decorator site');
+  switch (p.kind) {
+    case 'round':
+      if (p.useful) return `Round ${p.run}: every node known at its start is analysed once.`;
+      return p.decos
+        ? `Round ${p.run} changed nothing, so ${sites} still unresolved ${p.decos === 1 ? 'is' : 'are'} confirmed as the identity, which counts as a change.`
+        : `Round ${p.run} changed nothing, so the pipeline stops.`;
+    case 'queue':
+      return p.run === 1
+        ? 'solve_worklist starts with every known node queued. Each visit queues the nodes that read a part of the state it changed.'
+        : `Pipeline round ${p.run}: run_passes steps the pass until it reports no change, so solve_worklist starts over with every node queued.`;
+    case 'decorators':
+      return `The queue ran empty with ${sites} still unresolved. They are confirmed as the identity, and their nodes are queued.`;
+    case 'confirm':
+      return p.useful
+        ? 'The queue is empty. One full round checks the fixpoint, and it changed something: a dependency was missed.'
+        : 'The queue is empty. One full round checks the fixpoint; nothing changes.';
+    case 'requeue':
+      return 'The confirming round changed something, so every node is queued again.';
+  }
+  return '';
+}
+function keyText(k) {
+  const [kind, label] = T.keys[k];
+  return label ? `${KIND[kind] || kind} ${label}` : (KIND[kind] || kind);
+}
+function listText(items, max) {
+  const shown = items.slice(0, max).join(', ');
+  return items.length > max ? `${shown} and ${fmt(items.length - max)} more` : shown;
+}
+function visitLines(r, i) {
+  const v = r.visits[i], out = [];
+  if (!v[2]) return {node: T.nodes[v[0]][0], lines: ['Changed nothing.'], changed: false};
+  // new contexts are listed below; a function's environments grow with a node's environment
+  const parts = v[3].filter(k => !['contexts', 'func_env'].includes(T.keys[k][0])).map(keyText);
+  if (parts.length) out.push('Grew: ' + listText(parts, 5) + '.');
+  if (v[4].length) out.push('New contexts: ' + listText(v[4].map(x => T.nodes[x][0]), 5) + '.');
+  if (v[5]) out.push(`${plural(v[5], 'new call edge')}.`);
+  return {node: T.nodes[v[0]][0], lines: out, changed: true};
+}
+function queuedLine(r, i) {
+  const q = r.visits[i][6];
+  return q.length ? 'Queued: ' + listText(q.map(x => T.nodes[x][0]), 6) + '.' : 'Queued nothing new.';
+}
+
+// ---- header and work-done table ----
+(function header() {
+  const o = T.options;
+  $('title').textContent = 'Rounds vs worklist: ' + T.title;
+  document.title = 'Solvers: ' + T.title;
+  $('sub').textContent = [o.flow_sensitive ? 'flow-sensitive' : 'flow-insensitive',
+    o.include_unreachable ? 'unreachable code included' : 'reachable code only',
+    `context budget ${o.max_contexts}`, plural(N, 'node')].join(' · ');
+  const [R, W] = runs, d = W.n - R.n;
+  $('headline').textContent = d < 0
+    ? `The worklist solver makes ${pct(-d, R.n)} fewer node visits than the round solver (${fmt(W.n)} vs ${fmt(R.n)}).`
+    : d > 0 ? `The worklist solver makes ${pct(d, R.n)} more node visits than the round solver here (${fmt(W.n)} vs ${fmt(R.n)}).`
+    : `Both solvers make ${fmt(R.n)} node visits.`;
+  const c = T.compare;
+  $('verdict').textContent = c.same ? 'Both reach the same fixpoint.'
+    : c.function_edges
+      ? `Both find the same calls between functions. The contexts of ${plural(c.contexts_differ.length, 'function')} differ, because the visiting order decides which contexts exist before a function's context budget runs out: ${listText(c.contexts_differ, 8)}.`
+      : 'The two solvers reached different call graphs. That is a bug in callme.';
+  const t = $('stats');
+  const head = t.createTHead().insertRow();
+  head.appendChild(el('th', '', ''));
+  for (const r of runs) {
+    const th = el('th', 'num');
+    const sw = el('span', 'sw');
+    const k = el('span', 'key-line'); k.style.background = `var(${SERIES[r.name]})`;
+    sw.append(k, document.createTextNode(NAME[r.name]));
+    th.appendChild(sw); head.appendChild(th);
+  }
+  const ms = s => s == null ? 'not measured' : s < 1 ? `${(s * 1000).toFixed(1)} ms` : `${s.toFixed(2)} s`;
+  const rows = [
+    ['Node visits', r => fmt(r.n)],
+    ['Visits that changed something', r => `${fmt(r.useful)} (${pct(r.useful, r.n)})`],
+    ['Visits until the last change', r => fmt(r.last)],
+    ['Visits after it, only confirming', r => fmt(r.n - r.last)],
+    ['Pipeline rounds', r => fmt(r.runsTotal)],
+    ['Contexts found', r => fmt(r.final.nodes)],
+    ['Call edges found (between contexts)', r => fmt(r.final.edges)],
+    ['Wall time without tracing', r => ms(r.seconds)],
+  ];
+  const body = t.createTBody();
+  for (const [label, f] of rows) {
+    const tr = body.insertRow();
+    tr.appendChild(el('td', '', label));
+    for (const r of runs) tr.appendChild(el('td', 'num', f(r)));
+  }
+})();
+
+// ---- tooltip ----
+const tip = $('tip');
+function showTip(e, build) {
+  tip.replaceChildren();
+  build(tip);
+  tip.hidden = false;
+  const pad = 14, w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = e.clientX + pad, y = e.clientY + pad;
+  if (x + w > innerWidth - 8) x = e.clientX - pad - w;
+  if (y + h > innerHeight - 8) y = e.clientY - pad - h;
+  tip.style.left = Math.max(8, x) + 'px';
+  tip.style.top = Math.max(8, y) + 'px';
+}
+const hideTip = () => { tip.hidden = true; };
+
+// ---- nice ticks ----
+function ticks(max, count) {
+  if (max <= 0) return [0, 1];
+  const raw = max / count, mag = 10 ** Math.floor(Math.log10(raw)), f = raw / mag;
+  const step = Math.max(1, (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * mag);
+  const out = [];
+  for (let v = 0; v < max + step; v += step) { out.push(v); if (v >= max) break; }
+  return out;
+}
+const tickText = v => v >= 10000 ? `${+(v / 1000).toFixed(1)}K` : fmt(v);
+
+// ---- line chart ----
+const METRICS = [
+  {id: 'edges', label: 'Call edges', axis: 'call edges between contexts',
+   note: 'The call edges between contexts that the solver has found so far. Both lines end at the same height when both solvers find the same graph; the flat part at the end of each line is work spent confirming the fixpoint.'},
+  {id: 'nodes', label: 'Contexts', axis: 'contexts (nodes)',
+   note: 'The (function, context) nodes found so far, roots included.'},
+  {id: 'growth', label: 'State growth', axis: 'parts of the state that grew',
+   note: 'How many times a part of the state grew: a return value, an environment, a class or instance attribute table, a container, and so on. Each growth is what makes the worklist re-queue the nodes that read that part.'},
+];
+let metric = 'edges';
+(function metricButtons() {
+  const g = $('metric');
+  for (const mt of METRICS) {
+    const b = el('button', '', mt.label);
+    b.type = 'button';
+    b.setAttribute('aria-pressed', String(mt.id === metric));
+    b.onclick = () => {
+      metric = mt.id;
+      g.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+      drawLine();
+    };
+    g.appendChild(b);
+  }
+  const lg = $('line-legend');
+  for (const r of runs) {
+    const s = el('span'), k = el('span', 'key-line');
+    k.style.background = `var(${SERIES[r.name]})`;
+    s.append(k, document.createTextNode(NAME[r.name]));
+    lg.appendChild(s);
+  }
+})();
+let lineCursor = null, lineX = null;
+function drawLine() {
+  const host = $('line'), mt = METRICS.find(x => x.id === metric);
+  $('line-note').textContent = mt.note;
+  const W = Math.max(280, host.clientWidth), H = 260, m = {l: 50, r: 14, t: 14, b: 36};
+  const ymax = Math.max(1, ...runs.map(r => r.m[metric][r.n]));
+  const yt = ticks(ymax, 4), ytop = yt[yt.length - 1];
+  const xt = ticks(maxVisits, W < 560 ? 3 : 6).filter(v => v <= maxVisits);
+  const x = v => m.l + v / maxVisits * (W - m.l - m.r);
+  const y = v => H - m.b - v / ytop * (H - m.t - m.b);
+  lineX = x;
+  const svg = sv('svg', {width: W, height: H, role: 'img',
+    'aria-label': `${mt.label} found against node visits, for both solvers`});
+  for (const v of yt) {
+    svg.appendChild(sv('line', {x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: css(v ? '--grid' : '--axis'), 'stroke-width': 1}));
+    const t = sv('text', {x: m.l - 8, y: y(v) + 4, 'text-anchor': 'end', class: 'axis-text'});
+    t.textContent = tickText(v); svg.appendChild(t);
+  }
+  for (const v of xt) {
+    const t = sv('text', {x: x(v), y: H - m.b + 16, 'text-anchor': 'middle', class: 'axis-text'});
+    t.textContent = tickText(v); svg.appendChild(t);
+  }
+  const xl = sv('text', {x: W - m.r, y: H - 4, 'text-anchor': 'end', class: 'axis-text'});
+  xl.textContent = 'node visits →'; svg.appendChild(xl);
+  const yl = sv('text', {x: m.l, y: m.t - 4, class: 'axis-text'});
+  yl.textContent = mt.axis; svg.appendChild(yl);
+  for (const r of runs) {
+    const a = r.m[metric];
+    let d = `M${x(0)},${y(a[0])}`;
+    for (let i = 1; i <= r.n; i++) if (a[i] !== a[i - 1]) d += `H${x(i)}V${y(a[i])}`;
+    d += `H${x(r.n)}`;
+    svg.appendChild(sv('path', {d, fill: 'none', stroke: css(SERIES[r.name]), 'stroke-width': 2,
+      'stroke-linejoin': 'round', 'stroke-linecap': 'round'}));
+  }
+  for (const r of runs) {
+    svg.appendChild(sv('circle', {cx: x(r.n), cy: y(r.m[metric][r.n]), r: 4, fill: css(SERIES[r.name]),
+      stroke: css('--surface'), 'stroke-width': 2}));
+  }
+  lineCursor = sv('line', {y1: m.t, y2: H - m.b, stroke: css('--ink'), 'stroke-width': 1, opacity: 0.55});
+  svg.appendChild(lineCursor);
+  const hover = sv('line', {y1: m.t, y2: H - m.b, stroke: css('--ink-2'), 'stroke-width': 1, visibility: 'hidden'});
+  svg.appendChild(hover);
+  const hit = sv('rect', {x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: 'transparent'});
+  hit.style.cursor = 'pointer';
+  const at = e => {
+    const b = svg.getBoundingClientRect();
+    return Math.max(0, Math.min(maxVisits, Math.round((e.clientX - b.left - m.l) / (W - m.l - m.r) * maxVisits)));
+  };
+  hit.addEventListener('pointermove', e => {
+    const i = at(e);
+    hover.setAttribute('x1', x(i)); hover.setAttribute('x2', x(i)); hover.setAttribute('visibility', 'visible');
+    showTip(e, t => {
+      t.appendChild(el('div', 'head', `after ${plural(i, 'visit')}`));
+      for (const r of runs) {
+        const row = el('div', 'row'), k = el('span', 'key-line');
+        k.style.background = `var(${SERIES[r.name]})`;
+        row.append(k, el('span', 'val', fmt(r.m[metric][Math.min(i, r.n)])), el('span', 'dim',
+          NAME[r.name] + (i > r.n ? ` (finished after ${fmt(r.n)})` : '')));
+        t.appendChild(row);
+      }
+    });
+  });
+  hit.addEventListener('pointerleave', () => { hover.setAttribute('visibility', 'hidden'); hideTip(); });
+  hit.addEventListener('click', e => setPos(at(e)));
+  svg.appendChild(hit);
+  host.replaceChildren(svg);
+  placeCursors();
+}
+
+// ---- visit maps ----
+const maps = runs.map(r => {
+  const box = el('div', 'map'), head = el('div', 'map-head');
+  const name = el('h3', '', NAME[r.name]);
+  name.style.cssText = 'font-size:14px;font-weight:600;margin:0';
+  const meta = el('span', 'meta', `${plural(r.n, 'visit')}, ${fmt(r.useful)} changed something`);
+  const lg = el('span', 'legend');
+  lg.style.margin = '0';
+  for (const [label, color] of [['changed something', SERIES[r.name]], ['changed nothing', '--idle']]) {
+    const s = el('span'), k = el('span', 'key-box');
+    k.style.background = `var(${color})`;
+    s.append(k, document.createTextNode(label));
+    lg.appendChild(s);
+  }
+  head.append(name, meta, lg);
+  const wrap = el('div', 'map-wrap'), canvas = el('canvas'), cur = el('div', 'cursor');
+  canvas.setAttribute('role', 'img');
+  canvas.setAttribute('aria-label', `${NAME[r.name]}: which node each of the ${r.n} visits analysed`);
+  wrap.append(canvas, cur);
+  box.append(head, wrap);
+  $('maps').appendChild(box);
+  const g = {r, canvas, cur};
+  canvas.addEventListener('pointermove', e => {
+    const b = canvas.getBoundingClientRect(), i = Math.floor((e.clientX - b.left - g.left) / g.colW);
+    if (i < 0 || i >= r.n) { hideTip(); return; }
+    const v = r.visits[i], d = visitLines(r, i), p = r.phases[v[1]];
+    showTip(e, t => {
+      t.appendChild(el('div', 'head', `visit ${fmt(i + 1)} · ${phaseLabel(p)}`));
+      t.appendChild(el('div', 'val mono', d.node));
+      for (const s of d.lines) t.appendChild(el('div', 'dim', s));
+      if (FROM_QUEUE.has(p.kind)) t.appendChild(el('div', 'dim', queuedLine(r, i)));
+    });
+  });
+  canvas.addEventListener('pointerleave', hideTip);
+  canvas.addEventListener('click', e => {
+    const b = canvas.getBoundingClientRect(), i = Math.floor((e.clientX - b.left - g.left) / g.colW);
+    if (i >= 0 && i < r.n) setPos(i + 1);
+  });
+  return g;
+});
+function drawMap(g) {
+  const {r, canvas} = g, W = Math.max(280, canvas.parentElement.clientWidth);
+  const labels = N <= 40, strip = 20;
+  const left = labels ? Math.min(200, Math.round(W * 0.26)) : 6, right = 4;
+  const rowH = labels ? 14 : Math.min(10, 360 / N);  // below 1px rows share pixels
+  const H = strip + Math.ceil(N * rowH) + 2;
+  const dpr = devicePixelRatio || 1;
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  canvas.style.height = H + 'px';
+  const c = canvas.getContext('2d');
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  c.clearRect(0, 0, W, H);
+  const colW = (W - left - right) / maxVisits;
+  Object.assign(g, {left, colW, W});
+  const font = '11px system-ui, -apple-system, "Segoe UI", sans-serif';
+  c.font = font;
+  r.phases.forEach((p, k) => {
+    const x0 = left + p.start * colW, x1 = left + p.end * colW;
+    c.fillStyle = css(k % 2 ? '--band' : '--surface-2');
+    c.fillRect(x0, 0, Math.max(1, x1 - x0 - 1), strip - 4);
+    const full = phaseLabel(p), short = phaseShort(p);
+    const label = c.measureText(full).width + 8 < x1 - x0 ? full : c.measureText(short).width + 8 < x1 - x0 ? short : '';
+    if (label) { c.fillStyle = css('--ink-2'); c.fillText(label, x0 + 4, strip - 8); }
+    if (k) { c.fillStyle = css('--grid'); c.fillRect(Math.round(x0) - 1, strip - 4, 1, H - strip + 4); }
+  });
+  if (labels) {
+    c.fillStyle = css('--ink-2'); c.textAlign = 'right';
+    for (let j = 0; j < N; j++) {
+      let s = T.nodes[j][0];
+      while (s.length > 4 && c.measureText(s).width > left - 10) s = s.slice(0, -2);
+      if (s !== T.nodes[j][0]) s += '…';
+      c.fillText(s, left - 8, strip + j * rowH + rowH - 3);
+    }
+    c.textAlign = 'left';
+  }
+  const w = Math.max(1, colW > 3 ? colW - 1 : colW), h = Math.max(1, rowH >= 4 ? rowH - 2 : rowH);
+  for (const changed of [0, 1]) {
+    c.fillStyle = css(changed ? SERIES[r.name] : '--idle');
+    r.visits.forEach((v, i) => {
+      if (v[2] === changed) c.fillRect(left + i * colW, strip + v[0] * rowH + (rowH >= 4 ? 1 : 0), w, h);
+    });
+  }
+}
+function drawMaps() { maps.forEach(drawMap); placeCursors(); }
+
+// ---- replay ----
+const panels = runs.map(r => {
+  const p = el('div', 'panel');
+  p.dataset.s = r.name;
+  const head = el('div', 'panel-head'), k = el('span', 'key-line');
+  k.style.background = `var(${SERIES[r.name]})`;
+  const status = el('span', 'status');
+  head.append(k, el('strong', '', NAME[r.name]), status);
+  const phase = el('p', 'phase-line'), ev = el('div', 'event');
+  const queue = r.name === 'worklist' ? el('p', 'queue') : null;
+  const tiles = el('div', 'tiles' + (N > 120 ? ' dense' : ''));
+  const tileEls = T.nodes.map(([label]) => {
+    const t = el('span', 'tile', N > 120 ? '' : label);
+    t.title = label;
+    tiles.appendChild(t);
+    return t;
+  });
+  p.append(head, phase, ev);
+  if (queue) p.appendChild(queue);
+  p.appendChild(tiles);
+  $('panels').appendChild(p);
+  return {r, status, phase, ev, queue, tileEls};
+});
+(function tileLegend() {
+  const items = [
+    ['being analysed', 'tile both'], ['queued (worklist)', 'tile', `border:2px solid var(--s2)`],
+    ['visited earlier in this full round', 'tile both-w'], ['changed by this visit', 'tile', 'outline:2px solid var(--ink);outline-offset:1px'],
+    ['not found yet', 'tile hidden'],
+  ];
+  for (const [label, cls, style] of items) {
+    const s = el('span'), t = el('span', cls);
+    if (style) t.style.cssText = style;
+    s.append(t, document.createTextNode(label));
+    $('tile-legend').appendChild(s);
+  }
+})();
+let pos = 0;
+function stateAt(r, k) {
+  // the queue after k visits, and the nodes visited so far in the current phase
+  const q = [];
+  let head = 0;
+  for (let i = 0; i < k; i++) {
+    const v = r.visits[i], p = r.phases[v[1]];
+    if (p.start === i) q.push(...p.queued);
+    if (FROM_QUEUE.has(p.kind)) head++;
+    q.push(...v[6]);
+  }
+  return q.slice(head);
+}
+function renderPanel(P) {
+  const r = P.r, k = Math.min(pos, r.n), i = k - 1;
+  const cur = i >= 0 && pos <= r.n ? r.visits[i] : null;
+  const p = cur ? r.phases[cur[1]] : null;
+  P.status.textContent = pos === 0 ? `0 of ${fmt(r.n)} visits`
+    : pos > r.n ? `finished after ${fmt(r.n)} visits` : `visit ${fmt(k)} of ${fmt(r.n)} · ${phaseLabel(p)}`;
+  P.phase.textContent = pos === 0
+    ? (r.name === 'worklist' ? 'Not started. The queue holds the roots.' : 'Not started. Only the roots are known.')
+    : pos > r.n ? `Done: a full round changed nothing. ${fmt(r.useful)} of the ${fmt(r.n)} visits changed something.`
+    : phaseText(r, p);
+  P.ev.replaceChildren();
+  if (cur) {
+    const d = visitLines(r, i);
+    const what = el('div', 'what');
+    what.append(document.createTextNode('Analysed '), el('code', '', d.node));
+    const ul = el('ul');
+    for (const s of d.lines) ul.appendChild(el('li', '', s));
+    if (FROM_QUEUE.has(p.kind)) ul.appendChild(el('li', '', queuedLine(r, i)));
+    P.ev.append(what, ul);
+  }
+  let queued = new Set();
+  if (P.queue) {
+    const q = pos > r.n ? [] : pos === 0 ? r.phases[0].queued : stateAt(r, k);
+    queued = new Set(q);
+    P.queue.textContent = q.length
+      ? `Queue (${fmt(q.length)}): ` + listText(q.map(x => T.nodes[x][0]), 12)
+      : 'Queue: empty.';
+  }
+  const done = new Set();
+  if (p && SWEEP.has(p.kind)) for (let j = p.start; j < i; j++) done.add(r.visits[j][0]);
+  const touched = new Set();
+  if (cur) {
+    cur[3].forEach(x => { const n = T.keys[x][2]; if (n >= 0) touched.add(n); });
+    cur[4].forEach(x => touched.add(x));
+  }
+  P.tileEls.forEach((t, j) => {
+    const found = r.seen[j] >= 0 && r.seen[j] <= k;
+    let cls = 'tile';
+    if (!found) cls += ' hidden';
+    else {
+      if (cur && cur[0] === j) cls += ' cur';
+      else if (done.has(j)) cls += ' done';
+      if (queued.has(j)) cls += ' queued';
+      if (touched.has(j)) cls += ' touched';
+    }
+    if (t.className !== cls) t.className = cls;
+  });
+}
+function placeCursors() {
+  for (const g of maps) {
+    if (g.colW === undefined) continue;
+    g.cur.style.left = (g.left + Math.min(pos, maxVisits) * g.colW) + 'px';
+    g.cur.style.display = pos === 0 ? 'none' : '';
+  }
+  if (lineCursor && lineX) {
+    lineCursor.setAttribute('x1', lineX(pos)); lineCursor.setAttribute('x2', lineX(pos));
+    lineCursor.setAttribute('visibility', pos === 0 ? 'hidden' : 'visible');
+  }
+}
+let frame = 0;
+function render() {
+  frame = 0;
+  panels.forEach(renderPanel);
+  $('slider').value = String(pos);
+  $('pos').textContent = `${fmt(pos)} of ${fmt(maxVisits)} visits`;
+  placeCursors();
+}
+function setPos(p) {
+  pos = Math.max(0, Math.min(maxVisits, Math.round(p)));
+  if (!frame) frame = requestAnimationFrame(render);
+}
+(function controls() {
+  const slider = $('slider');
+  slider.max = String(maxVisits);
+  slider.addEventListener('input', () => { stop(); setPos(+slider.value); });
+  const sp = $('speed');
+  const speeds = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500];
+  const want = maxVisits / 20;
+  const best = speeds.reduce((a, b) => Math.abs(Math.log(b / want)) < Math.abs(Math.log(a / want)) ? b : a);
+  for (const s of speeds) {
+    const o = el('option', '', `${fmt(s)}/s`);
+    o.value = String(s);
+    if (s === best) o.selected = true;
+    sp.appendChild(o);
+  }
+  let playing = false, last = 0, acc = 0;
+  const btn = $('b-play');
+  function tick(t) {
+    if (!playing) return;
+    acc += (t - last) / 1000 * +sp.value;
+    last = t;
+    if (acc >= 1) { setPos(pos + Math.floor(acc)); acc -= Math.floor(acc); }
+    if (pos >= maxVisits) { stop(); return; }
+    requestAnimationFrame(tick);
+  }
+  function stop() { playing = false; btn.textContent = 'Play'; }
+  btn.onclick = () => {
+    if (playing) { stop(); return; }
+    if (pos >= maxVisits) setPos(0);
+    playing = true; btn.textContent = 'Pause'; acc = 0; last = performance.now();
+    requestAnimationFrame(tick);
+  };
+  $('b-start').onclick = () => { stop(); setPos(0); };
+  $('b-end').onclick = () => { stop(); setPos(maxVisits); };
+  $('b-prev').onclick = () => { stop(); setPos(pos - 1); };
+  $('b-next').onclick = () => { stop(); setPos(pos + 1); };
+})();
+
+// ---- phase table ----
+(function phaseTable() {
+  const t = $('phases'), head = t.createTHead().insertRow();
+  for (const [s, c] of [['Solver', ''], ['Phase', ''], ['Visits', 'num'], ['Changed something', 'num'], ['Changed nothing', 'num']]) head.appendChild(el('th', c, s));
+  const body = t.createTBody();
+  for (const r of runs) for (const p of r.phases) {
+    const tr = body.insertRow(), n = p.end - p.start;
+    tr.appendChild(el('td', '', NAME[r.name]));
+    tr.appendChild(el('td', '', phaseLabel(p) + (p.decos ? ` (+${plural(p.decos, 'decorator')})` : '')));
+    tr.appendChild(el('td', 'num', fmt(n)));
+    tr.appendChild(el('td', 'num', fmt(p.useful)));
+    tr.appendChild(el('td', 'num', fmt(n - p.useful)));
+  }
+  if (runs.reduce((a, r) => a + r.phases.length, 0) <= 16) $('phase-details').open = true;
+})();
+
+// ---- drawing, resizing, theme changes ----
+let redraw = 0;
+const drawAll = () => { redraw = 0; drawLine(); drawMaps(); };
+new ResizeObserver(() => { if (!redraw) redraw = requestAnimationFrame(drawAll); }).observe(document.querySelector('main'));
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', drawAll);
+new MutationObserver(drawAll).observe(document.documentElement, {attributes: true, attributeFilter: ['data-theme']});
+drawAll();
+const fromHash = /(?:^#|&)visit=(\d+)/.exec(location.hash);  // e.g. page.html#visit=40
+if (fromHash) pos = Math.min(maxVisits, +fromHash[1]);
+render();
+</script>
+</body>
+</html>

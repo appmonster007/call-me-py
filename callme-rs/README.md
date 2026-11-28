@@ -11,7 +11,7 @@ the same JSON, DOT and saved-state files, and gives the same results as the Pyth
 cargo build --release
 target/release/callme prog.py -o graph.json                          # same flags as python -m callme
 target/release/callme prog.py --format dot --contexts --id-style short -o /dev/stdout
-target/release/callme ../examples/project/main.py --id-style module -o graph.json
+target/release/callme ../examples/project-1/main.py --id-style module -o graph.json
 target/release/callme prog.py --save-state s.json -o a.json           # saved states work across
 target/release/callme prog.py --load-state s.json --include-unreachable -o b.json   # both versions
 target/release/callme prog.py --solver worklist -o graph.json         # as python -m callme --solver worklist
@@ -142,7 +142,7 @@ examples and on PyPI packages, run from site-packages:
 
 | Entry | Python | Rust (rounds) | Rust (worklist) |
 |---|---|---|---|
-| `examples/project/main.py` | 90 ms | 3 ms | 3 ms |
+| `examples/project-1/main.py` | 90 ms | 3 ms | 3 ms |
 | `callme/analysis/__init__.py` (the analyzer's own package) | 697 ms | 46 ms | 45 ms |
 | `requests/__init__.py` (75 modules) | 2.27 s | 119 ms | 114 ms |
 | `jinja2/__init__.py` | 1.61 s | 87 ms | 82 ms |

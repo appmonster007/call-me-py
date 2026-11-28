@@ -19,7 +19,7 @@ from callme.analysis import Facts, PassState, State, init_state, solve, solve_wo
 from callme.frontend import Program, build_program, parse_file
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
-ENTRIES = sorted([*EXAMPLES.glob("*.py"), EXAMPLES / "project" / "main.py",
+ENTRIES = sorted([*EXAMPLES.glob("*.py"), EXAMPLES / "project-1" / "main.py",
                   *(EXAMPLES / "cases").glob("*/*.py"), *(EXAMPLES / "cases").glob("*/*/main.py")])
 MODES = {"flow": {}, "fi-unreachable": {"flow_sensitive": False, "include_unreachable": True}}
 
@@ -120,7 +120,7 @@ def _canonical(text: str) -> Any:
 
 
 def test_cli_solver_option(tmp_path: Path) -> None:
-    entry = str(EXAMPLES / "project" / "main.py")
+    entry = str(EXAMPLES / "project-1" / "main.py")
     a, b = tmp_path / "a.json", tmp_path / "b.json"
     assert cli([entry, "-o", str(a)]) == 0
     assert cli([entry, "--solver", "worklist", "-o", str(b)]) == 0

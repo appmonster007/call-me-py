@@ -62,8 +62,8 @@ def default_entries(root: Path) -> list[str]:
     """Return every example entry of `root`, as paths relative to it."""
     ex = root / "examples"
     out = [str(p.relative_to(root)) for p in sorted(ex.glob("*.py"))]
-    if (ex / "project" / "main.py").is_file():
-        out.append("examples/project/main.py")
+    if (ex / "project-1" / "main.py").is_file():
+        out.append("examples/project-1/main.py")
     cases = ex / "cases"
     for p in sorted(cases.rglob("*.py")):
         rel = p.relative_to(cases)
