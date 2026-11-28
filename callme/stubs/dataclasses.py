@@ -25,7 +25,7 @@ def _apply_dataclass(it: Host, cls_vals: Vals) -> Vals:
     """
     for t in cls_vals:
         if isinstance(t, ClassObj) and not it.readonly:
-            if "__init__" not in it.state.class_attrs.get(t.cls, {}):
+            if not it.state.has_own_class_attr(t.cls, "__init__"):
                 it.state.add_class_attr(t.cls, "__init__", frozenset([Builtin("<dataclass_init>")]))
     return cls_vals
 
@@ -71,7 +71,7 @@ def _dataclass_init(it: Host, a: Args, site: Site) -> Vals:
         if isinstance(obj, Instance):
             seen: set[str] = set()
             for c in it.state.mro(obj.cls):
-                for attr, toks in list(it.state.class_attrs.get(c, {}).items()):
+                for attr, toks in it.state.class_attr_items(c):
                     if attr in seen:
                         continue
                     seen.add(attr)

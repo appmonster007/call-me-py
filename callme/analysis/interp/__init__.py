@@ -70,6 +70,9 @@ def analyze(node: Node, state: State, prog: Program,
     env  environment to start from and join; defaults to the one stored for `node` in `state`
     """
     it = Interp(prog, state, node)
+    state.read(("entry", node))
+    state.read(("env", node))
+    state.read(("extern", node.func))
     it.env = dict(state.entry.get(node, {})) if node.ctx.merged else dict(node.ctx.params)
     known = state.envs.get(node, {}) if env is None else env
     if state.flow:  # callee writes are applied at call sites; `known` only joins the summary

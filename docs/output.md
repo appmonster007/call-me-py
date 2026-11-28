@@ -28,6 +28,7 @@ it imports is loaded too, transitively. Modules are looked up in each entry's ro
 | `--print-graph` | write the lexical nesting edges and every call site to stderr |
 | `--save-state PATH` | save the solver state after this run |
 | `--load-state PATH` | resume from a state saved for the same, unchanged files |
+| `--solver rounds\|worklist` | fixpoint algorithm: `rounds` (the default) analyses every node in every round; `worklist` re-analyses only the nodes whose inputs changed, which is faster on large programs (see [analysis.md](analysis.md) §3) |
 
 A two-pass run from the shell, with reachable code first and then everything else:
 

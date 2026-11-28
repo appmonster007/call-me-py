@@ -30,6 +30,7 @@ class ModuleLayer(NameLayer, ABC):
             if info is not None and info.func is not None:
                 mod_node = Node(info.func, Ctx())
                 self.state.register(mod_node)
+                self.state.read(("writes", mod_node))
                 if self.flow:
                     mw = self.state.writes.get(mod_node)
                     if mw:
@@ -46,6 +47,7 @@ class ModuleLayer(NameLayer, ABC):
         out = EMPTY
         body = self.prog.modules[name].func if name in self.prog.modules else None
         if body is not None:
+            self.state.read(("extern", body))
             out = (self.state.union_env(body, attr)
                    | self.state.extern.get(body, {}).get(attr, EMPTY))
         sub = f"{name}.{attr}"

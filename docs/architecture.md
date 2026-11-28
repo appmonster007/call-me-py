@@ -93,7 +93,9 @@ the fixpoint.
 | `state.py` | `State`, `Env`, `Writes`, `join_envs`, `mk_closure`, `MAX_DEPTH` |
 | `interp/` | `Interp`, `analyze`, and the layers below |
 | `pipeline.py` | generic multi-pass fixpoint driver: `Pass`, `PassState`, `Facts`, `run_passes` |
-| `solver.py` | the call graph pass: `init_state`, `step`, `CallGraphPass`, `solve`, `DEFAULT_MAX_CONTEXTS` |
+| `solver.py` | the call graph pass: `init_state`, `visit` (one node), `step` (one round), `confirm_decorators`, `CallGraphPass`, `solve`, `DEFAULT_MAX_CONTEXTS` |
+| `worklist.py` | `solve_worklist`: the same fixpoint, re-analysing only the nodes whose inputs changed (`solver="worklist"`) |
+| `deps.py` | the worklist's dependency keys `DepKey` and its bookkeeping `Deps` |
 
 **`output/`**: results.
 
@@ -204,11 +206,16 @@ contexts.
 | `writes` | `Node -> (FuncId -> Env)` | per-node `global`, `nonlocal` and module-attribute writes (direct and transitive), applied back at call sites in flow mode |
 | `bases`, `metaclasses` | `ClassId -> ...` | direct user bases and metaclasses (`State.mro` computes and caches the MRO) |
 | `unknown_decos` | `set[tuple[Node, Site]]` | decorator sites confirmed unresolved after fixpoint convergence, treated as identity |
+| `pending_decos` | `set[tuple[Node, Site]]` | transient: decorator sites that evaluated to `EMPTY` in the current round, confirmed into `unknown_decos` once the solver is quiet |
 | `changed` | `bool` | set by any write that grew something during the current round |
+| `deps` | `Deps \| None` | transient: while the worklist solver runs, who read which `DepKey` and which keys grew; not copied, saved or compared |
 
-Writes go through joining helpers, all of which set `changed`: `register`, `resolve`,
-`add_class_attr`, `add_inst_attr`, `add_heap`, `add_extern`, `add_write`, `add_bases`,
-`add_metaclass`. `solver.step` joins `envs`, `ret` and `edges`.
+Writes go through joining helpers, all of which report what grew with `State.grew` (which
+sets `changed`): `register`, `resolve`, `add_class_attr`, `add_inst_attr`, `add_heap`,
+`add_extern`, `add_write`, `add_bases`, `add_metaclass`. `solver.visit` joins `envs`, `ret`
+and `edges`. Reads that the worklist solver must know about go through `State.read`, which
+`mro`, `lookup_class_attr`, `has_class_attr`, `class_attr_items`, `has_own_class_attr`,
+`deref` and `union_env` call themselves.
 
 ## Where to look
 
@@ -232,6 +239,7 @@ Files are relative to `callme/`; `interp/` is `analysis/interp/`.
 | How are the MRO and class attribute lookups computed? | `State.mro`, `State.lookup_class_attr` (`analysis/state.py`) |
 | How does a builtin or stdlib callable behave? | `stubs/`, the module named after its library (the `@stub` registry is in `stubs/registry.py`) |
 | What does one round do, and what is the global loop? | `solver.step`, `pipeline.run_passes` |
+| Which nodes does the worklist solver re-analyse, and why? | `worklist.solve_worklist`, `State.read`, `State.grew`, `deps.DepKey` |
 | What are the roots, and what does `include_unreachable` do? | `solver.init_state` |
 | How are locals, signatures and qualnames computed? | `ProgramBuilder.add_module` (`frontend/builder.py`), `scope_locals`, `make_sig` (`frontend/scopes.py`) |
 | Which files are loaded, and how is a module name resolved? | `parse_files`, `_Loader.find`, `_Loader.imports`, `entry_module` (`frontend/loader.py`), `absolute_module` (`frontend/builder.py`) |

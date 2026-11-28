@@ -130,7 +130,7 @@ def _object_setattr(it: Host, a: Args, site: Site) -> Vals:
         if isinstance(obj, Instance):
             seen: set[str] = set()
             for c in it.state.mro(obj.cls):
-                for attr, toks in list(it.state.class_attrs.get(c, {}).items()):
+                for attr, toks in it.state.class_attr_items(c):
                     if attr in seen:
                         continue
                     seen.add(attr)

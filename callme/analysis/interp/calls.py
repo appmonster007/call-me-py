@@ -49,6 +49,7 @@ class CallLayer(ModuleLayer, ABC):
         """
         if tok.parent is not None:
             it = type(self)(self.prog, self.state, tok.parent, readonly=True)
+            self.state.read(("env", tok.parent))
             it.env = dict(self.state.envs.get(tok.parent, {}))
         else:
             it = type(self)(self.prog, self.state, None, readonly=True,
@@ -223,6 +224,7 @@ class CallLayer(ModuleLayer, ABC):
                     target = self.state.resolve(tok.func, params, tok.parent)
                     self.calls.append((site, target))
                     if self.flow:
+                        self.state.read(("writes", target))
                         tw = self.state.writes.get(target)
                         if tw:
                             for owner, env in tw.items():
@@ -232,6 +234,7 @@ class CallLayer(ModuleLayer, ABC):
                         if can_kill and all_closures:
                             tk = self._must_kills_for_closure(tok)
                             kills = set(tk) if kills is None else (kills & tk)
+                self.state.read(("ret", target))
                 out |= self.state.ret.get(target, EMPTY)
         finally:
             if guard_poly:

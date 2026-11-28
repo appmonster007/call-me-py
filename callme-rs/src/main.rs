@@ -7,7 +7,6 @@
 //!
 //! The options are those of the Python version, parsed the way `argparse` does (long options
 //! may be abbreviated to a unique prefix, and take their value as `--opt V` or `--opt=V`).
-//! `--solver worklist` is the only option the Python version does not have.
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -57,7 +56,7 @@ options:
   --load-state PATH     resume from a state saved for these files
   --save-state PATH     save the solver state after this pass
   --solver {rounds,worklist}
-                        fixpoint algorithm: rounds (as the Python version) or worklist
+                        fixpoint algorithm: rounds (every node each round) or worklist
                         (re-analyse only nodes whose inputs changed)
   -o, --output OUTPUT   write the graph here; without it nothing is printed";
 

@@ -8,12 +8,15 @@
 
 Every pass only joins (never overwrites), so results grow monotonically and
 re-running a pass on its own output changes nothing. To combine this analysis
-with others, use `CallGraphPass` with `pipeline.run_passes`.
+with others, use `CallGraphPass` with `pipeline.run_passes`. `solver="worklist"`
+reaches the same kind of fixpoint with `worklist.solve_worklist`, which
+re-analyses only the nodes whose inputs changed.
 """
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 from ..frontend import Program
 from ..model import EMPTY, Ctx, Edge, Node
@@ -22,6 +25,7 @@ from .pipeline import Facts, PassState, run_passes
 from .state import State
 
 DEFAULT_MAX_CONTEXTS = 16
+SolverKind = Literal["rounds", "worklist"]  # the fixpoint algorithm of `solve`
 
 
 def init_state(prog: Program, state: State | None = None, *,
@@ -64,10 +68,56 @@ def init_state(prog: Program, state: State | None = None, *,
     return state
 
 
+def visit(prog: Program, state: State, node: Node) -> bool:
+    """Analyse `node` once and join its environment, return value and call edges into `state`.
+
+    Returns True if any of the three grew. What `analyze` writes directly (contexts, attribute
+    tables, the heap, ...) sets `state.changed` but does not count here. A grown environment
+    or return value is reported to the worklist solver through `State.grew`.
+    """
+    env, ret, calls = analyze(node, state, prog)
+    changed = False
+    old_env = state.envs.get(node, {})
+    new_env = dict(old_env)
+    for k, v in env.items():
+        new_env[k] = new_env.get(k, EMPTY) | v
+    if new_env != old_env:
+        state.envs[node] = new_env
+        state.grew(("env", node))
+        state.grew(("func_env", node.func))
+        changed = True
+    old_ret = state.ret.get(node, EMPTY)
+    if not ret <= old_ret:
+        state.ret[node] = old_ret | ret
+        state.grew(("ret", node))
+        changed = True
+    for site, callee in calls:
+        edge = Edge(node, site, callee)
+        if edge not in state.edges:
+            state.edges.add(edge)
+            changed = True
+    return changed
+
+
+def confirm_decorators(state: State) -> bool:
+    """Confirm the decorator sites that are still unresolved as the identity.
+
+    Moves every site of `state.pending_decos` that is not yet in `state.unknown_decos` there,
+    and clears `pending_decos`. Call it after a round that changed nothing else. Returns True
+    if any site is new.
+    """
+    new_unknown = state.pending_decos - state.unknown_decos
+    state.pending_decos.clear()
+    if not new_unknown:
+        return False
+    state.unknown_decos |= new_unknown
+    return True
+
+
 def step(prog: Program, state: State) -> State:
     """Analyse every known node once and join the results into `state`, in place.
 
-    Each node's environment, return value and call edges are joined into the state.
+    Each node's environment, return value and call edges are joined into the state (`visit`).
     `state.changed` is True afterwards if anything grew, including the contexts and tables
     that `analyze` writes directly. When a round makes no other changes, any decorator sites
     that still evaluated to `EMPTY` are confirmed unresolved in `state.unknown_decos` (so the
@@ -76,28 +126,10 @@ def step(prog: Program, state: State) -> State:
     state.changed = False
     state.pending_decos.clear()
     for node in list(state.order):
-        env, ret, calls = analyze(node, state, prog)
-        old_env = state.envs.get(node, {})
-        new_env = dict(old_env)
-        for k, v in env.items():
-            new_env[k] = new_env.get(k, EMPTY) | v
-        if new_env != old_env:
-            state.envs[node] = new_env
+        if visit(prog, state, node):
             state.changed = True
-        old_ret = state.ret.get(node, EMPTY)
-        if not ret <= old_ret:
-            state.ret[node] = old_ret | ret
-            state.changed = True
-        for site, callee in calls:
-            edge = Edge(node, site, callee)
-            if edge not in state.edges:
-                state.edges.add(edge)
-                state.changed = True
-    if not state.changed and state.pending_decos:
-        new_unknown = state.pending_decos - state.unknown_decos
-        if new_unknown:
-            state.unknown_decos |= new_unknown
-            state.changed = True
+    if not state.changed and confirm_decorators(state):
+        state.changed = True
     state.pending_decos.clear()
     return state
 
@@ -106,30 +138,44 @@ def step(prog: Program, state: State) -> State:
 class CallGraphPass:
     """The call graph analysis as a pipeline pass, whose state is a `State`.
 
-    The fields are passed to `init_state`; None for `max_contexts` or `flow_sensitive` means
-    the default for a new state, or the value of a state being resumed.
+    The fields except `solver` and `name` are passed to `init_state`; None for
+    `max_contexts` or `flow_sensitive` means the default for a new state, or the value of a
+    state being resumed.
+
+    solver  "rounds" steps every node once per pipeline round (`step`); "worklist" runs the
+            pass to its fixpoint in each step (`worklist.solve_worklist`)
     """
 
     include_unreachable: bool = False
     max_contexts: int | None = None
     flow_sensitive: bool | None = None  # None: True for a fresh state, else the state's own
+    solver: SolverKind = "rounds"
     name: str = "callgraph"
 
     def init(self, prog: Program, _facts: Facts, state: PassState | None) -> State:
-        """Return the pass state from `init_state`; raise `TypeError` for a non-`State` state."""
+        """Return the pass state from `init_state`.
+
+        Raises `ValueError` for an unknown `solver` and `TypeError` for a non-`State` state.
+        """
+        if self.solver not in get_args(SolverKind):
+            raise ValueError(f"unknown solver {self.solver!r}: expected 'rounds' or 'worklist'")
         if state is not None and not isinstance(state, State):
             raise TypeError(f"{self.name} state must be a State, not a {type(state).__name__}")
         return init_state(prog, state, include_unreachable=self.include_unreachable,
                           max_contexts=self.max_contexts, flow_sensitive=self.flow_sensitive)
 
     def step(self, prog: Program, facts: Facts) -> bool:
-        """Run one solver round on the call graph state; return True if it changed."""
-        return step(prog, facts.get(self.name, State)).changed
+        """Run one solver round (or, with the worklist, the whole fixpoint); return True if it changed."""
+        state = facts.get(self.name, State)
+        if self.solver == "worklist":
+            from .worklist import solve_worklist  # worklist imports this module
+            return solve_worklist(prog, state).changed
+        return step(prog, state).changed
 
 
 def solve(prog: Program, state: State | None = None, *, include_unreachable: bool = False,
           max_contexts: int | None = None, flow_sensitive: bool | None = None,
-          max_rounds: int = 10_000, inplace: bool = False,
+          max_rounds: int = 10_000, inplace: bool = False, solver: SolverKind = "rounds",
           on_round: Callable[[int, State], None] | None = None) -> State:
     """Run the call graph pass to a fixpoint, starting from `state` or from an empty state.
 
@@ -140,9 +186,12 @@ def solve(prog: Program, state: State | None = None, *, include_unreachable: boo
     flow_sensitive  False treats each local as the union of all its bindings, which is
                     cheaper but less precise (see `analysis.interp`)
     max_rounds      maximum number of rounds before raising `RuntimeError`
+    solver          "rounds" (default) analyses every node in every round; "worklist"
+                    re-analyses only the nodes whose inputs changed, then confirms the
+                    fixpoint with one full round (see `worklist.solve_worklist`)
     on_round        called as `on_round(round, state)` after each round, e.g. to record a trace
     """
-    p = CallGraphPass(include_unreachable, max_contexts, flow_sensitive)
+    p = CallGraphPass(include_unreachable, max_contexts, flow_sensitive, solver)
     facts = Facts(prog.fingerprint, {p.name: state} if state is not None else None)
     hook: Callable[[int, Facts], None] | None = None if on_round is None else (
         lambda rnd, f: on_round(rnd, f.get(p.name, State)))

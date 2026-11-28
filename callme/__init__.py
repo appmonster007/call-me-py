@@ -18,7 +18,7 @@ Usage:
 import os
 from collections.abc import Iterable
 
-from .analysis import CallGraphPass, Facts, Pass, State, run_passes, solve
+from .analysis import CallGraphPass, Facts, Pass, SolverKind, State, run_passes, solve
 from .frontend import build_program, parse_files
 from .output import (CallGraph, build_callgraph, load_state, save_state, to_dict, to_dot,
                      to_icfg_dot, to_json)
@@ -27,7 +27,7 @@ from .output import (CallGraph, build_callgraph, load_state, save_state, to_dict
 def analyze_source(source: str, filename: str = "<string>", id_style: str = "full", *,
                    state: State | None = None, include_unreachable: bool = False,
                    max_contexts: int | None = None, flow_sensitive: bool | None = None,
-                   max_rounds: int = 10_000) -> CallGraph:
+                   max_rounds: int = 10_000, solver: SolverKind = "rounds") -> CallGraph:
     """Parse Python `source`, run the call graph fixpoint solver, and return a `CallGraph`.
 
     Chains `build_program`, `solve`, and `build_callgraph`. The source is a single
@@ -46,11 +46,13 @@ def analyze_source(source: str, filename: str = "<string>", id_style: str = "ful
     flow_sensitive       track locals per program point instead of merging all
                          bindings (default True, or `state`'s mode when resuming)
     max_rounds           maximum fixpoint iterations before raising `RuntimeError`
+    solver               fixpoint algorithm: "rounds" (every node in every round) or
+                         "worklist" (re-analyse only the nodes whose inputs changed)
     """
     prog = build_program(source, filename)
     state = solve(prog, state, include_unreachable=include_unreachable,
                   max_contexts=max_contexts, flow_sensitive=flow_sensitive,
-                  max_rounds=max_rounds)
+                  max_rounds=max_rounds, solver=solver)
     return build_callgraph(prog, state, id_style)
 
 
@@ -58,7 +60,7 @@ def analyze_files(paths: Iterable[str | os.PathLike[str]], id_style: str = "full
                   search_path: Iterable[str | os.PathLike[str]] = (),
                   state: State | None = None, include_unreachable: bool = False,
                   max_contexts: int | None = None, flow_sensitive: bool | None = None,
-                  max_rounds: int = 10_000) -> CallGraph:
+                  max_rounds: int = 10_000, solver: SolverKind = "rounds") -> CallGraph:
     """Analyse the entry files at `paths` and the project modules they import; return a `CallGraph`.
 
     Chains `parse_files` (which reads the files as UTF-8), `solve`, and
@@ -82,11 +84,13 @@ def analyze_files(paths: Iterable[str | os.PathLike[str]], id_style: str = "full
     flow_sensitive       track locals per program point instead of merging all
                          bindings (default True, or `state`'s mode when resuming)
     max_rounds           maximum fixpoint iterations before raising `RuntimeError`
+    solver               fixpoint algorithm: "rounds" (every node in every round) or
+                         "worklist" (re-analyse only the nodes whose inputs changed)
     """
     prog = parse_files(paths, search_path=search_path)
     state = solve(prog, state, include_unreachable=include_unreachable,
                   max_contexts=max_contexts, flow_sensitive=flow_sensitive,
-                  max_rounds=max_rounds)
+                  max_rounds=max_rounds, solver=solver)
     return build_callgraph(prog, state, id_style)
 
 
@@ -94,7 +98,7 @@ def analyze_file(path: str | os.PathLike[str], id_style: str = "full", *,
                  search_path: Iterable[str | os.PathLike[str]] = (),
                  state: State | None = None, include_unreachable: bool = False,
                  max_contexts: int | None = None, flow_sensitive: bool | None = None,
-                 max_rounds: int = 10_000) -> CallGraph:
+                 max_rounds: int = 10_000, solver: SolverKind = "rounds") -> CallGraph:
     """Analyse the file at `path` and the project modules it imports, and return a `CallGraph`.
 
     Same as `analyze_files([path], ...)`, which describes every parameter. The
@@ -103,7 +107,7 @@ def analyze_file(path: str | os.PathLike[str], id_style: str = "full", *,
     """
     return analyze_files([path], id_style, search_path=search_path, state=state,
                          include_unreachable=include_unreachable, max_contexts=max_contexts,
-                         flow_sensitive=flow_sensitive, max_rounds=max_rounds)
+                         flow_sensitive=flow_sensitive, max_rounds=max_rounds, solver=solver)
 
 
 __all__ = ["analyze_source", "analyze_file", "analyze_files",

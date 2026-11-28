@@ -9,6 +9,7 @@ Usage:
   python -m callme FILE [FILE ...] -o OUT [--format json|dot|icfg] [--contexts]
                                [--returns] [--icfg] [--flow-insensitive]
                                [--path DIR] [--load-state S] [--save-state S]
+                               [--solver rounds|worklist]
 
 Imported modules are looked up in each FILE's root directory, then in every
 `--path DIR`. Multi-pass from the shell: `--save-state` writes the solver state
@@ -78,13 +79,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--load-state", metavar="PATH",
                     help="resume from a state saved for these files")
     ap.add_argument("--save-state", metavar="PATH", help="save the solver state after this pass")
+    ap.add_argument("--solver", choices=["rounds", "worklist"], default="rounds",
+                    help="fixpoint algorithm: rounds (every node each round) or worklist"
+                         + " (re-analyse only nodes whose inputs changed)")
     ap.add_argument("-o", "--output", help="write the graph here; without it nothing is printed")
     a = ap.parse_args(argv)
     state = (load_state(parse_files(a.files, search_path=a.path), a.load_state)
              if a.load_state else None)
     cg = analyze_files(a.files, id_style=a.id_style, search_path=a.path,
                        include_unreachable=a.include_unreachable, max_contexts=a.max_contexts,
-                       flow_sensitive=a.flow_sensitive, state=state)
+                       flow_sensitive=a.flow_sensitive, state=state, solver=a.solver)
     if a.save_state:
         save_state(cg.state, a.save_state)
     if a.print_graph:

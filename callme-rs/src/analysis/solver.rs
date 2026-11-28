@@ -29,7 +29,7 @@ pub const DEFAULT_MAX_CONTEXTS: usize = 16;
 /// Which fixpoint algorithm `solve` uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Solver {
-    /// analyse every node once per round, as the Python version does
+    /// analyse every node once per round
     #[default]
     Rounds,
     /// re-analyse only nodes whose inputs changed, then confirm with one full round

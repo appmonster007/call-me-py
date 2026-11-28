@@ -71,6 +71,24 @@ make(double)(2)
 
 Values only grow and the abstract domain is finite (§4), so the loop terminates.
 
+**The worklist solver** (`solver="worklist"`, `--solver worklist`, `worklist.solve_worklist`)
+reaches the same fixpoint without analysing every node in every round:
+
+1. While a node is analysed, `State.read` records which parts of the state it reads: a
+   `deps.DepKey` such as `("ret", callee)`, `("env", parent)`, `("class", cls)`,
+   `("inst", obj)`, `("heap", box)` or `("hierarchy", None)`.
+2. A join that grows a key (`State.grew`) queues every node that read it. A newly registered
+   node is queued too.
+3. When the queue is empty, the pending decorator sites are confirmed as unresolved (as after a
+   quiet round), and their nodes are queued.
+4. Last, one full round (`solver.step`) confirms the fixpoint. If it still changes something,
+   a read was not recorded. A `RuntimeWarning` reports it, and solving goes on with every node
+   queued. So the worklist stops on the same condition as the round solver.
+
+The results equal the round solver's, except where a function uses up its context budget.
+There, the visiting order decides which contexts are created before the widened node `f[*]`
+takes the rest, so the contexts can differ. The function-level graph does not.
+
 ## 4. Keeping it finite
 
 | Bound | Default | Past it |

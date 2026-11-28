@@ -118,11 +118,15 @@ class NameLayer(BaseLayer, ABC):
             pinfo = self.prog.funcs[f]
             if name in pinfo.locals:
                 if parent_node is not None:
+                    self.state.read(("env", parent_node))
                     return self.state.envs.get(parent_node, {}).get(name, EMPTY)
                 return self.state.union_env(f, name)
             if pinfo.kind == "module":
-                val = (self.state.envs.get(parent_node, {}).get(name, EMPTY)
-                       if parent_node is not None else self.state.union_env(f, name))
+                if parent_node is not None:
+                    self.state.read(("env", parent_node))
+                    val = self.state.envs.get(parent_node, {}).get(name, EMPTY)
+                else:
+                    val = self.state.union_env(f, name)
                 if val:
                     return val
             parent_node = parent_node.ctx.parent if parent_node is not None else None

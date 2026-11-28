@@ -36,8 +36,8 @@ fn enqueue(queue: &mut VecDeque<NodeId>, queued: &mut FxHashSet<NodeId>, n: Node
 
 /// Run `state` to its fixpoint, visiting only nodes whose inputs changed.
 ///
-/// `state.changed` is true afterwards if anything grew. A second call on the result changes
-/// nothing (it amounts to one full round).
+/// `state.changed` is true afterwards if anything grew, a new call edge included. A second
+/// call on the result changes nothing.
 pub fn solve_worklist(prog: &Program, state: &mut State) {
     let mut any_change = false;
     state.deps = Some(Box::<Deps>::default());
@@ -55,8 +55,8 @@ pub fn solve_worklist(prog: &Program, state: &mut State) {
             if let Some(d) = state.deps.as_deref_mut() {
                 d.current = Some(n);
             }
-            visit(prog, state, n);
-            any_change |= state.changed;
+            let grew = visit(prog, state, n);
+            any_change |= grew || state.changed;
             let Some(d) = state.deps.as_deref_mut() else {
                 break;
             };

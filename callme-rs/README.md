@@ -14,7 +14,7 @@ target/release/callme prog.py --format dot --contexts --id-style short -o /dev/s
 target/release/callme ../examples/project/main.py --id-style module -o graph.json
 target/release/callme prog.py --save-state s.json -o a.json           # saved states work across
 target/release/callme prog.py --load-state s.json --include-unreachable -o b.json   # both versions
-target/release/callme prog.py --solver worklist -o graph.json         # the only Rust-only option
+target/release/callme prog.py --solver worklist -o graph.json         # as python -m callme --solver worklist
 ```
 
 Every option of `python -m callme` is supported, parsed as `argparse` does (long options may be
@@ -51,7 +51,7 @@ read side by side. Packages only use the packages before them:
 | `model/` | `model/` | `ids` (`FuncId`, `ClassId`, `Site`), `values` (tokens, `Vals`, contexts, nodes, and the `Values` table that interns them), `graphs` (`Edge`, CFG types) |
 | `frontend/` | `frontend/` | `program`, `scopes`, `sites`, `cfg`, `builder`, `loader` |
 | `stubs/` | `stubs/` | `registry` (`Registry`, `Args`, the `Host` and `HostState` traits), then one module per library, registered in the Python order |
-| `analysis/` | `analysis/` | `state`, `interp/` (one `impl Interp` block per Python layer: `names`, `modules`, `calls`, `attributes`, `expressions`, `operators`, `statements`, `definitions`, `flow`), `pipeline`, `solver`; Rust only: `worklist` and its dependency keys `deps`, and `compare` (`State::same_result`) |
+| `analysis/` | `analysis/` | `state`, `interp/` (one `impl Interp` block per Python layer: `names`, `modules`, `calls`, `attributes`, `expressions`, `operators`, `statements`, `definitions`, `flow`), `pipeline`, `solver`, `worklist` and its dependency keys `deps`; Rust only: `compare` (`State::same_result`) |
 | `output/` | `output/` | `callgraph`, `icfg`, `export`, `persist`, and `json` (a reader and writer that match Python's `json` byte for byte) |
 | `lib.rs`, `main.rs` | `__init__.py`, `__main__.py` | the public API and the CLI |
 | `bin/callme-dump.rs` | | development dumps for the tools below |

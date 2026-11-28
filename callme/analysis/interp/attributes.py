@@ -37,6 +37,7 @@ class AttributeLayer(CallLayer, ABC):
         That is the case when it was stored on the instance, is defined on a class in the MRO,
         or is assigned or annotated in one of those classes' source.
         """
+        self.state.read(("inst", inst))
         if attr in self.state.inst_attrs.get(inst, {}) or self.state.has_class_attr(inst.cls, attr):
             return True
         return any(attr in self.prog.classes[c].known_attrs for c in self.state.mro(inst.cls))
@@ -99,6 +100,7 @@ class AttributeLayer(CallLayer, ABC):
                                 else:
                                     out.add(bind_attr(attr_tok, m, t))
                 elif isinstance(t, Instance):
+                    self.state.read(("inst", t))
                     out.update(self.state.inst_attrs.get(t, {}).get(e.attr, EMPTY))
                     cls_vals = self.state.lookup_class_attr(t.cls, e.attr)
                     fgets = EMPTY

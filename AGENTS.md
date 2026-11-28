@@ -24,7 +24,7 @@ python info/build.py                      # after changing callme/: regenerate i
 | `callme/model/` | every data type: `ids.py` (ids, `Site`), `values.py` (tokens, `Vals`, `Ctx`, `Node`), `graphs.py` (`Edge`, CFG types) |
 | `callme/frontend/` | loading files into a `Program`: `loader.py` (finding files, module names), `builder.py` (ids, star imports), `scopes.py`, `sites.py`, `cfg.py` (one CFG per function), `program.py` (the types) |
 | `callme/stubs/` | models of builtin and stdlib functions: `registry.py` (`@stub`, `Args`, `Host`), then one module per library (`builtins.py`, `functools.py`, `asyncio.py`, ...) |
-| `callme/analysis/` | `state.py` (`State`, the global tables), `interp/` (`Interp`, the abstract interpreter, one layer per module), `pipeline.py` (multi-pass driver), `solver.py` (the call graph pass, `solve`) |
+| `callme/analysis/` | `state.py` (`State`, the global tables), `interp/` (`Interp`, the abstract interpreter, one layer per module), `pipeline.py` (multi-pass driver), `solver.py` (the call graph pass, `solve`), `worklist.py` (`solver="worklist"`: re-analyse only nodes whose inputs changed), `deps.py` (its dependency keys) |
 | `callme/output/` | `callgraph.py` (the `CallGraph` result), `icfg.py`, `export.py` (JSON / DOT), `persist.py` (saving and loading state) |
 | `callme/__init__.py`, `__main__.py` | public API, CLI |
 | `callme-rs/` | the Rust port, module for module (see `callme-rs/README.md`); after a behaviour change in `callme/`, port it and run `python3 callme-rs/tools/parity.py` |
@@ -52,6 +52,10 @@ below the ones that define them, so `BaseLayer` declares them as abstract method
   and kind. `icfg.build_icfg` raises if the two drift apart.
 - Builtin and stdlib behaviour belongs in `stubs/`, not in `analysis/interp/`.
 - Keep abstract values finite: anything that can nest needs a depth or widening bound.
+- Worklist dependencies: interpreter code that reads a `State` table directly calls
+  `State.read(key)` first (or uses a `State` method that does), and a join that grows a table
+  calls `State.grew(key)`. Stubs read state only through `HostState`. `tests/test_worklist.py`
+  fails on a missed read.
 - `EXPECTED` edges in a case docstring are ground truth from a traced run, so change the
   analyzer to make a case pass, not the expected edges.
 - Modules: finding and loading files, module names and `__all__` belong in `frontend/`

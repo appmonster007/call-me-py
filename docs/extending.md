@@ -68,6 +68,14 @@ Rules:
   (`op`, `attr`, `iter`, `with`, `class`), because they have no CFG point.
 - **Writes.** Write state only through the `State` helpers (`add_*`, `register`, `resolve`),
   and never when `self.readonly` is set. Read-only mode is used to evaluate default arguments.
+  A new table, or a new join into one, reports its growth with `State.grew(key)`.
+- **Reads.** Read state through a `State` method that records the read (`lookup_class_attr`,
+  `has_class_attr`, `class_attr_items`, `mro`, `deref`, `union_env`), or call
+  `State.read(key)` before reading a table directly (`envs`, `ret`, `inst_attrs`, ...). The
+  worklist solver re-analyses a node only when something it read grows. A read it was not
+  told about makes it fall back to a full re-run with a `RuntimeWarning`, which fails
+  `tests/test_worklist.py`. Stubs use only the `HostState` methods, which already record
+  their reads.
 - **Tests.** `tests/test_cfg.py` checks every case for well-formed CFGs and for edge sites
   that match the listed sites.
 

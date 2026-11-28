@@ -48,6 +48,7 @@ python -m callme prog.py --format icfg -o icfg.dot           # interprocedural C
 python -m callme prog.py --id-style short --include-unreachable -o graph.json
 python -m callme examples/project/main.py --id-style module --format dot -o /dev/stdout
 python -m callme a.py b.py --path src -o graph.json         # two entry files, imports also from src/
+python -m callme prog.py --solver worklist -o graph.json     # re-analyse only nodes whose inputs changed
 ```
 
 Imports of project modules are followed: starting from each entry file, callme loads every
@@ -85,7 +86,8 @@ source ─► frontend ─► Program ─► solver ─► State ─► callgrap
    nonlocals), a signature and a control-flow graph.
 2. **solver** starts at the entry module bodies and abstractly interprets each (function,
    context) node; an import makes the imported module's body reachable. A value is a set of *tokens*: closures, classes, instances, containers or builtin stubs.
-   A call with new argument values creates a new context. Rounds repeat until nothing grows.
+   A call with new argument values creates a new context. Rounds repeat until nothing grows
+   (or, with `--solver worklist`, only the nodes whose inputs grew are analysed again).
 3. **callgraph** turns the solver state into context nodes and call edges, plus a view with
    one node per function. **export** writes the result as JSON or DOT.
 

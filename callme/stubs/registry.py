@@ -87,9 +87,12 @@ class Args:
 class HostState(Protocol):
     """The parts of `analysis.State` that stubs use, as a protocol."""
 
-    @property
-    def class_attrs(self) -> Mapping[ClassId, Mapping[str, Vals]]:
-        """Return the class attribute table: the values of each attribute of each class."""
+    def class_attr_items(self, cls: ClassId) -> list[tuple[str, Vals]]:
+        """Return the attributes defined on class `cls` itself, in definition order."""
+        ...
+
+    def has_own_class_attr(self, cls: ClassId, name: str) -> bool:
+        """Return True if class `cls` itself defines attribute `name`."""
         ...
 
     def mro(self, cls: ClassId) -> tuple[ClassId, ...]:

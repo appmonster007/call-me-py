@@ -1,8 +1,10 @@
 """The global solver state: every table the analysis fills, and the joins that grow them.
 
 `State` holds contexts, environments, return values, call edges, the class and instance
-attribute tables, the heap and the writes to other scopes. `mk_closure` makes the closure
-token for a `def` or `lambda`, widening its parent past `MAX_DEPTH` nested contexts.
+attribute tables, the heap and the writes to other scopes. While the worklist solver runs, it
+also records which parts of itself each node reads (`State.read`) and which grew
+(`State.grew`). `mk_closure` makes the closure token for a `def` or `lambda`, widening its
+parent past `MAX_DEPTH` nested contexts.
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ from ..model import (
     Site,
     Vals,
 )
+from .deps import DepKey, Deps
 
 Env = dict[str, Vals]
 Writes = dict[FuncId, Env]  # owner function -> {name: values written by a node / its callees}
@@ -33,7 +36,8 @@ class State:
 
     One `State` holds the result of the whole fixpoint. Every table only grows, because each
     write is a join, and `changed` records whether anything grew since it was last reset.
-    `solver.step` resets it once per round.
+    `solver.step` resets it once per round. `deps` is set only while the worklist solver runs;
+    it is not copied, saved or compared.
     """
 
     max_ctx: int
@@ -56,6 +60,7 @@ class State:
     pending_decos: set[tuple[Node, Site]]  # transient: empty decorator sites seen in current round
     _mro_cache: dict[ClassId, tuple[ClassId, ...]]
     changed: bool
+    deps: Deps | None  # dependency tracking, while the worklist solver runs
 
     def __init__(self, max_ctx: int = 16, program: str | None = None, flow: bool = True) -> None:
         """Create an empty state.
@@ -84,6 +89,7 @@ class State:
         self.pending_decos = set()
         self._mro_cache = {}
         self.changed = False
+        self.deps = None
 
     def copy(self) -> State:
         """Return an independent copy: tables are copied, the immutable values are shared."""
@@ -114,32 +120,44 @@ class State:
                 and self.bases == other.bases and self.metaclasses == other.metaclasses
                 and self.unknown_decos == other.unknown_decos)
 
+    def read(self, key: DepKey) -> None:
+        """Record that the node being analysed reads `key` (only while the worklist solver runs)."""
+        d = self.deps
+        if d is not None and d.current is not None:
+            d.readers.setdefault(key, {})[d.current] = None
+
+    def grew(self, key: DepKey) -> None:
+        """Record that `key` grew: set `changed`, and tell the worklist solver."""
+        self.changed = True
+        if self.deps is not None:
+            self.deps.dirty.append(key)
+
     def add_class_attr(self, cls: ClassId, name: str, vals: Vals) -> None:
         """Join `vals` into attribute `name` of class `cls`, setting `changed` if it grew."""
         attrs = self.class_attrs.setdefault(cls, {})
         if name not in attrs:
             attrs[name] = vals
-            self.changed = True
+            self.grew(("class", cls))
         elif not vals <= attrs[name]:
             attrs[name] = attrs[name] | vals
-            self.changed = True
+            self.grew(("class", cls))
 
     def add_inst_attr(self, inst: Instance, name: str, vals: Vals) -> None:
         """Join `vals` into attribute `name` of instance `inst`, setting `changed` if it grew."""
         attrs = self.inst_attrs.setdefault(inst, {})
         if name not in attrs:
             attrs[name] = vals
-            self.changed = True
+            self.grew(("inst", inst))
         elif not vals <= attrs[name]:
             attrs[name] = attrs[name] | vals
-            self.changed = True
+            self.grew(("inst", inst))
 
     def add_heap(self, box: Box, vals: Vals) -> None:
         """Join `vals` into what is stored in container `box`, setting `changed` if it grew."""
         old = self.heap.get(box, EMPTY)
         if not vals <= old:
             self.heap[box] = old | vals
-            self.changed = True
+            self.grew(("heap", box))
 
     def add_extern(self, func: FuncId, name: str, vals: Vals) -> None:
         """Join `vals` into the writes to variable `name` of `func` made from other scopes.
@@ -151,7 +169,7 @@ class State:
         old = env.get(name, EMPTY)
         if not vals <= old:
             env[name] = old | vals
-            self.changed = True
+            self.grew(("extern", func))
 
     def add_write(self, node: Node, func: FuncId, name: str, vals: Vals) -> None:
         """Join `vals` into the side-effect writes of `node` to `(func, name)`.
@@ -165,16 +183,17 @@ class State:
         old = env.get(name, EMPTY)
         if not vals <= old:
             env[name] = old | vals
-            self.changed = True
+            self.grew(("writes", node))
 
     def deref(self, vals: Vals) -> Vals:
         """Return `vals` plus everything stored into the containers it holds, transitively.
 
         Containers found among the stored values are read too, so a list of lists yields the
-        elements of both.
+        elements of both. Every container looked at is recorded as read, even while the heap is
+        still empty.
         """
         todo = [t for t in vals if isinstance(t, Box)]
-        if not todo or not self.heap:
+        if not todo or (not self.heap and self.deps is None):
             return vals
         out = set(vals)
         seen: set[Box] = set()
@@ -183,6 +202,7 @@ class State:
             if box in seen:
                 continue
             seen.add(box)
+            self.read(("heap", box))
             for t in self.heap.get(box, EMPTY):
                 if t not in out:
                     out.add(t)
@@ -201,7 +221,7 @@ class State:
         if tup != old:
             self.bases[cls] = tup
             self._mro_cache.clear()
-            self.changed = True
+            self.grew(("hierarchy", None))
 
     def add_metaclass(self, cls: ClassId, meta: ClassId) -> None:
         """Record `meta` as a metaclass of `cls`; a class is never its own metaclass."""
@@ -210,7 +230,7 @@ class State:
         group = self.metaclasses.setdefault(cls, set())
         if meta not in group:
             group.add(meta)
-            self.changed = True
+            self.grew(("hierarchy", None))
 
     def get_metaclasses(self, cls: ClassId) -> frozenset[ClassId]:
         """Return the metaclasses of `cls`: those of the first class in its MRO that has any."""
@@ -222,6 +242,7 @@ class State:
 
     def mro(self, cls: ClassId) -> tuple[ClassId, ...]:
         """Return the C3 method resolution order of `cls`, starting with `cls` (cached)."""
+        self.read(("hierarchy", None))
         cached = self._mro_cache.get(cls)
         if cached is not None:
             return cached
@@ -267,6 +288,9 @@ class State:
     def lookup_class_attr(self, cls: ClassId, name: str, *, after: ClassId | None = None) -> Vals:
         """Return attribute `name` from the first class in `cls`'s MRO that defines it, or `EMPTY`.
 
+        The result depends on every class looked at, up to the one that answered, and each is
+        recorded as read.
+
         after  start the search after this class, as `super()` does; returns `EMPTY` when it is
                not in the MRO
         """
@@ -276,23 +300,50 @@ class State:
                 order = order[order.index(after) + 1:]
             except ValueError:
                 return EMPTY
+        tracking = self.deps is not None
         for c in order:
+            if tracking:
+                self.read(("class", c))
             attrs = self.class_attrs.get(c)
             if attrs is not None and name in attrs:
                 return attrs[name]
         return EMPTY
 
     def has_class_attr(self, cls: ClassId, name: str) -> bool:
-        """Return True if any class in `cls`'s MRO defines attribute `name`."""
-        return any(name in self.class_attrs.get(c, {}) for c in self.mro(cls))
+        """Return True if any class in `cls`'s MRO defines attribute `name`.
+
+        Every class looked at, up to the first that defines it, is recorded as read.
+        """
+        tracking = self.deps is not None
+        for c in self.mro(cls):
+            if tracking:
+                self.read(("class", c))
+            if name in self.class_attrs.get(c, {}):
+                return True
+        return False
+
+    def class_attr_items(self, cls: ClassId) -> list[tuple[str, Vals]]:
+        """Return the attributes defined on class `cls` itself, in definition order."""
+        self.read(("class", cls))
+        return list(self.class_attrs.get(cls, {}).items())
+
+    def has_own_class_attr(self, cls: ClassId, name: str) -> bool:
+        """Return True if class `cls` itself defines attribute `name`."""
+        self.read(("class", cls))
+        return name in self.class_attrs.get(cls, {})
 
     def register(self, node: Node) -> None:
-        """Add `node` to the nodes to analyse, if it is new, and set `changed`."""
+        """Add `node` to the nodes to analyse, if it is new, and set `changed`.
+
+        While the worklist solver runs, a new node is also queued for analysis.
+        """
         group = self.by_func.setdefault(node.func, set())
         if node not in group:
             group.add(node)
             self.order.append(node)
-            self.changed = True
+            self.grew(("contexts", node.func))
+            if self.deps is not None:
+                self.deps.registered.append(node)
 
     def resolve(self, func: FuncId, params: ParamState, parent: Node | None) -> Node:
         """Return the node entered by calling `func` with entry state `params` and closure `parent`.
@@ -316,11 +367,13 @@ class State:
             new[name] = new.get(name, EMPTY) | toks
         if new != old:
             self.entry[merged] = new
-            self.changed = True
+            self.grew(("entry", merged))
         return merged
 
     def union_env(self, func: FuncId, name: str) -> Vals:
         """Return the union of local `name`'s summary over every context of `func`."""
+        self.read(("contexts", func))
+        self.read(("func_env", func))
         out = EMPTY
         for n in self.by_func.get(func, ()):
             out |= self.envs.get(n, {}).get(name, EMPTY)
