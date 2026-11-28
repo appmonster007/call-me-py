@@ -12,6 +12,7 @@ use indexmap::{IndexMap, IndexSet};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 pub use super::deps::{DepKey, Deps};
+use super::trace::SolveTrace;
 use crate::model::{ClassId, CtxData, EMPTY, Edge, FuncId, NodeId, Site, TokId, Token, Vals, Values, is_widen_kind};
 use crate::syntax::Name;
 
@@ -171,6 +172,9 @@ pub struct State {
     pub changed: bool,
     /// dependency tracking, while the worklist solver runs
     pub deps: Option<Box<Deps>>,
+    /// a record of every node visit, when the solvers are traced (`analysis::trace`); it is
+    /// not part of the result, and `copy` leaves it out
+    pub trace: Option<Box<SolveTrace>>,
 }
 
 impl State {
@@ -200,13 +204,15 @@ impl State {
             deref_cache: FxHashMap::default(),
             changed: false,
             deps: None,
+            trace: None,
         }
     }
 
-    /// Return an independent copy that also starts with no pending decorator sites.
+    /// Return an independent copy that also starts with no pending decorator sites and no trace.
     pub fn copy(&self) -> State {
         let mut s = self.clone();
         s.pending_decos.clear();
+        s.trace = None;
         s
     }
 
@@ -222,12 +228,15 @@ impl State {
         }
     }
 
-    /// Record that `key` grew: set `changed`, and tell the worklist solver.
+    /// Record that `key` grew: set `changed`, and tell the worklist solver and the trace.
     #[inline]
     pub fn grew(&mut self, key: DepKey) {
         self.changed = true;
         if let Some(d) = self.deps.as_deref_mut() {
             d.dirty.push(key);
+        }
+        if let Some(t) = self.trace.as_deref_mut() {
+            t.grew(key);
         }
     }
 

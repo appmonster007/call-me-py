@@ -16,6 +16,7 @@ python -m callme FILE --format dot --contexts --id-style short -o /dev/stdout
 python -m callme examples/project-1/main.py --id-style module -o out.json  # a multi-file program
 python info/build.py                      # after changing callme/: regenerate info/generated/data.js
 python -m visualize FILE                  # HTML page comparing the two solvers, visit by visit
+python -m visualize FILE --rust           # the same for the Rust port's solvers (builds callme-rs)
 ```
 
 ## Map
@@ -28,7 +29,7 @@ python -m visualize FILE                  # HTML page comparing the two solvers,
 | `callme/analysis/` | `state.py` (`State`, the global tables), `interp/` (`Interp`, the abstract interpreter, one layer per module), `pipeline.py` (multi-pass driver), `solver.py` (the call graph pass, `solve`), `worklist.py` (`solver="worklist"`: re-analyse only nodes whose inputs changed), `deps.py` (its dependency keys) |
 | `callme/output/` | `callgraph.py` (the `CallGraph` result), `icfg.py`, `export.py` (JSON / DOT), `persist.py` (saving and loading state) |
 | `callme/__init__.py`, `__main__.py` | public API, CLI |
-| `visualize/` | `python -m visualize`: traces both solvers (`rounds`, `worklist`) on a program and draws them on one HTML page (see `visualize/README.md`). It wraps `solver.visit`/`step`, `worklist.solve_worklist`/`step` and `State.grew`, and reads `queue` from `solve_worklist`'s frame, so renaming these needs `visualize/trace.py` updated; `tests/test_visualize.py` catches it |
+| `visualize/` | `python -m visualize`: traces both solvers (`rounds`, `worklist`) on a program and draws them on one HTML page (see `visualize/README.md`). It wraps `solver.visit`/`step`, `worklist.solve_worklist`/`step` and `State.grew`, and reads `queue` from `solve_worklist`'s frame, so renaming these needs `visualize/trace.py` updated; `tests/test_visualize.py` catches it. `--rust` runs `callme-dump visits` instead, whose trace the Rust solvers record themselves (`callme-rs/src/analysis/trace.rs`, hooked into `solver.rs`, `worklist.rs` and `State::grew`) |
 | `callme-rs/` | the Rust port, module for module (see `callme-rs/README.md`); after a behaviour change in `callme/`, port it and run `python3 callme-rs/tools/parity.py` |
 
 `Interp` is a chain of classes, each subclassing the one below: `base.py` → `names.py` →

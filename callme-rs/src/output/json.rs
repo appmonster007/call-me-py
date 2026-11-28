@@ -16,6 +16,8 @@ pub enum Json {
     Bool(bool),
     /// an integer
     Int(i64),
+    /// a float, written in its shortest round-trip form (`NaN` and `Infinity` as Python does)
+    Float(f64),
     /// a string
     Str(String),
     /// an array
@@ -45,6 +47,12 @@ impl From<u32> for Json {
 impl From<usize> for Json {
     fn from(n: usize) -> Json {
         Json::Int(i64::try_from(n).unwrap_or(i64::MAX))
+    }
+}
+
+impl From<f64> for Json {
+    fn from(x: f64) -> Json {
+        Json::Float(x)
     }
 }
 
@@ -161,6 +169,11 @@ impl Json {
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Json::Int(i) => {
                 let _ = write!(out, "{i}");
+            }
+            Json::Float(x) if x.is_nan() => out.push_str("NaN"),
+            Json::Float(x) if x.is_infinite() => out.push_str(if *x > 0.0 { "Infinity" } else { "-Infinity" }),
+            Json::Float(x) => {
+                let _ = write!(out, "{x:?}");
             }
             Json::Str(s) => write_str(out, s),
             Json::List(v) => {
@@ -341,16 +354,25 @@ impl Parser<'_> {
         }
     }
 
-    /// Parse an integer (the documents read here hold no floats).
+    /// Parse a number: an integer, or a float if it has a fraction or an exponent.
     fn number(&mut self) -> Result<Json, ParseError> {
         let start = self.i;
         if self.s.get(self.i) == Some(&b'-') {
             self.i += 1;
         }
-        while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+        let mut float = false;
+        while let Some(&c) = self.s.get(self.i) {
+            match c {
+                b'0'..=b'9' => {}
+                b'.' | b'e' | b'E' | b'+' | b'-' => float = true,
+                _ => break,
+            }
             self.i += 1;
         }
         let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| self.err("invalid number"))?;
+        if float {
+            return text.parse().map(Json::Float).map_err(|_| self.err("invalid number"));
+        }
         text.parse().map(Json::Int).map_err(|_| self.err("invalid number"))
     }
 
@@ -427,6 +449,15 @@ mod tests {
         );
         assert_eq!(v.compact(), "{\"a\": [1, \"\\u00e9\\\"x\\\"\"], \"b\": {}, \"c\": [], \"d\": null}");
         assert_eq!(Json::Str("\u{1f600}\u{7f}".into()).compact(), "\"\\ud83d\\ude00\\u007f\"");
+    }
+
+    #[test]
+    fn writes_floats_like_python_repr() {
+        let v =
+            Json::List(vec![Json::Float(0.25), Json::Float(1.0), Json::Float(f64::NAN), Json::Float(f64::INFINITY)]);
+        assert_eq!(v.compact(), "[0.25, 1.0, NaN, Infinity]");
+        let w = Json::List(vec![Json::Float(0.25), Json::Float(-1.5e-7), Json::Int(3)]);
+        assert_eq!(parse(&w.compact()).unwrap(), w);
     }
 
     #[test]

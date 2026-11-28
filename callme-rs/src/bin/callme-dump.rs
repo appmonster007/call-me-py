@@ -13,6 +13,10 @@
 //!   callme-dump program ENTRY [--path DIR]...
 //!                                 the `Program` of an entry file: modules, functions,
 //!                                 classes, CFGs and call sites (`tools/dump_program.py`)
+//!   callme-dump visits ENTRY... [--path DIR]... [--include-unreachable] [--max-contexts N]
+//!                      [--flow-insensitive] [--no-timing] [--title TEXT]
+//!                                 every node visit of both solvers, as the JSON trace that
+//!                                 `python -m visualize --rust` draws (one line on stdout)
 //! ```
 
 use std::io::{self, BufWriter, Write};
@@ -202,6 +206,44 @@ fn program(args: &[String], out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
+/// Run `callme-dump visits ENTRY... [OPTIONS]`: write the JSON trace of both solvers.
+///
+/// An unknown option, a missing value or a failed analysis is returned as an error, which
+/// `main` prints before exiting with status 1.
+fn visits(args: &[String], out: &mut impl Write) -> io::Result<()> {
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
+    let mut entries: Vec<String> = Vec::new();
+    let mut path: Vec<String> = Vec::new();
+    let mut title: Option<String> = None;
+    let mut timing = true;
+    let mut opts = callme::analysis::SolveOptions::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().cloned().ok_or_else(|| bad(format!("{a} needs a value")));
+        match a.as_str() {
+            "--path" => path.push(value()?),
+            "--title" => title = Some(value()?),
+            "--max-contexts" => {
+                let v = value()?;
+                opts.max_contexts = Some(v.parse().map_err(|_| bad(format!("bad --max-contexts: {v}")))?);
+            }
+            "--include-unreachable" => opts.include_unreachable = true,
+            "--flow-insensitive" => opts.flow_sensitive = Some(false),
+            "--no-timing" => timing = false,
+            s if s.starts_with("--") => return Err(bad(format!("unknown option {s}"))),
+            _ => entries.push(a.clone()),
+        }
+    }
+    if entries.is_empty() {
+        return Err(bad("usage: callme-dump visits ENTRY... [OPTIONS]".into()));
+    }
+    let title = title.unwrap_or_else(|| entries.join(" "));
+    let prog = parse_files(&entries, &path).map_err(|e| io::Error::other(e.to_string()))?;
+    let doc = callme::output::trace::trace_program(&prog, &title, &opts, timing)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    writeln!(out, "{}", doc.compact())
+}
+
 /// Run `callme-dump trace ENTRY [ROUNDS]`.
 fn trace(args: &[String], out: &mut impl Write) -> io::Result<()> {
     let Some(entry) = args.first() else {
@@ -264,8 +306,12 @@ fn main() -> ExitCode {
         Some((cmd, files)) if cmd == "ast" => files.iter().try_for_each(|f| dump_ast(f, &mut out)),
         Some((cmd, rest)) if cmd == "program" => program(rest, &mut out),
         Some((cmd, rest)) if cmd == "trace" => trace(rest, &mut out),
+        Some((cmd, rest)) if cmd == "visits" => visits(rest, &mut out),
         _ => {
-            eprintln!("usage: callme-dump ast FILE... | callme-dump program ENTRY [--path DIR]...");
+            eprintln!(
+                "usage: callme-dump ast FILE... | callme-dump program ENTRY [--path DIR]... | \
+                 callme-dump trace ENTRY [ROUNDS] | callme-dump visits ENTRY... [OPTIONS]"
+            );
             return ExitCode::from(2);
         }
     };

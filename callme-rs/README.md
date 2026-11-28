@@ -51,10 +51,10 @@ read side by side. Packages only use the packages before them:
 | `model/` | `model/` | `ids` (`FuncId`, `ClassId`, `Site`), `values` (tokens, `Vals`, contexts, nodes, and the `Values` table that interns them), `graphs` (`Edge`, CFG types) |
 | `frontend/` | `frontend/` | `program`, `scopes`, `sites`, `cfg`, `builder`, `loader` |
 | `stubs/` | `stubs/` | `registry` (`Registry`, `Args`, the `Host` and `HostState` traits), then one module per library, registered in the Python order |
-| `analysis/` | `analysis/` | `state`, `interp/` (one `impl Interp` block per Python layer: `names`, `modules`, `calls`, `attributes`, `expressions`, `operators`, `statements`, `definitions`, `flow`), `pipeline`, `solver`, `worklist` and its dependency keys `deps`; Rust only: `compare` (`State::same_result`) |
-| `output/` | `output/` | `callgraph`, `icfg`, `export`, `persist`, and `json` (a reader and writer that match Python's `json` byte for byte) |
+| `analysis/` | `analysis/` | `state`, `interp/` (one `impl Interp` block per Python layer: `names`, `modules`, `calls`, `attributes`, `expressions`, `operators`, `statements`, `definitions`, `flow`), `pipeline`, `solver`, `worklist` and its dependency keys `deps`; Rust only: `compare` (`State::same_result`, and `node_key` to match nodes across states), `trace` (the visit recorder, see [Tracing](#tracing)) |
+| `output/` | `output/` | `callgraph`, `icfg`, `export`, `persist`, and `json` (a reader and writer that match Python's `json` byte for byte); `trace` ports `visualize/trace.py`'s `trace_program` and `Trace.to_dict` |
 | `lib.rs`, `main.rs` | `__init__.py`, `__main__.py` | the public API and the CLI |
-| `bin/callme-dump.rs` | | development dumps for the tools below |
+| `bin/callme-dump.rs` | | development dumps for the tools below, and `visits` for `python -m visualize --rust` |
 
 ## Design
 
@@ -90,6 +90,28 @@ read side by side. Packages only use the packages before them:
   - It gives the round solver's results on every input checked. They can differ only where a
     function runs out of contexts, because the visiting order then decides which contexts are
     created first.
+
+## Tracing
+
+`python -m visualize --rust` (see [../visualize/README.md](../visualize/README.md)) draws
+the Rust solvers visit by visit. The Python visualizer wraps the solver functions while
+`solve` runs, which a compiled binary does not allow. So when `State.trace` holds a
+`SolveTrace`, the solvers record their trace themselves. `analysis/trace.rs` holds the
+recorder:
+
+- `solver::visit` records each visit.
+- `State::grew` records the keys that grow during a visit.
+- `CallGraphPass::step` records the pipeline rounds and the round solver's phases.
+- `solve_worklist` records its phases and the nodes it queues.
+
+Each run has its own `Values` table, so `output/trace.rs` matches the two runs' nodes with
+`compare::node_key`. `callme-dump visits ENTRY...` prints the JSON. It takes `--path`,
+`--include-unreachable`, `--max-contexts`, `--flow-insensitive`, `--no-timing` and
+`--title`.
+
+While `State.trace` is None, each hook is one branch, so solving is no slower. A traced
+solve reaches the same state as an untraced one (`output::trace` tests). `copy`, saved
+states and `same_result` leave the trace out.
 
 ## Tests and parity
 

@@ -333,6 +333,7 @@ class Trace:
                          if a.by_func.get(f) != b.by_func.get(f)})
         return {
             "title": self.title,
+            "implementation": "python",
             "options": self.options,
             "nodes": [[labels[i], n.func.render(style)] for i, n in enumerate(t.nodes)],
             "keys": [_key_row(k, t, labels, style) for k in t.keys],

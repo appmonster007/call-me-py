@@ -22,6 +22,7 @@ use crate::model::Edge;
 use super::interp::analyze;
 use super::pipeline::{Facts, Pass, PassState, run_passes};
 use super::state::{DepKey, State};
+use super::trace::{PhaseKind, record_visit, round_phase};
 
 /// Contexts per function before calls are widened, unless a state says otherwise.
 pub const DEFAULT_MAX_CONTEXTS: usize = 16;
@@ -146,7 +147,17 @@ fn trace_enabled() -> bool {
 
 /// Analyse node `node` once and join its environment, return value and call edges into
 /// `state`; return True if any of them grew.
+///
+/// When `state.trace` is set, the visit is also recorded there (`trace::record_visit`).
 pub fn visit(prog: &Program, state: &mut State, node: crate::model::NodeId) -> bool {
+    if state.trace.is_some() {
+        return record_visit(state, node, |s| join_visit(prog, s, node));
+    }
+    join_visit(prog, state, node)
+}
+
+/// `visit` without the trace: analyse `node` and join the results into `state`.
+fn join_visit(prog: &Program, state: &mut State, node: crate::model::NodeId) -> bool {
     let started = trace_enabled().then(std::time::Instant::now);
     if started.is_some() {
         let label = crate::output::node_label(&state.values, prog, node, crate::model::Style::Module);
@@ -281,8 +292,11 @@ impl Pass for CallGraphPass {
 
     fn step(&self, prog: &Program, facts: &mut Facts) -> Result<bool> {
         let state = facts.get_mut::<State>(&self.name)?;
+        if let Some(t) = state.trace.as_deref_mut() {
+            t.begin_run(&state.order);
+        }
         match self.opts.solver {
-            Solver::Rounds => step(prog, state),
+            Solver::Rounds => round_phase(state, PhaseKind::Round, |s| step(prog, s)),
             Solver::Worklist => super::worklist::solve_worklist(prog, state),
         }
         Ok(state.changed)

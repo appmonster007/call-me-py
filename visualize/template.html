@@ -315,7 +315,8 @@ function queuedLine(r, i) {
   const o = T.options;
   $('title').textContent = 'Rounds vs worklist: ' + T.title;
   document.title = 'Solvers: ' + T.title;
-  $('sub').textContent = [o.flow_sensitive ? 'flow-sensitive' : 'flow-insensitive',
+  $('sub').textContent = [T.implementation === 'rust' ? 'Rust port (callme-rs)' : 'Python (callme)',
+    o.flow_sensitive ? 'flow-sensitive' : 'flow-insensitive',
     o.include_unreachable ? 'unreachable code included' : 'reachable code only',
     `context budget ${o.max_contexts}`, plural(N, 'node')].join(' · ');
   const [R, W] = runs, d = W.n - R.n;

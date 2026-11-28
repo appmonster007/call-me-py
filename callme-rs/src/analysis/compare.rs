@@ -1,14 +1,15 @@
 //! Comparing two states by their contents (`State::same_result`).
 //!
 //! Two states may number their values differently, since each has its own `Values` table, so
-//! every handle is first turned into a value that no table owns.
+//! every handle is first turned into a value that no table owns. `node_key` and `tok_key`
+//! give that form for one node or token, to match them across states.
 
 use crate::model::{ClassId, FuncId, NodeId, TokId, Token, Vals, Values};
 
 use super::state::{Env, State, Table};
 
 /// A token in a form independent of any `Values` table, for comparing states.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum CTok {
     /// `Closure(func, parent)`
     Closure(FuncId, Option<Box<CNode>>),
@@ -38,8 +39,28 @@ enum CTok {
 type CVals = Vec<CTok>;
 
 /// A node in table-independent form: function, context parameters, parent, merged flag.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct CNode(FuncId, Vec<(String, CVals)>, Option<Box<CNode>>, bool);
+
+/// A node in a form that no `Values` table owns: two keys from different states are equal
+/// exactly when the nodes are.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeKey(CNode);
+
+/// A token in a form that no `Values` table owns: two keys from different states are equal
+/// exactly when the tokens are.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TokKey(CTok);
+
+/// Return the table-independent key of node `n` of table `values`.
+pub fn node_key(values: &Values, n: NodeId) -> NodeKey {
+    NodeKey(Canon { v: values }.node(n))
+}
+
+/// Return the table-independent key of token `t` of table `values`.
+pub fn tok_key(values: &Values, t: TokId) -> TokKey {
+    TokKey(Canon { v: values }.tok(t))
+}
 
 /// An environment in table-independent form.
 type CEnv = Vec<(String, CVals)>;

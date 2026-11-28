@@ -58,7 +58,8 @@ Nothing is written without `-o` (use `-o /dev/stdout` to print). For every flag 
 output layouts, see [docs/output.md](docs/output.md).
 
 To see how the two fixpoint algorithms progress, `python -m visualize prog.py` writes an HTML
-page that compares them visit by visit (see [visualize/README.md](visualize/README.md)).
+page that compares them visit by visit; with `--rust`, it traces the Rust port's solvers (see
+[visualize/README.md](visualize/README.md)).
 
 ```python
 from callme import analyze_file, to_dot

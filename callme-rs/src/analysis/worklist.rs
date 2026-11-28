@@ -16,6 +16,10 @@
 //!
 //! Results equal the round solver's whenever no function runs out of contexts: the visiting
 //! order only matters for which contexts are created before a function's budget is used up.
+//!
+//! When `state.trace` is set, the solver also records its phases there (`trace::PhaseKind`:
+//! draining the queue, confirming decorators, the confirming round, requeuing every node) and
+//! the nodes that each visit or phase queued.
 
 use std::collections::VecDeque;
 
@@ -26,11 +30,26 @@ use crate::model::NodeId;
 
 use super::solver::{step, visit};
 use super::state::{Deps, State};
+use super::trace::{PhaseKind, round_phase};
 
-/// Queue `n` unless it is queued already.
-fn enqueue(queue: &mut VecDeque<NodeId>, queued: &mut FxHashSet<NodeId>, n: NodeId) {
+/// Queue `n` unless it is queued already, and add it to `log` if it was queued.
+///
+/// log  the nodes queued since the trace last took them; None when not tracing
+fn enqueue(queue: &mut VecDeque<NodeId>, queued: &mut FxHashSet<NodeId>, log: &mut Option<Vec<NodeId>>, n: NodeId) {
     if queued.insert(n) {
         queue.push_back(n);
+        if let Some(l) = log.as_mut() {
+            l.push(n);
+        }
+    }
+}
+
+/// Start a phase of `kind` in `state.trace`, holding the nodes in `log` (when tracing).
+fn trace_phase(state: &mut State, kind: PhaseKind, log: &mut Option<Vec<NodeId>>, decos: usize) {
+    if let Some(t) = state.trace.as_deref_mut()
+        && let Some(l) = log.as_mut()
+    {
+        t.phase(kind, std::mem::take(l), decos);
     }
 }
 
@@ -43,9 +62,11 @@ pub fn solve_worklist(prog: &Program, state: &mut State) {
     state.deps = Some(Box::<Deps>::default());
     let mut queue: VecDeque<NodeId> = VecDeque::new();
     let mut queued: FxHashSet<NodeId> = FxHashSet::default();
+    let mut log: Option<Vec<NodeId>> = state.trace.is_some().then(Vec::new);
     for &n in &state.order {
-        enqueue(&mut queue, &mut queued, n);
+        enqueue(&mut queue, &mut queued, &mut log, n);
     }
+    trace_phase(state, PhaseKind::Queue, &mut log, 0);
     loop {
         while let Some(n) = queue.pop_front() {
             queued.remove(&n);
@@ -64,26 +85,32 @@ pub fn solve_worklist(prog: &Program, state: &mut State) {
             for key in std::mem::take(&mut d.dirty) {
                 if let Some(readers) = d.readers.get(&key) {
                     for &r in readers {
-                        enqueue(&mut queue, &mut queued, r);
+                        enqueue(&mut queue, &mut queued, &mut log, r);
                     }
                 }
             }
             for r in std::mem::take(&mut d.registered) {
-                enqueue(&mut queue, &mut queued, r);
+                enqueue(&mut queue, &mut queued, &mut log, r);
+            }
+            if let Some(t) = state.trace.as_deref_mut()
+                && let Some(l) = log.as_mut()
+            {
+                t.queued_after_visit(std::mem::take(l));
             }
         }
         // the queue is empty: confirm the decorator sites that are still unresolved
         let new: Vec<_> = state.pending_decos.iter().filter(|d| !state.unknown_decos.contains(*d)).copied().collect();
         if !new.is_empty() {
             for &(n, _) in &new {
-                enqueue(&mut queue, &mut queued, n);
+                enqueue(&mut queue, &mut queued, &mut log, n);
             }
+            trace_phase(state, PhaseKind::Decorators, &mut log, new.len());
             state.unknown_decos.extend(new);
             any_change = true;
             continue;
         }
         // one full round confirms the fixpoint
-        step(prog, state);
+        round_phase(state, PhaseKind::Confirm, |s| step(prog, s));
         if let Some(d) = state.deps.as_deref_mut() {
             d.dirty.clear();
             d.registered.clear();
@@ -96,8 +123,9 @@ pub fn solve_worklist(prog: &Program, state: &mut State) {
             eprintln!("callme: worklist missed a dependency; continuing with every node queued");
         }
         for &n in &state.order {
-            enqueue(&mut queue, &mut queued, n);
+            enqueue(&mut queue, &mut queued, &mut log, n);
         }
+        trace_phase(state, PhaseKind::Requeue, &mut log, 0);
     }
     state.deps = None;
     state.pending_decos.clear();

@@ -9,12 +9,14 @@ browser; it needs no server and no network.
 python -m visualize examples/project-1/main.py                 # writes visualize/out/main.html
 python -m visualize prog.py -o /tmp/prog.html --json /tmp/prog.json
 python -m visualize callme/analysis/__init__.py --flow-insensitive --include-unreachable
+python -m visualize examples/project-1/main.py --rust          # the Rust port's solvers instead
 ```
 
 The options are those of `python -m callme` (`--path`, `--include-unreachable`,
 `--max-contexts`, `--flow-insensitive`), and both runs use them. Each solver also runs once
 more without tracing, to measure its real wall time; `--no-timing` skips that. Append
-`#visit=N` to the page's URL to open the replay at visit N.
+`#visit=N` to the page's URL to open the replay at visit N. `--rust` traces the solvers of the
+Rust port instead (see [Tracing the Rust port](#tracing-the-rust-port)).
 
 ## What the page shows
 
@@ -54,24 +56,57 @@ nodes that visit queued, and it checks that the queue only lost its front node i
 If `worklist.py` changes in a way the tracer does not understand, `TraceError` is raised.
 `tests/test_visualize.py` replays the recorded queue against the real one for every example.
 
+## Tracing the Rust port
+
+`--rust` draws the same page for the solvers of `callme-rs/`. A compiled solver cannot be
+wrapped, so the Rust solvers record the trace themselves. While `State.trace` is set, the
+hooks below fill it:
+
+| Hook | Records |
+|---|---|
+| `solver::visit` | each visit |
+| `State::grew` | the keys that the visit grew |
+| `CallGraphPass::step` | each pipeline round, and the round solver's `round k` phases |
+| `worklist::solve_worklist` | its phases and the nodes it queues |
+
+`callme-dump visits` traces both solvers. It numbers their nodes in shared tables, as `Tables`
+does, and prints the trace in the format below. `rust.py` runs it. Unless `--rust-bin PATH`
+names a binary, it first runs `cargo build --release --bin callme-dump`, which takes about a
+second when nothing changed and makes sure the trace comes from the current sources. Without
+tracing, each hook costs one branch, and a traced run reaches the same state as an untraced
+one.
+
+On the examples the Rust trace is usually the Python one, visit for visit, but it can differ
+in two ways, while both end with the same graph:
+
+- The Rust worklist queues the readers of a grown key in hash order, and Python queues them
+  in the order they read the key.
+- Python discovers some contexts in an order that depends on its hash seed (see "Known
+  differences" in `callme-rs/README.md`).
+
+`tests/test_visualize.py` runs the same consistency checks on the Rust trace of every example.
+It also checks that the trace ends with the Python solvers' graph.
+
 ## Trace format (`--json`)
 
 ```text
-title     what was analysed
-options   include_unreachable, max_contexts, flow_sensitive
-nodes     [label, function] per node; nodes are numbered in the round solver's discovery order
-keys      [kind, label, node] per part of the state that grew (a DepKey; node is -1 unless
-          the part belongs to a node)
-solvers   one per solver:
-  name      "rounds" or "worklist"
-  seconds   untraced wall time, or null
-  roots     nodes known before the first visit
-  visits    [node, phase, changed (0/1), grew (key indices), new nodes, new call edges,
-             nodes queued after this visit]
-  phases    {kind, run, start, queued, decos}; a phase runs until the next one starts
-  final     {nodes, edges, function_edges}
-compare   same (identical results), function_edges (same function-level graph),
-          contexts_differ (functions whose context sets differ)
+title           what was analysed
+implementation  "python", or "rust" with --rust
+options         include_unreachable, max_contexts, flow_sensitive
+nodes           [label, function] per node; nodes are numbered in the round solver's
+                discovery order
+keys            [kind, label, node] per part of the state that grew (a DepKey; node is -1
+                unless the part belongs to a node)
+solvers         one per solver:
+  name            "rounds" or "worklist"
+  seconds         untraced wall time, or null
+  roots           nodes known before the first visit
+  visits          [node, phase, changed (0/1), grew (key indices), new nodes, new call
+                  edges, nodes queued after this visit]
+  phases          {kind, run, start, queued, decos}; a phase runs until the next one starts
+  final           {nodes, edges, function_edges}
+compare         same (identical results), function_edges (same function-level graph),
+                contexts_differ (functions whose context sets differ)
 ```
 
 ## Files
@@ -79,6 +114,7 @@ compare   same (identical results), function_edges (same function-level graph),
 | File | Contents |
 |---|---|
 | `trace.py` | `record` (one solver), `trace_program` (both, plus timing), `Trace.to_dict` |
+| `rust.py` | `trace_rust`: the same trace from the Rust port, through `callme-dump visits` |
 | `page.py` | `render_page`: the template with the trace inlined |
 | `template.html` | the page: HTML, CSS and plain JavaScript, with no libraries |
 | `__main__.py` | the command line |

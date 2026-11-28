@@ -166,3 +166,19 @@ fn the_worklist_solver_finds_the_same_graph() {
     let b = std::fs::read_to_string(d.join("b.json")).expect("worklist");
     assert_eq!(a, b);
 }
+
+#[test]
+fn callme_dump_visits_prints_the_trace_of_both_solvers() {
+    let d = program("visits");
+    let dump = PathBuf::from(env!("CARGO_BIN_EXE_callme-dump"));
+    let out = Command::new(&dump).args(["visits", "main.py", "--title", "t"]).current_dir(&d).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let doc = callme::output::json::parse(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(doc.get("title").and_then(|t| t.as_str()), Some("t"));
+    let names: Vec<_> =
+        doc.get("solvers").unwrap().items().iter().map(|s| s.get("name").unwrap().as_str().unwrap()).collect();
+    assert_eq!(names, ["rounds", "worklist"]);
+    let bad = Command::new(&dump).args(["visits", "main.py", "--bogus"]).current_dir(&d).output().unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown option --bogus"));
+}

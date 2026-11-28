@@ -35,6 +35,25 @@ pub enum DepKey {
     Heap(TokId),
 }
 
+impl DepKey {
+    /// Return the key's kind as Python spells it: "ret", "env", "func_env", "inst", ...
+    pub fn kind(self) -> &'static str {
+        match self {
+            DepKey::Ret(_) => "ret",
+            DepKey::Env(_) => "env",
+            DepKey::Entry(_) => "entry",
+            DepKey::Writes(_) => "writes",
+            DepKey::Contexts(_) => "contexts",
+            DepKey::FuncEnv(_) => "func_env",
+            DepKey::Extern(_) => "extern",
+            DepKey::Class(_) => "class",
+            DepKey::Hierarchy => "hierarchy",
+            DepKey::Inst(_) => "inst",
+            DepKey::Heap(_) => "heap",
+        }
+    }
+}
+
 /// What the worklist solver tracks while it runs: who read which key, and what grew.
 #[derive(Clone, Default, Debug)]
 pub struct Deps {
