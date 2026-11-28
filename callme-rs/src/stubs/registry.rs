@@ -12,7 +12,8 @@ use indexmap::{IndexMap, IndexSet};
 use rustc_hash::FxBuildHasher;
 
 use crate::frontend::FuncInfo;
-use crate::model::{ClassId, EMPTY, Site, TokId, Token, Vals, Values};
+use crate::model::{Alloc, ClassId, EMPTY, Site, TokId, Token, Vals, Values};
+use crate::name;
 use crate::syntax::Name;
 
 /// Keyword arguments by name, in the order they were given.
@@ -151,6 +152,8 @@ pub trait HostState {
     fn add_inst_attr(&mut self, inst: TokId, name: Name, vals: Vals);
     /// Join `vals` into what is stored in container token `b`.
     fn add_heap(&mut self, b: TokId, vals: Vals);
+    /// Return `vals` with every container and widening `Box` transitively dereferenced.
+    fn deref(&mut self, vals: Vals) -> Vals;
     /// Return attribute `name` of the first class in `cls`'s MRO (after `after`) that has it.
     fn lookup_class_attr(&mut self, cls: ClassId, name: Name, after: Option<ClassId>) -> Vals;
 }
@@ -278,9 +281,45 @@ pub fn fold(it: &mut dyn Host, f: Vals, mut acc: Vals, elems: Vals, site: Site) 
     }
 }
 
-/// Drop tokens nested `MAX_PARTIAL_DEPTH` deep from `vals`, so nested tokens stay finite.
-pub fn shallow(v: &mut Values, vals: Vals) -> Vals {
-    v.filter(vals, |v, t| v.depth(t) < MAX_PARTIAL_DEPTH)
+/// Keep tokens shallower than `MAX_PARTIAL_DEPTH` and widen deeper ones into a heap box of `kind`.
+///
+/// Tokens with `depth >= MAX_PARTIAL_DEPTH` are stored in `State.heap` under an allocation-site
+/// `Box` at `site`. The box itself has depth 0, so compound tokens stay finite without dropping
+/// any reachable callable. Nothing is written to the heap in read-only mode.
+pub fn shallow_kind(it: &mut dyn Host, vals: Vals, site: Site, kind: Name) -> Vals {
+    let (kept, deep) = {
+        let v = it.values();
+        let mut kept: Vec<TokId> = Vec::new();
+        let mut deep: Vec<TokId> = Vec::new();
+        for &t in v.slice(vals) {
+            if v.depth(t) >= MAX_PARTIAL_DEPTH {
+                deep.push(t);
+            } else {
+                kept.push(t);
+            }
+        }
+        if deep.is_empty() {
+            return vals;
+        }
+        (kept, deep)
+    };
+    let (b, deep_vals) = {
+        let v = it.values();
+        let b = v.tok(Token::Box { kind, alloc: Alloc::of(&site) });
+        let dv = v.of(deep);
+        (b, dv)
+    };
+    if !it.readonly() {
+        it.state().add_heap(b, deep_vals);
+    }
+    let mut out = kept;
+    out.push(b);
+    it.values().of(out)
+}
+
+/// Keep tokens shallower than `MAX_PARTIAL_DEPTH` and widen deeper ones into a `"widen"` heap box.
+pub fn shallow(it: &mut dyn Host, vals: Vals, site: Site) -> Vals {
+    shallow_kind(it, vals, site, name!("widen"))
 }
 
 /// Return every `Box` token of `kind` present in `vals`.

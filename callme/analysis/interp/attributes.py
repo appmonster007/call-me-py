@@ -19,7 +19,6 @@ from ...model import (
     Vals,
 )
 from ...stubs import BUILTIN_NAMES, METHOD_STUBS, STUBS, STUB_MODULES, STUB_PACKAGES, shallow
-from .base import bind_attr
 from .calls import CallLayer
 
 
@@ -75,30 +74,30 @@ class AttributeLayer(CallLayer, ABC):
                     out.update(self.module_attr(t.name, e.attr))
                 elif isinstance(t, Property):
                     if e.attr in ("getter", "setter", "deleter"):
-                        out.add(Builtin(f"<property_{e.attr}>", (frozenset([t]),)))
+                        out.add(Builtin(f"<property_{e.attr}>", (shallow(self, frozenset([t]), site),)))
                     elif e.attr == "fget":
-                        out.update(t.fget)
+                        out.update(self.state.deref(t.fget))
                     elif e.attr == "fset":
-                        out.update(t.fset)
+                        out.update(self.state.deref(t.fset))
                     elif e.attr == "fdel":
-                        out.update(t.fdel)
+                        out.update(self.state.deref(t.fdel))
                 elif isinstance(t, ClassObj):
                     cls_vals = self.state.lookup_class_attr(t.cls, e.attr)
                     for attr_tok in cls_vals:
                         if isinstance(attr_tok, Instance):
                             get_fn = self.state.lookup_class_attr(attr_tok.cls, "__get__")
                             if get_fn:
-                                bound = frozenset(bind_attr(f, attr_tok.cls, attr_tok) for f in get_fn)
+                                bound = self.bind_all(get_fn, attr_tok.cls, attr_tok)
                                 out.update(self.apply(bound, [EMPTY, frozenset([t])], None, {}, None, site))
                                 continue
-                        out.add(bind_attr(attr_tok, t.cls, t))
+                        out.update(self.bind_one(attr_tok, t.cls, t))
                     if not self.state.has_class_attr(t.cls, e.attr):
                         for m in self.state.get_metaclasses(t.cls):
                             for attr_tok in self.state.lookup_class_attr(m, e.attr):
                                 if isinstance(attr_tok, Closure):
                                     out.add(BoundMethod(attr_tok, t))
                                 else:
-                                    out.add(bind_attr(attr_tok, m, t))
+                                    out.update(self.bind_one(attr_tok, m, t))
                 elif isinstance(t, Instance):
                     self.state.read(("inst", t))
                     out.update(self.state.inst_attrs.get(t, {}).get(e.attr, EMPTY))
@@ -110,20 +109,21 @@ class AttributeLayer(CallLayer, ABC):
                         elif isinstance(attr_tok, Instance):
                             get_fn = self.state.lookup_class_attr(attr_tok.cls, "__get__")
                             if get_fn:
-                                bound = frozenset(bind_attr(f, attr_tok.cls, attr_tok) for f in get_fn)
+                                bound = self.bind_all(get_fn, attr_tok.cls, attr_tok)
                                 out.update(self.apply(
                                     bound, [frozenset([t]), frozenset([ClassObj(t.cls)])],
                                     None, {}, None, site))
                             else:
                                 out.add(attr_tok)
                         else:
-                            out.add(bind_attr(attr_tok, t.cls, t))
+                            out.update(self.bind_one(attr_tok, t.cls, t))
+                    fgets = self.state.deref(fgets)
                     if fgets:
                         out.update(self.apply(fgets, [frozenset([t])], None, {}, None, site))
                     if not self._has_instance_attr(t, e.attr):
                         getattr_fn = self.state.lookup_class_attr(t.cls, "__getattr__")
                         if getattr_fn:
-                            bound = frozenset(bind_attr(f, t.cls, t) for f in getattr_fn)
+                            bound = self.bind_all(getattr_fn, t.cls, t)
                             out.update(self.apply(bound, [EMPTY], None, {}, None, site))
                 elif isinstance(t, Super):
                     if isinstance(t.receiver, ClassObj) and t.start not in self.state.mro(t.receiver.cls):
@@ -138,7 +138,7 @@ class AttributeLayer(CallLayer, ABC):
                                     if isinstance(attr_tok, Closure):
                                         out.add(BoundMethod(attr_tok, t.receiver))
                                     else:
-                                        out.add(bind_attr(attr_tok, m, t.receiver))
+                                        out.update(self.bind_one(attr_tok, m, t.receiver))
                         if not found_any:
                             if e.attr == "__call__":
                                 out.add(Builtin("type.__call__", (frozenset([t.receiver]),)))
@@ -149,8 +149,7 @@ class AttributeLayer(CallLayer, ABC):
                     else:
                         found = self.state.lookup_class_attr(t.receiver.cls, e.attr, after=t.start)
                         if found:
-                            for attr_tok in found:
-                                out.add(bind_attr(attr_tok, t.receiver.cls, t.receiver))
+                            out.update(self.bind_all(found, t.receiver.cls, t.receiver))
                         elif e.attr == "__new__":
                             out.add(Builtin("object.__new__"))
                         elif e.attr == "__setattr__":
@@ -158,5 +157,5 @@ class AttributeLayer(CallLayer, ABC):
         finally:
             self._weak_depth -= 1
         if e.attr in METHOD_STUBS and not out:  # xs.sort(key=...), d.get(k, default)
-            out.add(Builtin(METHOD_STUBS[e.attr], (shallow(v),)))
+            out.add(Builtin(METHOD_STUBS[e.attr], (shallow(self, v, site),)))
         return frozenset(out)

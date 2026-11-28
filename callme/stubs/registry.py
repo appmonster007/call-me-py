@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from ..frontend import FuncInfo
-from ..model import EMPTY, Box, ClassId, ClassObj, Instance, Site, Vals
+from ..model import EMPTY, Alloc, Box, ClassId, ClassObj, Instance, Site, Vals
 
 STUB_MODULES = frozenset({
     "asyncio",
@@ -109,6 +109,10 @@ class HostState(Protocol):
 
     def add_heap(self, box: Box, vals: Vals) -> None:
         """Join `vals` into what is stored in container `box`."""
+        ...
+
+    def deref(self, vals: Vals) -> Vals:
+        """Return `vals` with every container and widening `Box` transitively dereferenced."""
         ...
 
     def lookup_class_attr(self, cls: ClassId, name: str, *,
@@ -225,9 +229,21 @@ def fold(it: Host, f: Vals, acc: Vals, elems: Vals, site: Site) -> Vals:
         acc |= r
 
 
-def shallow(v: Vals) -> Vals:
-    """Drop tokens nested `MAX_PARTIAL_DEPTH` deep from `v`, so nested tokens stay finite."""
-    return frozenset(t for t in v if t.depth < MAX_PARTIAL_DEPTH)
+def shallow(it: Host, v: Vals, site: Site, kind: str = "widen") -> Vals:
+    """Keep tokens shallower than `MAX_PARTIAL_DEPTH` and widen deeper ones into a heap box.
+
+    Tokens with `depth >= MAX_PARTIAL_DEPTH` are stored in `State.heap` under an allocation-site
+    `Box` of `kind` at `site`. The box itself has depth 0, so compound tokens stay finite
+    without dropping any reachable callable. Nothing is written to the heap in read-only mode.
+    """
+    deep = frozenset(t for t in v if t.depth >= MAX_PARTIAL_DEPTH)
+    if not deep:
+        return v
+    box = Box(kind, Alloc.of(site))
+    if not it.readonly:
+        it.state.add_heap(box, deep)
+    kept = frozenset(t for t in v if t.depth < MAX_PARTIAL_DEPTH)
+    return kept | frozenset([box])
 
 
 def boxes_of(vals: Vals, kind: str) -> list[Box]:

@@ -5,10 +5,10 @@
 //! and comparing or copying one costs nothing. A `Vals` is a sorted, duplicate-free list of
 //! token handles; `EMPTY` is handle 0, and a union of two values is interned like any other.
 //!
-//! A token's depth says how deeply other tokens nest inside it; the analysis drops or widens
-//! tokens that nest too deeply, which keeps every value finite. As in the Python version the
-//! depth is not part of a token's identity. `Closure` points to the `Node` it was created in,
-//! and a node's context holds values, so all of them share one table.
+//! A token's depth says how deeply other tokens nest inside it; the analysis widens tokens
+//! that nest too deeply, which keeps every value finite while preserving soundness. As in the
+//! Python version the depth is not part of a token's identity. `Closure` points to the `Node`
+//! it was created in, and a node's context holds values, so all of them share one table.
 
 use std::sync::Arc;
 
@@ -136,6 +136,16 @@ pub enum Token {
     },
     /// the module object of the program's module `name`
     Module(Name),
+}
+
+/// Return True if `Box.kind` marks an internal heap box created to widen deep tokens.
+pub fn is_widen_kind(kind: &str) -> bool {
+    kind == "widen" || kind.starts_with("widen:")
+}
+
+/// Return True if token `t` is an internal heap `Box` created to widen deep tokens.
+pub fn is_widen_box(v: &Values, t: TokId) -> bool {
+    matches!(v.get(t), Token::Box { kind, .. } if is_widen_kind(kind))
 }
 
 /// A context: the abstract entry state a function is analysed under.

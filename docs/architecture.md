@@ -152,7 +152,7 @@ nesting.
 | `Builtin(name, bound, bound_kw)` | a callable modelled in `stubs/`, or a stub module; `bound` holds pre-bound args (receiver, partial args) | `Interp.lookup` (builtin names), `s_Import*`, stubs |
 | `ClassObj(cls)` | a class object | `Interp.s_ClassDef` |
 | `Instance(cls, alloc)` | objects of `cls` created at allocation site `alloc` | `Interp.instantiate`, `object.__new__` stub, `except ... as e` |
-| `Box(kind, alloc)` | a list, dict or set created at `alloc`; what is stored into it later lives in `State.heap` | literals, comprehensions, `list()` / `dict()` / `set()` |
+| `Box(kind, alloc)` | a list, dict, set or stub/widening box created at `alloc`; what is stored into it lives in `State.heap` | literals, comprehensions, `list()` / `dict()` / `set()`, stubs (`shallow`) |
 | `BoundMethod(func, receiver)` | `func` with `receiver` bound as first argument | `bind_attr` (`interp/base.py`) on attribute reads |
 | `ClassMethod(func)`, `StaticMethod(func)` | the descriptors | their stubs; also implied for `__init_subclass__` and `__new__` in class bodies |
 | `Super(start, receiver)` | a `super()` proxy | `super` stub |

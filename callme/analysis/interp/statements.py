@@ -6,7 +6,6 @@ from collections.abc import Callable, Iterable
 
 from ...frontend import make_site
 from ...model import EMPTY, Alloc, ClassObj, Instance, Property, Vals
-from .base import bind_attr
 from .operators import OperatorLayer
 
 
@@ -111,8 +110,9 @@ class StmtLayer(OperatorLayer):
                                 elif isinstance(tok, Instance):
                                     del_fn = self.state.lookup_class_attr(tok.cls, "__delete__")
                                     if del_fn:
-                                        bound = frozenset(bind_attr(f, tok.cls, tok) for f in del_fn)
+                                        bound = self.bind_all(del_fn, tok.cls, tok)
                                         self.apply(bound, [frozenset([obj])], None, {}, None, site)
+                            fdels = self.state.deref(fdels)
                             if fdels:
                                 self.apply(fdels, [frozenset([obj])], None, {}, None, site)
                 finally:

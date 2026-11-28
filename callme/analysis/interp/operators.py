@@ -6,7 +6,6 @@ import ast
 from ...frontend import make_site
 from ...model import EMPTY, Builtin, Instance, Token, Vals
 from ...stubs import STUBS
-from .base import bind_attr
 from .expressions import ExprLayer
 
 
@@ -59,7 +58,7 @@ class OperatorLayer(ExprLayer):
                 if isinstance(t, Instance):
                     fn = self.state.lookup_class_attr(t.cls, "__getitem__")
                     if fn:
-                        bound = frozenset(bind_attr(f, t.cls, t) for f in fn)
+                        bound = self.bind_all(fn, t.cls, t)
                         out |= self.apply(bound, [slc], None, {}, None, site)
                         continue
                 elif isinstance(t, Builtin) and f"{t.name}.__getitem__" in STUBS:

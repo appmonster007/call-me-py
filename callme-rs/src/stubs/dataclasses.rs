@@ -1,9 +1,9 @@
 //! Stubs for `dataclasses`: the decorator, `field`, the generated `__init__`, and helpers.
 
-use crate::model::{Alloc, EMPTY, Site, TokId, Token, Vals};
+use crate::model::{Alloc, EMPTY, Site, TokId, Token, Vals, is_widen_box};
 use crate::name;
 
-use super::registry::{Args, Host, Kws, Registry, builtin_val, call, shallow};
+use super::registry::{Args, Host, Kws, Registry, builtin_val, call, shallow_kind};
 
 /// Register this module's stubs, in the Python version's order.
 pub fn register(r: &mut Registry) {
@@ -53,16 +53,15 @@ fn dataclass_deco(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
 }
 
 /// Model `dataclasses.field(default=..., default_factory=...)`: record factory and default.
-fn field(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    let v = it.values();
-    let f = a.kw(v, name!("default_factory"));
-    let factory = shallow(v, f);
-    let d = a.kw(v, name!("default"));
-    let default = shallow(v, d);
+fn field(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let f = a.kw(it.values(), name!("default_factory"));
+    let factory = shallow_kind(it, f, site, name!("widen:factory"));
+    let d = a.kw(it.values(), name!("default"));
+    let default = shallow_kind(it, d, site, name!("widen:default"));
     if factory == EMPTY && default == EMPTY {
         return EMPTY;
     }
-    builtin_val(v, name!("<dataclass_field>"), vec![factory, default])
+    builtin_val(it.values(), name!("<dataclass_field>"), vec![factory, default])
 }
 
 /// Model a generated dataclass `__init__`: run field factories, then call `__post_init__`.
@@ -90,8 +89,10 @@ fn dataclass_init(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
                     if name != name!("<dataclass_field>") {
                         continue;
                     }
-                    let made = call(it, bound[0], &[], site, None);
-                    let val = it.values().union(made, bound[1]);
+                    let fac = it.state().deref(bound[0]);
+                    let dflt = it.state().deref(bound[1]);
+                    let made = call(it, fac, &[], site, None);
+                    let val = it.values().union(made, dflt);
                     if val != EMPTY && !it.readonly() {
                         it.state().add_inst_attr(obj, attr, val);
                     }
@@ -100,18 +101,30 @@ fn dataclass_init(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
         }
         let post = it.state().lookup_class_attr(cls, name!("__post_init__"), None);
         if post != EMPTY {
-            let v = it.values();
-            let cls_obj = v.tok(Token::ClassObj(cls));
+            let cls_obj = it.values().tok(Token::ClassObj(cls));
             let mut bound: Vec<TokId> = Vec::new();
-            for &t in v.toks(post).iter() {
-                let b = match *v.get(t) {
-                    Token::ClassMethod(f) => v.tok(Token::BoundMethod { func: f, receiver: cls_obj }),
-                    Token::StaticMethod(f) => f,
-                    _ => v.tok(Token::BoundMethod { func: t, receiver: obj }),
-                };
-                bound.push(b);
+            for &t in it.values().toks(post).iter() {
+                match *it.values().get(t) {
+                    Token::ClassMethod(f) => {
+                        let b = it.values().tok(Token::BoundMethod { func: f, receiver: cls_obj });
+                        bound.push(b);
+                    }
+                    Token::StaticMethod(f) => {
+                        if is_widen_box(it.values(), f) {
+                            let fv = it.values().single(f);
+                            let d = it.state().deref(fv);
+                            bound.extend(it.values().slice(d));
+                        } else {
+                            bound.push(f);
+                        }
+                    }
+                    _ => {
+                        let b = it.values().tok(Token::BoundMethod { func: t, receiver: obj });
+                        bound.push(b);
+                    }
+                }
             }
-            let callee = v.of(bound);
+            let callee = it.values().of(bound);
             it.apply(callee, &[], None, &Kws::default(), None, site);
         }
     }

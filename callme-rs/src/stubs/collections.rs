@@ -30,10 +30,9 @@ fn with_box(it: &mut dyn Host, vals: Vals, kind: Name, site: Site) -> Vals {
 
 /// Model `collections.defaultdict(default_factory=None, ...)`: dict box plus factory hook.
 fn defaultdict(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
-    let v = it.values();
-    let b = v.tok(Token::Box { kind: name!("dict"), alloc: Alloc::of(&site) });
-    let factory = if a.pos.is_empty() { EMPTY } else { shallow(v, a.pos[0]) };
-    let rest = a.rest(v, 1);
+    let b = it.values().tok(Token::Box { kind: name!("dict"), alloc: Alloc::of(&site) });
+    let factory = if a.pos.is_empty() { EMPTY } else { shallow(it, a.pos[0], site) };
+    let rest = a.rest(it.values(), 1);
     let iterated = it.iterate(rest, site, false);
     let v = it.values();
     let kv = v.union_all(a.kws.values().copied());

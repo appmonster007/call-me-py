@@ -4,10 +4,10 @@
 use std::sync::Arc;
 
 use indexmap::IndexSet;
-use rustc_hash::FxBuildHasher;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 
 use crate::frontend::{FuncInfo, Program};
-use crate::model::{ClassId, EMPTY, FuncId, NodeId, Site, TokId, Token, Vals, Values};
+use crate::model::{ClassId, EMPTY, FuncId, NodeId, Site, TokId, Token, Vals, Values, is_widen_box};
 use crate::name;
 
 use crate::analysis::state::{Env, State};
@@ -71,6 +71,10 @@ pub struct Interp<'a> {
     pub empty_decos: IndexSet<Site, FxBuildHasher>,
     /// above 0 inside conditional expressions, stubs or implicit calls: no strong kills
     pub weak_depth: u32,
+    /// wrapper tokens currently being dispatched in `apply` (cycle guard)
+    pub active_apply: FxHashSet<TokId>,
+    /// wrapper tokens that already ran a widened cycle-breaking pass
+    pub widened_apply: FxHashSet<TokId>,
 }
 
 impl<'a> Interp<'a> {
@@ -111,6 +115,8 @@ impl<'a> Interp<'a> {
             tries: Vec::new(),
             empty_decos: IndexSet::default(),
             weak_depth: 0,
+            active_apply: FxHashSet::default(),
+            widened_apply: FxHashSet::default(),
         }
     }
 
@@ -154,9 +160,26 @@ impl<'a> Interp<'a> {
         self.state.values.of(out)
     }
 
-    /// Return `v` with each token bound as an attribute read through `receiver` (`bind_attr`).
+    /// Return the tokens widened into `tok` if it is a widening `Box`, else `{tok}`.
+    pub fn unwrap_widen(&mut self, tok: TokId) -> Vals {
+        let s = self.single(tok);
+        if is_widen_box(&self.state.values, tok) { self.state.deref(s) } else { s }
+    }
+
+    /// Bind `tok` through `receiver` (`bind_attr`), unwrapping any widened `StaticMethod`.
+    pub fn bind_one(&mut self, tok: TokId, owner_cls: ClassId, receiver: TokId) -> Vals {
+        let res = bind_attr(&mut self.state.values, tok, owner_cls, receiver);
+        self.unwrap_widen(res)
+    }
+
+    /// Return `v` with each token bound as an attribute read through `receiver` (`bind_one`).
     pub fn bind_all(&mut self, v: Vals, owner_cls: ClassId, receiver: TokId) -> Vals {
-        self.map_vals(v, |it, t| bind_attr(&mut it.state.values, t, owner_cls, receiver))
+        let mut out = EMPTY;
+        for &t in self.toks(v).iter() {
+            let b = self.bind_one(t, owner_cls, receiver);
+            out = self.u(out, b);
+        }
+        out
     }
 
     /// Return the class of an `Instance` token, or None for other tokens.

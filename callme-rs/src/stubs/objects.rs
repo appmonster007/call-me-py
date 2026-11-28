@@ -2,8 +2,9 @@
 
 use crate::model::{Alloc, EMPTY, Site, TokId, Token, Vals, Values};
 use crate::name;
+use crate::syntax::Name;
 
-use super::registry::{Args, Host, MAX_PARTIAL_DEPTH, Registry};
+use super::registry::{Args, Host, MAX_PARTIAL_DEPTH, Registry, shallow_kind};
 
 /// Register this module's stubs, in the Python version's order.
 pub fn register(r: &mut Registry) {
@@ -22,29 +23,53 @@ pub fn register(r: &mut Registry) {
 }
 
 /// Wrap each function of argument 0 with `wrap`, keeping tokens already wrapped (`is_wrapped`)
-/// and dropping too deep tokens.
-fn wrap_each(it: &mut dyn Host, a: &Args, is_wrapped: fn(&Token) -> bool, wrap: fn(TokId) -> Token) -> Vals {
-    let v = it.values();
-    let arg = a.get(v, 0, None);
+/// and widening too-deep tokens into a heap box allocated at `site`.
+fn wrap_each(
+    it: &mut dyn Host,
+    a: &Args,
+    site: Site,
+    is_wrapped: fn(&Token) -> bool,
+    wrap: fn(TokId) -> Token,
+) -> Vals {
     let mut out = Vec::new();
-    for &t in v.toks(arg).iter() {
-        if is_wrapped(v.get(t)) {
-            out.push(t);
-        } else if v.depth(t) <= MAX_PARTIAL_DEPTH {
-            out.push(v.tok(wrap(t)));
+    let mut deep = Vec::new();
+    {
+        let v = it.values();
+        let arg = a.get(v, 0, None);
+        for &t in v.toks(arg).iter() {
+            if is_wrapped(v.get(t)) {
+                out.push(t);
+            } else if v.depth(t) >= MAX_PARTIAL_DEPTH {
+                deep.push(t);
+            } else {
+                out.push(v.tok(wrap(t)));
+            }
         }
     }
-    v.of(out)
+    if !deep.is_empty() {
+        let (b, deep_vals) = {
+            let v = it.values();
+            let b = v.tok(Token::Box { kind: name!("widen"), alloc: Alloc::of(&site) });
+            let dv = v.of(deep);
+            (b, dv)
+        };
+        if !it.readonly() {
+            it.state().add_heap(b, deep_vals);
+        }
+        let wrapped = it.values().tok(wrap(b));
+        out.push(wrapped);
+    }
+    it.values().of(out)
 }
 
-/// Model `classmethod(f)`: wrap each function in a `ClassMethod`, dropping too deep tokens.
-fn classmethod(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    wrap_each(it, a, |t| matches!(t, Token::ClassMethod(_)), Token::ClassMethod)
+/// Model `classmethod(f)`: wrap each function in a `ClassMethod`, widening too-deep tokens.
+fn classmethod(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    wrap_each(it, a, site, |t| matches!(t, Token::ClassMethod(_)), Token::ClassMethod)
 }
 
-/// Model `staticmethod(f)`: wrap each function in a `StaticMethod`, dropping too deep tokens.
-fn staticmethod(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    wrap_each(it, a, |t| matches!(t, Token::StaticMethod(_)), Token::StaticMethod)
+/// Model `staticmethod(f)`: wrap each function in a `StaticMethod`, widening too-deep tokens.
+fn staticmethod(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    wrap_each(it, a, site, |t| matches!(t, Token::StaticMethod(_)), Token::StaticMethod)
 }
 
 /// Return True for a class object or an instance token.
@@ -91,20 +116,21 @@ fn super_(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
     v.of(out)
 }
 
-/// Return the accessor functions in `vals`: properties and too deep tokens are dropped.
-pub fn property_fn(v: &mut Values, vals: Vals) -> Vals {
-    v.filter(vals, |v, t| !matches!(v.get(t), Token::Property { .. }) && v.depth(t) <= MAX_PARTIAL_DEPTH)
+/// Return the accessor functions in `vals`, dropping properties and widening too-deep tokens.
+pub fn property_fn(it: &mut dyn Host, vals: Vals, site: Site, kind: Name) -> Vals {
+    let non_prop = it.values().filter(vals, |v, t| !matches!(v.get(t), Token::Property { .. }));
+    shallow_kind(it, non_prop, site, kind)
 }
 
 /// Model `property(fget, fset, fdel)`: return one `Property` holding the three accessors.
-fn property(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn property(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let g = a.get(it.values(), 0, Some(name!("fget")));
+    let fget = property_fn(it, g, site, name!("widen:fget"));
+    let s = a.get(it.values(), 1, Some(name!("fset")));
+    let fset = property_fn(it, s, site, name!("widen:fset"));
+    let d = a.get(it.values(), 2, Some(name!("fdel")));
+    let fdel = property_fn(it, d, site, name!("widen:fdel"));
     let v = it.values();
-    let g = a.get(v, 0, Some(name!("fget")));
-    let fget = property_fn(v, g);
-    let s = a.get(v, 1, Some(name!("fset")));
-    let fset = property_fn(v, s);
-    let d = a.get(v, 2, Some(name!("fdel")));
-    let fdel = property_fn(v, d);
     let t = v.tok(Token::Property { fget, fset, fdel });
     v.single(t)
 }
@@ -112,10 +138,15 @@ fn property(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
 /// Return a copy of each property in argument 0 with one accessor replaced by argument 1.
 ///
 /// which  0 for the getter, 1 for the setter, 2 for the deleter
-fn property_with(it: &mut dyn Host, a: &Args, which: usize) -> Vals {
+fn property_with(it: &mut dyn Host, a: &Args, site: Site, which: usize) -> Vals {
+    let kind = match which {
+        0 => name!("widen:fget"),
+        1 => name!("widen:fset"),
+        _ => name!("widen:fdel"),
+    };
+    let f = a.get(it.values(), 1, None);
+    let fun = property_fn(it, f, site, kind);
     let v = it.values();
-    let f = a.get(v, 1, None);
-    let fun = property_fn(v, f);
     let props = a.get(v, 0, None);
     let mut out = Vec::new();
     for &p in v.toks(props).iter() {
@@ -132,18 +163,18 @@ fn property_with(it: &mut dyn Host, a: &Args, which: usize) -> Vals {
 }
 
 /// Model `prop.getter(f)`: return a copy of each property with `f` as its getter.
-fn property_getter(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    property_with(it, a, 0)
+fn property_getter(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    property_with(it, a, site, 0)
 }
 
 /// Model `prop.setter(f)`: return a copy of each property with `f` as its setter.
-fn property_setter(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    property_with(it, a, 1)
+fn property_setter(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    property_with(it, a, site, 1)
 }
 
 /// Model `prop.deleter(f)`: return a copy of each property with `f` as its deleter.
-fn property_deleter(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    property_with(it, a, 2)
+fn property_deleter(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    property_with(it, a, site, 2)
 }
 
 /// Model `object()` and `type(...)`: nothing callable; new classes from `type` are not tracked.

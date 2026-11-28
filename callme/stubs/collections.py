@@ -10,7 +10,7 @@ from .registry import Args, Host, boxes_of, call, shallow, stub, union
 def _defaultdict(it: Host, a: Args, site: Site) -> Vals:
     """Model `collections.defaultdict(default_factory=None, ...)`: dict box plus factory hook."""
     box = Box("dict", Alloc.of(site))
-    factory = shallow(a.pos[0]) if a.pos else EMPTY
+    factory = shallow(it, a.pos[0], site) if a.pos else EMPTY
     elems = it.iterate(a.rest(1), site) | union(a.kws.values()) | (a.kwstar or EMPTY)
     if factory:
         return elems | frozenset([box, Builtin("<defaultdict>", (factory, frozenset([box])))])

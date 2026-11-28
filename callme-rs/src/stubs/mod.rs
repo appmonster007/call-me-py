@@ -31,7 +31,7 @@ use crate::syntax::Name;
 
 pub use registry::{
     Args, Host, HostState, Kws, MAX_PARTIAL_ARGS, MAX_PARTIAL_DEPTH, METHOD_STUBS, Registry, STUB_MODULES,
-    STUB_PACKAGES, StubFn, boxes_of, builtin, builtin_val, call, fold, shallow,
+    STUB_PACKAGES, StubFn, boxes_of, builtin, builtin_val, call, fold, shallow, shallow_kind,
 };
 
 /// Every stub, by name, in registration order.

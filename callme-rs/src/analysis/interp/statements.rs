@@ -155,6 +155,7 @@ impl Interp<'_> {
                                     _ => {}
                                 }
                             }
+                            let fdels = it.state.deref(fdels);
                             if fdels != EMPTY {
                                 it.apply(fdels, &[objv], None, &Kws::default(), None, site);
                             }

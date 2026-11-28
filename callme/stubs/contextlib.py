@@ -11,16 +11,16 @@ from .registry import STUBS, Args, Host, boxes_of, call, shallow, stub
 
 
 @stub("contextlib.contextmanager")
-def _contextmanager(_it: Host, a: Args, _site: Site) -> Vals:
+def _contextmanager(it: Host, a: Args, site: Site) -> Vals:
     """Model `@contextlib.contextmanager`: wrap a generator function as a context manager factory."""
-    return frozenset([Builtin("<contextmanager>", (shallow(a.get(0)),))])
+    return frozenset([Builtin("<contextmanager>", (shallow(it, a.get(0), site),))])
 
 
 @stub("<contextmanager>")
 def _call_contextmanager(it: Host, a: Args, site: Site) -> Vals:
     """Model calling a `@contextmanager` function: run its body and wrap the yielded value."""
     yielded = it.apply(a.pos[0], a.pos[1:], a.star, a.kws, a.kwstar, site)
-    return frozenset([Builtin("<ctx_value>", (shallow(yielded),))])
+    return frozenset([Builtin("<ctx_value>", (shallow(it, yielded, site),))])
 
 
 @stub("<ctx_value>.__enter__", "<actx_value>.__aenter__",
@@ -38,22 +38,22 @@ def _ctx_noop(_it: Host, _a: Args, _site: Site) -> Vals:
 
 
 @stub("contextlib.asynccontextmanager")
-def _asynccontextmanager(_it: Host, a: Args, _site: Site) -> Vals:
+def _asynccontextmanager(it: Host, a: Args, site: Site) -> Vals:
     """Model `@contextlib.asynccontextmanager`: wrap an async generator as an async CM factory."""
-    return frozenset([Builtin("<asynccontextmanager>", (shallow(a.get(0)),))])
+    return frozenset([Builtin("<asynccontextmanager>", (shallow(it, a.get(0), site),))])
 
 
 @stub("<asynccontextmanager>")
 def _call_asynccontextmanager(it: Host, a: Args, site: Site) -> Vals:
     """Model calling an `@asynccontextmanager` function: run its body and wrap the yielded value."""
     yielded = it.apply(a.pos[0], a.pos[1:], a.star, a.kws, a.kwstar, site)
-    return frozenset([Builtin("<actx_value>", (shallow(yielded),))])
+    return frozenset([Builtin("<actx_value>", (shallow(it, yielded, site),))])
 
 
 @stub("contextlib.closing")
-def _closing(_it: Host, a: Args, _site: Site) -> Vals:
+def _closing(it: Host, a: Args, site: Site) -> Vals:
     """Model `contextlib.closing(thing)`: return a context manager that calls `thing.close()`."""
-    return frozenset([Builtin("<closing>", (shallow(a.get(0)),))])
+    return frozenset([Builtin("<closing>", (shallow(it, a.get(0), site),))])
 
 
 @stub("<closing>.__enter__", "<aclosing>.__aenter__")
@@ -70,9 +70,9 @@ def _closing_exit(it: Host, a: Args, site: Site) -> Vals:
 
 
 @stub("contextlib.aclosing")
-def _aclosing(_it: Host, a: Args, _site: Site) -> Vals:
+def _aclosing(it: Host, a: Args, site: Site) -> Vals:
     """Model `contextlib.aclosing(thing)`: return an async CM that calls `thing.aclose()`."""
-    return frozenset([Builtin("<aclosing>", (shallow(a.get(0)),))])
+    return frozenset([Builtin("<aclosing>", (shallow(it, a.get(0), site),))])
 
 
 @stub("<aclosing>.__aexit__")
@@ -83,9 +83,9 @@ def _aclosing_exit(it: Host, a: Args, site: Site) -> Vals:
 
 
 @stub("contextlib.nullcontext")
-def _nullcontext(_it: Host, a: Args, _site: Site) -> Vals:
+def _nullcontext(it: Host, a: Args, site: Site) -> Vals:
     """Model `contextlib.nullcontext(enter_result=None)`: yield `enter_result` on enter."""
-    return frozenset([Builtin("<nullcontext>", (shallow(a.get(0, "enter_result")),))])
+    return frozenset([Builtin("<nullcontext>", (shallow(it, a.get(0, "enter_result"), site),))])
 
 
 @stub("contextlib.suppress", "contextlib.redirect_stdout", "contextlib.redirect_stderr",
@@ -97,11 +97,12 @@ def _noop_stub(_it: Host, _a: Args, _site: Site) -> Vals:
 
 
 def _store_callback(it: Host, boxes: Sequence[Box], fn: Vals, pos: Sequence[Vals],
-                    star: Vals | None, kws: Mapping[str, Vals], kwstar: Vals | None) -> Vals:
+                    star: Vals | None, kws: Mapping[str, Vals], kwstar: Vals | None,
+                    site: Site) -> Vals:
     """Store callback `fn` (wrapped as a partial if arguments are given) into `boxes`."""
     if not fn or it.readonly:
         return fn
-    stored = (make_partial(fn, pos, star, kws, kwstar)
+    stored = (make_partial(it, fn, pos, star, kws, kwstar, site)
               if (pos or star is not None or kws or kwstar is not None) else fn)
     for b in boxes:
         it.state.add_heap(b, stored)
@@ -109,7 +110,7 @@ def _store_callback(it: Host, boxes: Sequence[Box], fn: Vals, pos: Sequence[Vals
 
 
 def _push_exit(it: Host, cb_boxes: Sequence[Box], cm_boxes: Sequence[Box],
-               obj: Vals, dunder: str) -> Vals:
+               obj: Vals, dunder: str, site: Site) -> Vals:
     """Store `obj` into `cm_boxes` (if it defines `dunder`) and/or `cb_boxes` (as 3-arg exit fn)."""
     if not obj or it.readonly:
         return obj
@@ -127,8 +128,8 @@ def _push_exit(it: Host, cb_boxes: Sequence[Box], cm_boxes: Sequence[Box],
         for b in cm_boxes:
             it.state.add_heap(b, cm_vals)
     if cbs:
-        cb_vals = make_partial(frozenset(t for t in obj if t in cbs),
-                                [EMPTY, EMPTY, EMPTY], None, {}, None)
+        cb_vals = make_partial(it, frozenset(t for t in obj if t in cbs),
+                                [EMPTY, EMPTY, EMPTY], None, {}, None, site)
         for b in cb_boxes:
             it.state.add_heap(b, cb_vals)
     return obj
@@ -154,10 +155,10 @@ def _exit_stack_self(_it: Host, a: Args, _site: Site) -> Vals:
 
 
 @stub("<exit_stack>.callback")
-def _exit_stack_callback(it: Host, a: Args, _site: Site) -> Vals:
+def _exit_stack_callback(it: Host, a: Args, site: Site) -> Vals:
     """Model `stack.callback(fn, *args, **kws)`: register `fn` to run on exit and return `fn`."""
     return _store_callback(it, boxes_of(a.pos[0], "exit_cb"), a.get(2),
-                           a.pos[3:], a.star, a.kws, a.kwstar)
+                           a.pos[3:], a.star, a.kws, a.kwstar, site)
 
 
 @stub("<exit_stack>.enter_context")
@@ -172,10 +173,10 @@ def _exit_stack_enter_context(it: Host, a: Args, site: Site) -> Vals:
 
 
 @stub("<exit_stack>.push")
-def _exit_stack_push(it: Host, a: Args, _site: Site) -> Vals:
+def _exit_stack_push(it: Host, a: Args, site: Site) -> Vals:
     """Model `stack.push(exit)`: register a context manager or 3-argument exit callback."""
     return _push_exit(it, boxes_of(a.pos[0], "exit_cb"), boxes_of(a.pos[1], "exit_cm"),
-                      a.get(2), "__exit__")
+                      a.get(2), "__exit__", site)
 
 
 @stub("<exit_stack>.__exit__", "<exit_stack>.close")
@@ -211,17 +212,17 @@ def _async_exit_stack_self(_it: Host, a: Args, _site: Site) -> Vals:
 
 
 @stub("<async_exit_stack>.callback")
-def _aexit_stack_callback(it: Host, a: Args, _site: Site) -> Vals:
+def _aexit_stack_callback(it: Host, a: Args, site: Site) -> Vals:
     """Model `AsyncExitStack.callback(fn, *args, **kws)`: register a sync exit callback."""
     return _store_callback(it, boxes_of(a.pos[0], "exit_cb"), a.get(4),
-                           a.pos[5:], a.star, a.kws, a.kwstar)
+                           a.pos[5:], a.star, a.kws, a.kwstar, site)
 
 
 @stub("<async_exit_stack>.push_async_callback")
-def _aexit_stack_async_callback(it: Host, a: Args, _site: Site) -> Vals:
+def _aexit_stack_async_callback(it: Host, a: Args, site: Site) -> Vals:
     """Model `AsyncExitStack.push_async_callback(fn, *args, **kws)`: register an async callback."""
     return _store_callback(it, boxes_of(a.pos[2], "aexit_cb"), a.get(4),
-                           a.pos[5:], a.star, a.kws, a.kwstar)
+                           a.pos[5:], a.star, a.kws, a.kwstar, site)
 
 
 @stub("<async_exit_stack>.enter_context")
@@ -247,17 +248,17 @@ def _aexit_stack_enter_async_context(it: Host, a: Args, site: Site) -> Vals:
 
 
 @stub("<async_exit_stack>.push")
-def _aexit_stack_push(it: Host, a: Args, _site: Site) -> Vals:
+def _aexit_stack_push(it: Host, a: Args, site: Site) -> Vals:
     """Model `AsyncExitStack.push(exit)`: register a sync context manager or exit callback."""
     return _push_exit(it, boxes_of(a.pos[0], "exit_cb"), boxes_of(a.pos[1], "exit_cm"),
-                      a.get(4), "__exit__")
+                      a.get(4), "__exit__", site)
 
 
 @stub("<async_exit_stack>.push_async_exit")
-def _aexit_stack_push_async(it: Host, a: Args, _site: Site) -> Vals:
+def _aexit_stack_push_async(it: Host, a: Args, site: Site) -> Vals:
     """Model `AsyncExitStack.push_async_exit(exit)`: register an async CM or exit callback."""
     return _push_exit(it, boxes_of(a.pos[2], "aexit_cb"), boxes_of(a.pos[3], "aexit_cm"),
-                      a.get(4), "__aexit__")
+                      a.get(4), "__aexit__", site)
 
 
 @stub("<async_exit_stack>.__exit__", "<async_exit_stack>.close")

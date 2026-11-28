@@ -4,9 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-from ..model import EMPTY, Alloc, BoundMethod, Box, Builtin, Closure, Property, Site, Vals
+from ..model import EMPTY, Alloc, BoundMethod, Box, Builtin, Closure, Property, Site, Token, Vals
 from .objects import property_fn
-from .registry import MAX_PARTIAL_ARGS, Args, Host, boxes_of, call, fold, shallow, stub, union
+from .registry import (
+    MAX_PARTIAL_ARGS,
+    MAX_PARTIAL_DEPTH,
+    Args,
+    Host,
+    boxes_of,
+    call,
+    fold,
+    shallow,
+    stub,
+    union,
+)
 
 
 @stub("functools.reduce")
@@ -48,19 +59,21 @@ def _update_wrapper(_it: Host, a: Args, _site: Site) -> Vals:
     return a.get(0)
 
 
-def make_partial(fn_vals: Vals, pos: Sequence[Vals], star: Vals | None,
-                  kws: Mapping[str, Vals], kwstar: Vals | None, *,
+def make_partial(it: Host, fn_vals: Vals, pos: Sequence[Vals], star: Vals | None,
+                  kws: Mapping[str, Vals], kwstar: Vals | None, site: Site, *,
                   name: str = "<partial>", wide_name: str = "<partial*>") -> Vals:
     """Build bounded partial tokens (`name` or widened `wide_name`) for each callable in `fn_vals`.
 
     A partial of a partial is flattened into one. With more than `MAX_PARTIAL_ARGS` bound
     arguments, or `*` or `**` at construction, the order of arguments is lost and the token is
-    widened to `wide_name`. Too deep argument tokens are dropped (`shallow`).
+    widened to `wide_name`. Tokens at or past `MAX_PARTIAL_DEPTH` are widened into heap boxes
+    (`shallow`) so nested partials stay finite without losing call edges.
     """
     out: set[Builtin] = set()
-    rest = [shallow(v) for v in pos]
-    kw_map = {k: shallow(v) for k, v in kws.items()}
-    extra = shallow((star or EMPTY) | (kwstar or EMPTY))
+    rest = [shallow(it, v, site) for v in pos]
+    kw_map = {k: shallow(it, v, site) for k, v in kws.items()}
+    extra = shallow(it, (star or EMPTY) | (kwstar or EMPTY), site)
+    deep_fns: set[Token] = set()
     for t in fn_vals:
         if isinstance(t, Builtin) and t.name in ("<partial>", "<partial*>",
                                                  "<partialmethod>", "<partialmethod*>"):
@@ -68,6 +81,9 @@ def make_partial(fn_vals: Vals, pos: Sequence[Vals], star: Vals | None,
             for k, v in kw_map.items():
                 kw[k] = kw.get(k, EMPTY) | v
             widened = t.name.endswith("*>")
+        elif t.depth >= MAX_PARTIAL_DEPTH:
+            deep_fns.add(t)
+            continue
         else:
             f, args, kw, widened = frozenset([t]), list(rest), dict(kw_map), False
         if widened or extra or len(args) > MAX_PARTIAL_ARGS:
@@ -75,19 +91,29 @@ def make_partial(fn_vals: Vals, pos: Sequence[Vals], star: Vals | None,
             out.add(Builtin(wide_name, (f, everything)))
         else:
             out.add(Builtin(name, (f, *args), tuple(sorted(kw.items(), key=lambda p: p[0]))))
+    if deep_fns:
+        box = Box("widen:fn", Alloc.of(site))
+        if not it.readonly:
+            it.state.add_heap(box, frozenset(deep_fns))
+        f = frozenset([box])
+        if extra or len(rest) > MAX_PARTIAL_ARGS:
+            everything = union(rest) | union(kw_map.values()) | extra
+            out.add(Builtin(wide_name, (f, everything)))
+        else:
+            out.add(Builtin(name, (f, *rest), tuple(sorted(kw_map.items(), key=lambda p: p[0]))))
     return frozenset(out)
 
 
 @stub("functools.partial")
-def _partial(_it: Host, a: Args, _site: Site) -> Vals:
+def _partial(it: Host, a: Args, site: Site) -> Vals:
     """Model `functools.partial(f, *args, **kws)`: return a `<partial>` token per function."""
-    return make_partial(a.get(0), a.pos[1:], a.star, a.kws, a.kwstar)
+    return make_partial(it, a.get(0), a.pos[1:], a.star, a.kws, a.kwstar, site)
 
 
 @stub("functools.partialmethod")
-def _partialmethod(_it: Host, a: Args, _site: Site) -> Vals:
+def _partialmethod(it: Host, a: Args, site: Site) -> Vals:
     """Model `functools.partialmethod(f, *args, **kws)`: descriptor binding `self` before `args`."""
-    return make_partial(a.get(0), a.pos[1:], a.star, a.kws, a.kwstar,
+    return make_partial(it, a.get(0), a.pos[1:], a.star, a.kws, a.kwstar, site,
                          name="<partialmethod>", wide_name="<partialmethod*>")
 
 
@@ -105,9 +131,9 @@ def _call_partial_widened(it: Host, a: Args, site: Site) -> Vals:
 
 
 @stub("functools.cached_property")
-def _cached_property(_it: Host, a: Args, _site: Site) -> Vals:
+def _cached_property(it: Host, a: Args, site: Site) -> Vals:
     """Model `functools.cached_property(f)`: non-data descriptor calling `f(self)` on read."""
-    return frozenset([Property(property_fn(a.get(0)))])
+    return frozenset([Property(property_fn(it, a.get(0), site, "widen:fget"))])
 
 
 @stub("functools.total_ordering")
@@ -117,15 +143,18 @@ def _total_ordering(_it: Host, a: Args, _site: Site) -> Vals:
 
 
 @stub("functools.cmp_to_key")
-def _cmp_to_key(_it: Host, a: Args, _site: Site) -> Vals:
+def _cmp_to_key(it: Host, a: Args, site: Site) -> Vals:
     """Model `functools.cmp_to_key(mycmp)`: return a key function wrapping `mycmp`."""
-    return frozenset([Builtin("<cmp_to_key>", (shallow(a.get(0)),))])
+    return frozenset([Builtin("<cmp_to_key>", (shallow(it, a.get(0), site),))])
 
 
 @stub("<cmp_to_key>")
-def _call_cmp_to_key(_it: Host, a: Args, _site: Site) -> Vals:
+def _call_cmp_to_key(it: Host, a: Args, site: Site) -> Vals:
     """Model calling a `cmp_to_key` wrapper on an element: return a comparable key object."""
-    return frozenset([Builtin("<cmp_key>", (a.pos[0], shallow(a.get(1))))])
+    return frozenset([Builtin("<cmp_key>", (
+        shallow(it, a.pos[0], site, "widen:cmp"),
+        shallow(it, a.get(1), site, "widen:elem"),
+    ))])
 
 
 @stub("<cmp_key>.__lt__", "<cmp_key>.__gt__", "<cmp_key>.__le__",

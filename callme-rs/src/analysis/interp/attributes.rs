@@ -7,7 +7,7 @@ use crate::stubs::{BUILTIN_NAMES, Kws, METHOD_STUBS, STUB_MODULES, STUB_PACKAGES
 use crate::syntax::Name;
 use crate::syntax::ast::{Attribute, Expr};
 
-use super::base::{Interp, bind_attr};
+use super::base::Interp;
 use super::names::is_load;
 use crate::analysis::state::DepKey;
 
@@ -75,16 +75,26 @@ impl Interp<'_> {
                 Token::Property { fget, fset, fdel } => match &*attr {
                     "getter" | "setter" | "deleter" => {
                         let tv = self.single(t);
+                        let pv = shallow(self, tv, site);
                         let n = Name::new(&format!("<property_{attr}>"));
                         out.push(self.state.values.tok(Token::Builtin {
                             name: n,
-                            bound: vec![tv].into(),
+                            bound: vec![pv].into(),
                             bound_kw: Vec::new().into(),
                         }));
                     }
-                    "fget" => out.extend(self.toks(fget).iter()),
-                    "fset" => out.extend(self.toks(fset).iter()),
-                    "fdel" => out.extend(self.toks(fdel).iter()),
+                    "fget" => {
+                        let d = self.state.deref(fget);
+                        out.extend(self.toks(d).iter());
+                    }
+                    "fset" => {
+                        let d = self.state.deref(fset);
+                        out.extend(self.toks(d).iter());
+                    }
+                    "fdel" => {
+                        let d = self.state.deref(fdel);
+                        out.extend(self.toks(d).iter());
+                    }
                     _ => {}
                 },
                 Token::ClassObj(cls) => {
@@ -100,7 +110,8 @@ impl Interp<'_> {
                                 continue;
                             }
                         }
-                        out.push(bind_attr(&mut self.state.values, attr_tok, cls, t));
+                        let b = self.bind_one(attr_tok, cls, t);
+                        out.extend(self.toks(b).iter());
                     }
                     if !self.state.has_class_attr(cls, attr) {
                         for m in self.state.get_metaclasses(cls) {
@@ -109,7 +120,8 @@ impl Interp<'_> {
                                 if matches!(self.state.values.get(attr_tok), Token::Closure { .. }) {
                                     out.push(self.state.values.tok(Token::BoundMethod { func: attr_tok, receiver: t }));
                                 } else {
-                                    out.push(bind_attr(&mut self.state.values, attr_tok, m, t));
+                                    let b = self.bind_one(attr_tok, m, t);
+                                    out.extend(self.toks(b).iter());
                                 }
                             }
                         }
@@ -136,9 +148,13 @@ impl Interp<'_> {
                                     out.extend(self.toks(r).iter());
                                 }
                             }
-                            _ => out.push(bind_attr(&mut self.state.values, attr_tok, cls, t)),
+                            _ => {
+                                let b = self.bind_one(attr_tok, cls, t);
+                                out.extend(self.toks(b).iter());
+                            }
                         }
                     }
+                    let fgets = self.state.deref(fgets);
                     if fgets != EMPTY {
                         let r = self.apply(fgets, &[tv], None, &Kws::default(), None, site);
                         out.extend(self.toks(r).iter());
@@ -171,7 +187,8 @@ impl Interp<'_> {
                                             self.state.values.tok(Token::BoundMethod { func: attr_tok, receiver }),
                                         );
                                     } else {
-                                        out.push(bind_attr(&mut self.state.values, attr_tok, m, receiver));
+                                        let b = self.bind_one(attr_tok, m, receiver);
+                                        out.extend(self.toks(b).iter());
                                     }
                                 }
                             }
@@ -195,9 +212,8 @@ impl Interp<'_> {
                     } else {
                         let found = self.state.lookup_class_attr(recv_cls, attr, Some(start));
                         if found != EMPTY {
-                            for &attr_tok in self.toks(found).iter() {
-                                out.push(bind_attr(&mut self.state.values, attr_tok, recv_cls, receiver));
-                            }
+                            let b = self.bind_all(found, recv_cls, receiver);
+                            out.extend(self.toks(b).iter());
                         } else if &*attr == "__new__" {
                             out.push(self.state.values.tok(Token::Builtin {
                                 name: name!("object.__new__"),
@@ -222,7 +238,7 @@ impl Interp<'_> {
             && let Some(&stub) = METHOD_STUBS.get(&attr)
         {
             // xs.sort(key=...), d.get(k, default)
-            let recv = shallow(&mut self.state.values, v);
+            let recv = shallow(self, v, site);
             out.push(self.state.values.tok(Token::Builtin {
                 name: stub,
                 bound: vec![recv].into(),

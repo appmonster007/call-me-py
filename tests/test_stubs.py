@@ -828,3 +828,215 @@ def test_contextlib_collections_threading_futures_asyncio_remaining() -> None:
         ("async_rest", "CustomAwait.__await__"),
         ("async_rest", "cb4"),
     } <= got
+
+
+def _assert_widening_invariants(src: str, expected: set[tuple[str, str]],
+                                forbidden: set[tuple[str, str]] = set()) -> None:
+    """Verify soundness, worklist parity, fixpoint idempotence, persistence and flow refinement."""
+    import textwrap
+    import warnings
+    from callme import analyze_source
+    from callme.analysis import solve
+    from callme.frontend import build_program
+    from callme.output import state_from_dict, state_to_dict
+
+    code = textwrap.dedent(src)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        prog = build_program(code, "t.py")
+        s_rounds = solve(prog)
+        s_wl = solve(prog, solver="worklist")
+        assert s_wl.same_result(s_rounds)
+        assert solve(prog, s_rounds).same_result(s_rounds)
+        assert state_from_dict(prog, state_to_dict(s_rounds)).same_result(s_rounds)
+
+    fs = analyze_source(code, "t.py", "short", flow_sensitive=True).function_edges()
+    fi = analyze_source(code, "t.py", "short", flow_sensitive=False).function_edges()
+    assert fs <= fi
+    assert expected <= fs
+    assert not (forbidden & fs)
+
+
+def test_max_partial_depth_widening_partials_and_methods() -> None:
+    """Deep partials, METHOD_STUBS, defaults and nested map preserve soundness and precision."""
+    _assert_widening_invariants("""\
+        import functools
+
+        def apply(fn): return fn()
+        def leaf_partial(): return 1
+        def leaf_rec(): return 2
+        def leaf_dict(): return 3
+        def leaf_default(): return 4
+        def map_g(x): return 1
+        def map_not_called(): return 2
+
+        def depth3(cb):
+            p1 = functools.partial(apply, cb)
+            p2 = functools.partial(apply, p1)
+            return functools.partial(apply, p2)
+
+        # Nested partial arguments past MAX_PARTIAL_DEPTH and recursive arg nesting.
+        p4 = functools.partial(apply, depth3(leaf_partial))
+        functools.partial(apply, p4)()
+
+        def nest_arg(n, fn):
+            if n > 0:
+                return nest_arg(n - 1, functools.partial(apply, fn))
+            return fn
+        nest_arg(8, leaf_rec)()
+
+        # Container METHOD_STUBS on a depth-3 partial.
+        d = {"k": depth3(leaf_dict)}
+        d.get("k")()
+        for f in d.values():
+            f()
+
+        # Default argument with deep partial (readonly evaluation path).
+        def with_default(cb=functools.partial(apply, depth3(leaf_default))):
+            return cb()
+        with_default()
+
+        # Precision: nested map(partial(map, g), xs) does not over-widen `xs`.
+        list(map(functools.partial(map, map_g), [[map_not_called]]))
+    """, {
+        ("apply", "leaf_partial"),
+        ("apply", "leaf_rec"),
+        ("apply", "leaf_dict"),
+        ("apply", "leaf_default"),
+        ("<module>", "map_g"),
+    }, forbidden={("<module>", "map_not_called")})
+
+
+def test_max_partial_depth_widening_descriptors() -> None:
+    """Deep property, cached_property, classmethod and staticmethod accessors widen soundly."""
+    _assert_widening_invariants("""\
+        import functools
+
+        def apply(fn): return fn()
+        def leaf_prop_g(): return 1
+        def leaf_prop_s(): return 2
+        def leaf_prop_d(): return 3
+        def leaf_cached(): return 4
+        def leaf_cm(): return 5
+        def leaf_sm(): return 6
+
+        def getter(f, self): return f()
+        def setter(f, self, v): return f()
+        def deleter(f, self): return f()
+        def cm_impl(f, cls): return f()
+        def sm_impl(f): return f()
+
+        def depth3(cb):
+            p1 = functools.partial(apply, cb)
+            p2 = functools.partial(apply, p1)
+            return functools.partial(apply, p2)
+
+        class PropHost:
+            x = property(
+                functools.partial(getter, depth3(leaf_prop_g)),
+                functools.partial(setter, depth3(leaf_prop_s)),
+                functools.partial(deleter, depth3(leaf_prop_d)),
+            )
+            y = functools.cached_property(functools.partial(getter, depth3(leaf_cached)))
+        ph = PropHost()
+        _ = ph.x
+        ph.x = 1
+        del ph.x
+        _ = ph.y
+        PropHost.x.fget(ph)
+
+        class DescrHost:
+            cm = classmethod(functools.partial(cm_impl, depth3(leaf_cm)))
+            sm = staticmethod(functools.partial(sm_impl, depth3(leaf_sm)))
+        DescrHost.cm()
+        DescrHost().sm()
+        DescrHost.sm()
+    """, {
+        ("apply", "leaf_prop_g"),
+        ("apply", "leaf_prop_s"),
+        ("apply", "leaf_prop_d"),
+        ("apply", "leaf_cached"),
+        ("apply", "leaf_cm"),
+        ("apply", "leaf_sm"),
+    })
+
+
+def test_max_partial_depth_widening_stubs_and_cycles() -> None:
+    """Deep stub wrappers and cyclic wrapper dispatch terminate soundly."""
+    _assert_widening_invariants("""\
+        import collections
+        import contextlib
+        import dataclasses
+        import functools
+
+        def apply(fn): return fn()
+        def leaf_cm_cycle(a1, a2, a3, a4, a5, a6): return 1
+        def leaf_alt(): return 2
+        def leaf_dc_fac(): return 3
+        def leaf_dc_def(): return 4
+        def leaf_dd(): return 5
+        def leaf_cmp(): return 6
+        def leaf_ctx(): return 7
+        def leaf_nonpartial(a1, a2, a3, a4, a5, a6): return a6()
+        def leaf_nonpartial_arg(): return 8
+
+        def cmp_impl(f, a, b):
+            f()
+            return 0
+        def gen_impl(f):
+            yield f
+
+        def depth3(cb):
+            p1 = functools.partial(apply, cb)
+            p2 = functools.partial(apply, p1)
+            return functools.partial(apply, p2)
+
+        # Cyclic classmethod wrapping terminates and preserves soundness for arbitrary arity.
+        class CycleCM:
+            pass
+        def loop_cm(x):
+            CycleCM.m = classmethod(x)
+            return loop_cm(CycleCM.m)
+        loop_cm(leaf_cm_cycle)
+        CycleCM.m()
+
+        # Alternating nullcontext and partial recursion terminates soundly.
+        def use_cm(cm):
+            with cm as fn:
+                return fn()
+        def build_alt(n, fn):
+            if n > 0:
+                return build_alt(n - 1, functools.partial(use_cm, contextlib.nullcontext(fn)))
+            return fn
+        build_alt(8, leaf_alt)()
+
+        # dataclass.field default_factory and default on deep partials.
+        @dataclasses.dataclass
+        class DC:
+            a: object = dataclasses.field(default_factory=depth3(leaf_dc_fac))
+            b: object = dataclasses.field(default=depth3(leaf_dc_def))
+        DC().b()
+
+        # defaultdict, cmp_to_key, contextmanager on deep partials.
+        dd = collections.defaultdict(depth3(leaf_dd))
+        _ = dd["k"]
+        sorted([1, 2], key=functools.cmp_to_key(functools.partial(cmp_impl, depth3(leaf_cmp))))
+        with contextlib.contextmanager(functools.partial(gen_impl, depth3(leaf_ctx)))() as fn:
+            fn()
+
+        # Cyclic partial(staticmethod(...)) with deep non-partial callee terminates soundly.
+        def loop_sm(n, fn):
+            if n > 0:
+                return loop_sm(n - 1, functools.partial(staticmethod(fn), leaf_nonpartial_arg))
+            return fn
+        loop_sm(8, leaf_nonpartial)()
+    """, {
+        ("<module>", "leaf_cm_cycle"),
+        ("use_cm", "leaf_alt"),
+        ("apply", "leaf_dc_fac"),
+        ("apply", "leaf_dc_def"),
+        ("apply", "leaf_dd"),
+        ("apply", "leaf_cmp"),
+        ("apply", "leaf_ctx"),
+        ("leaf_nonpartial", "leaf_nonpartial_arg"),
+    })

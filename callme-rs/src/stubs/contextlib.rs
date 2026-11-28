@@ -61,23 +61,22 @@ pub fn register(r: &mut Registry) {
     r.add(&["<async_exit_stack>.__aexit__", "<async_exit_stack>.aclose"], aexit_stack_async_exit);
 }
 
-/// Return the value holding a `name` token that binds `shallow(arg)`.
-fn wrap_shallow(it: &mut dyn Host, name: Name, arg: Vals) -> Vals {
-    let v = it.values();
-    let s = shallow(v, arg);
-    builtin_val(v, name, vec![s])
+/// Return the value holding a `name` token that binds `shallow(it, arg, site)`.
+fn wrap_shallow(it: &mut dyn Host, name: Name, arg: Vals, site: Site) -> Vals {
+    let s = shallow(it, arg, site);
+    builtin_val(it.values(), name, vec![s])
 }
 
 /// Model `@contextlib.contextmanager`: wrap a generator function as a context manager factory.
-fn contextmanager(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn contextmanager(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let f = a.get(it.values(), 0, None);
-    wrap_shallow(it, name!("<contextmanager>"), f)
+    wrap_shallow(it, name!("<contextmanager>"), f, site)
 }
 
 /// Model calling a `@contextmanager` function: run its body and wrap the yielded value.
 fn call_contextmanager(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let yielded = it.apply(a.p(0), a.from(1), a.star, &a.kws, a.kwstar, site);
-    wrap_shallow(it, name!("<ctx_value>"), yielded)
+    wrap_shallow(it, name!("<ctx_value>"), yielded, site)
 }
 
 /// Model entering a context manager wrapper: return the yielded or supplied value.
@@ -91,21 +90,21 @@ fn noop(_it: &mut dyn Host, _a: &Args, _site: Site) -> Vals {
 }
 
 /// Model `@contextlib.asynccontextmanager`: wrap an async generator as an async CM factory.
-fn asynccontextmanager(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn asynccontextmanager(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let f = a.get(it.values(), 0, None);
-    wrap_shallow(it, name!("<asynccontextmanager>"), f)
+    wrap_shallow(it, name!("<asynccontextmanager>"), f, site)
 }
 
 /// Model calling an `@asynccontextmanager` function: run its body and wrap the yielded value.
 fn call_asynccontextmanager(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let yielded = it.apply(a.p(0), a.from(1), a.star, &a.kws, a.kwstar, site);
-    wrap_shallow(it, name!("<actx_value>"), yielded)
+    wrap_shallow(it, name!("<actx_value>"), yielded, site)
 }
 
 /// Model `contextlib.closing(thing)`: return a context manager that calls `thing.close()`.
-fn closing(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn closing(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let x = a.get(it.values(), 0, None);
-    wrap_shallow(it, name!("<closing>"), x)
+    wrap_shallow(it, name!("<closing>"), x, site)
 }
 
 /// Model exiting `closing(thing)`: call `thing.close()`.
@@ -115,9 +114,9 @@ fn closing_exit(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 }
 
 /// Model `contextlib.aclosing(thing)`: return an async CM that calls `thing.aclose()`.
-fn aclosing(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn aclosing(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let x = a.get(it.values(), 0, None);
-    wrap_shallow(it, name!("<aclosing>"), x)
+    wrap_shallow(it, name!("<aclosing>"), x, site)
 }
 
 /// Model exiting `aclosing(thing)`: call `thing.aclose()`.
@@ -127,12 +126,13 @@ fn aclosing_exit(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 }
 
 /// Model `contextlib.nullcontext(enter_result=None)`: yield `enter_result` on enter.
-fn nullcontext(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn nullcontext(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let x = a.get(it.values(), 0, Some(name!("enter_result")));
-    wrap_shallow(it, name!("<nullcontext>"), x)
+    wrap_shallow(it, name!("<nullcontext>"), x, site)
 }
 
 /// Store callback `fun` (wrapped as a partial if arguments are given) into `boxes`.
+#[allow(clippy::too_many_arguments)]
 fn store_callback(
     it: &mut dyn Host,
     boxes: &[TokId],
@@ -141,12 +141,13 @@ fn store_callback(
     star: Option<Vals>,
     kws: &Kws,
     kwstar: Option<Vals>,
+    site: Site,
 ) -> Vals {
     if fun == EMPTY || it.readonly() {
         return fun;
     }
     let stored = if !pos.is_empty() || star.is_some() || !kws.is_empty() || kwstar.is_some() {
-        make_partial(it.values(), fun, pos, star, kws, kwstar, name!("<partial>"), name!("<partial*>"))
+        make_partial(it, fun, pos, star, kws, kwstar, site, name!("<partial>"), name!("<partial*>"))
     } else {
         fun
     };
@@ -158,7 +159,7 @@ fn store_callback(
 
 /// Store `obj` into `cm_boxes` (the tokens that define `dunder`) and the rest into `cb_boxes`
 /// (as 3-argument exit functions).
-fn push_exit(it: &mut dyn Host, cb_boxes: &[TokId], cm_boxes: &[TokId], obj: Vals, dunder: Name) -> Vals {
+fn push_exit(it: &mut dyn Host, cb_boxes: &[TokId], cm_boxes: &[TokId], obj: Vals, dunder: Name, site: Site) -> Vals {
     if obj == EMPTY || it.readonly() {
         return obj;
     }
@@ -179,15 +180,15 @@ fn push_exit(it: &mut dyn Host, cb_boxes: &[TokId], cm_boxes: &[TokId], obj: Val
         }
     }
     if !cbs.is_empty() {
-        let v = it.values();
-        let fns = v.of(cbs);
+        let fns = it.values().of(cbs);
         let cb_vals = make_partial(
-            v,
+            it,
             fns,
             &[EMPTY, EMPTY, EMPTY],
             None,
             &Kws::default(),
             None,
+            site,
             name!("<partial>"),
             name!("<partial*>"),
         );
@@ -249,10 +250,10 @@ fn exit_stack_self(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
 }
 
 /// Model `stack.callback(fn, *args, **kws)`: register `fn` to run on exit and return `fn`.
-fn exit_stack_callback(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn exit_stack_callback(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let boxes = boxes_of(it.values(), a.p(0), name!("exit_cb"));
     let f = a.get(it.values(), 2, None);
-    store_callback(it, &boxes, f, a.from(3), a.star, &a.kws, a.kwstar)
+    store_callback(it, &boxes, f, a.from(3), a.star, &a.kws, a.kwstar, site)
 }
 
 /// Call `enter` on context manager `cm` and remember `cm` in the `kind` boxes of argument `at`.
@@ -273,11 +274,11 @@ fn exit_stack_enter_context(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 }
 
 /// Model `stack.push(exit)`: register a context manager or 3-argument exit callback.
-fn exit_stack_push(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn exit_stack_push(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let cb = boxes_of(it.values(), a.p(0), name!("exit_cb"));
     let cm = boxes_of(it.values(), a.p(1), name!("exit_cm"));
     let obj = a.get(it.values(), 2, None);
-    push_exit(it, &cb, &cm, obj, name!("__exit__"))
+    push_exit(it, &cb, &cm, obj, name!("__exit__"), site)
 }
 
 /// Model `ExitStack.__exit__` and `close`: invoke all registered callbacks and context exits.
@@ -298,17 +299,17 @@ fn async_exit_stack_self(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
 }
 
 /// Model `AsyncExitStack.callback(fn, *args, **kws)`: register a sync exit callback.
-fn aexit_stack_callback(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn aexit_stack_callback(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let boxes = boxes_of(it.values(), a.p(0), name!("exit_cb"));
     let f = a.get(it.values(), 4, None);
-    store_callback(it, &boxes, f, a.from(5), a.star, &a.kws, a.kwstar)
+    store_callback(it, &boxes, f, a.from(5), a.star, &a.kws, a.kwstar, site)
 }
 
 /// Model `AsyncExitStack.push_async_callback(fn, *args, **kws)`: register an async callback.
-fn aexit_stack_async_callback(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn aexit_stack_async_callback(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let boxes = boxes_of(it.values(), a.p(2), name!("aexit_cb"));
     let f = a.get(it.values(), 4, None);
-    store_callback(it, &boxes, f, a.from(5), a.star, &a.kws, a.kwstar)
+    store_callback(it, &boxes, f, a.from(5), a.star, &a.kws, a.kwstar, site)
 }
 
 /// Model `AsyncExitStack.enter_context(cm)`: call `__enter__` and remember `cm`.
@@ -324,19 +325,19 @@ fn aexit_stack_enter_async_context(it: &mut dyn Host, a: &Args, site: Site) -> V
 }
 
 /// Model `AsyncExitStack.push(exit)`: register a sync context manager or exit callback.
-fn aexit_stack_push(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn aexit_stack_push(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let cb = boxes_of(it.values(), a.p(0), name!("exit_cb"));
     let cm = boxes_of(it.values(), a.p(1), name!("exit_cm"));
     let obj = a.get(it.values(), 4, None);
-    push_exit(it, &cb, &cm, obj, name!("__exit__"))
+    push_exit(it, &cb, &cm, obj, name!("__exit__"), site)
 }
 
 /// Model `AsyncExitStack.push_async_exit(exit)`: register an async CM or exit callback.
-fn aexit_stack_push_async(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn aexit_stack_push_async(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let cb = boxes_of(it.values(), a.p(2), name!("aexit_cb"));
     let cm = boxes_of(it.values(), a.p(3), name!("aexit_cm"));
     let obj = a.get(it.values(), 4, None);
-    push_exit(it, &cb, &cm, obj, name!("__aexit__"))
+    push_exit(it, &cb, &cm, obj, name!("__aexit__"), site)
 }
 
 /// Model synchronous exit on `AsyncExitStack`: invoke sync callbacks and context exits.

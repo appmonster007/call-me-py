@@ -43,7 +43,7 @@ def _starmap(it: Host, a: Args, site: Site) -> Vals:
   `functools.partial` does.
 - **Methods of builtin values.** Add `"attr": "stub.name"` to `METHOD_STUBS`; the receiver is
   bound as the first argument.
-- **Stay finite.** Drop or widen tokens that could nest without bound (`shallow`,
+- **Stay finite.** Widen tokens that could nest without bound into heap boxes (`shallow`,
   `MAX_PARTIAL_DEPTH`).
 
 ## Support a new piece of syntax

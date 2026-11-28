@@ -7,11 +7,11 @@ from .registry import Args, Host, call, shallow, stub
 
 
 @stub("threading.Thread")
-def _thread(_it: Host, a: Args, _site: Site) -> Vals:
+def _thread(it: Host, a: Args, site: Site) -> Vals:
     """Model `threading.Thread(group=None, target=None, name=None, args=(), kwargs=None)`."""
-    target = shallow(a.get(1, "target"))
-    targs = shallow(a.get(3, "args"))
-    tkws = shallow(a.get(4, "kwargs"))
+    target = shallow(it, a.get(1, "target"), site, "widen:target")
+    targs = shallow(it, a.get(3, "args"), site, "widen:args")
+    tkws = shallow(it, a.get(4, "kwargs"), site, "widen:kwargs")
     has_args = (len(a.pos) > 3 or "args" in a.kws or "kwargs" in a.kws
                 or a.star is not None or a.kwstar is not None)
     kind = "<thread_args>" if has_args else "<thread>"
@@ -19,11 +19,11 @@ def _thread(_it: Host, a: Args, _site: Site) -> Vals:
 
 
 @stub("threading.Timer")
-def _timer(_it: Host, a: Args, _site: Site) -> Vals:
+def _timer(it: Host, a: Args, site: Site) -> Vals:
     """Model `threading.Timer(interval, function, args=None, kwargs=None)`."""
-    target = shallow(a.get(1, "function"))
-    targs = shallow(a.get(2, "args"))
-    tkws = shallow(a.get(3, "kwargs"))
+    target = shallow(it, a.get(1, "function"), site, "widen:target")
+    targs = shallow(it, a.get(2, "args"), site, "widen:args")
+    tkws = shallow(it, a.get(3, "kwargs"), site, "widen:kwargs")
     has_args = (len(a.pos) > 2 or "args" in a.kws or "kwargs" in a.kws
                 or a.star is not None or a.kwstar is not None)
     kind = "<thread_args>" if has_args else "<thread>"
@@ -51,9 +51,9 @@ def _thread_noop(_it: Host, _a: Args, _site: Site) -> Vals:
 
 
 @stub("threading.Barrier")
-def _barrier(_it: Host, a: Args, _site: Site) -> Vals:
+def _barrier(it: Host, a: Args, site: Site) -> Vals:
     """Model `threading.Barrier(parties, action=None)`: remember the barrier action."""
-    return frozenset([Builtin("<barrier>", (shallow(a.get(1, "action")),))])
+    return frozenset([Builtin("<barrier>", (shallow(it, a.get(1, "action"), site),))])
 
 
 @stub("<barrier>.wait")

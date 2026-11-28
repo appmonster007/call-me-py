@@ -12,7 +12,7 @@ use indexmap::{IndexMap, IndexSet};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 pub use super::deps::{DepKey, Deps};
-use crate::model::{ClassId, CtxData, EMPTY, Edge, FuncId, NodeId, Site, TokId, Token, Vals, Values};
+use crate::model::{ClassId, CtxData, EMPTY, Edge, FuncId, NodeId, Site, TokId, Token, Vals, Values, is_widen_kind};
 use crate::syntax::Name;
 
 /// Variable name -> values, in insertion order.
@@ -312,10 +312,12 @@ impl State {
     /// Return `vals` plus everything stored into the containers it holds, transitively.
     ///
     /// Containers found among the stored values are read too, so a list of lists yields the
-    /// elements of both. Results are memoised until the heap next grows.
+    /// elements of both. Internal widening boxes (`is_widen_kind`) are expanded and stripped
+    /// from the result so they do not leak into user values or contexts. Results are memoised
+    /// until the heap next grows.
     pub fn deref(&mut self, vals: Vals) -> Vals {
-        if vals == EMPTY || (self.heap.is_empty() && self.deps.is_none()) {
-            return vals;
+        if vals == EMPTY {
+            return EMPTY;
         }
         if let Some((out, read)) = self.deref_cache.get(&vals).cloned() {
             for &b in read.iter() {
@@ -323,15 +325,25 @@ impl State {
             }
             return out;
         }
-        let mut todo: Vec<TokId> = self
-            .values
-            .slice(vals)
-            .iter()
-            .copied()
-            .filter(|&t| matches!(self.values.get(t), Token::Box { .. }))
-            .collect();
+        let mut todo: Vec<TokId> = Vec::new();
+        let mut has_widen = false;
+        for &t in self.values.slice(vals) {
+            if let Token::Box { kind, .. } = *self.values.get(t) {
+                todo.push(t);
+                if is_widen_kind(&kind) {
+                    has_widen = true;
+                }
+            }
+        }
+        if todo.is_empty() || (self.heap.is_empty() && self.deps.is_none() && !has_widen) {
+            return vals;
+        }
         let mut seen: Vec<TokId> = Vec::new();
-        let mut out = vals;
+        let mut out = if has_widen {
+            self.values.filter(vals, |v, t| !matches!(v.get(t), Token::Box { kind, .. } if is_widen_kind(kind)))
+        } else {
+            vals
+        };
         while let Some(b) = todo.pop() {
             if seen.contains(&b) {
                 continue;
@@ -340,12 +352,23 @@ impl State {
             let Some(&stored) = self.heap.get(b) else {
                 continue;
             };
+            let mut stored_has_widen = false;
             for &t in self.values.slice(stored) {
-                if matches!(self.values.get(t), Token::Box { .. }) && !seen.contains(&t) {
-                    todo.push(t);
+                if let Token::Box { kind, .. } = *self.values.get(t) {
+                    if !seen.contains(&t) {
+                        todo.push(t);
+                    }
+                    if is_widen_kind(&kind) {
+                        stored_has_widen = true;
+                    }
                 }
             }
-            out = self.values.union(out, stored);
+            let add = if stored_has_widen {
+                self.values.filter(stored, |v, t| !matches!(v.get(t), Token::Box { kind, .. } if is_widen_kind(kind)))
+            } else {
+                stored
+            };
+            out = self.values.union(out, add);
         }
         for &b in &seen {
             self.read(DepKey::Heap(b));

@@ -8,8 +8,17 @@ use crate::stubs::{Args, Kws, STUBS};
 use crate::syntax::Name;
 use crate::syntax::ast::Expr;
 
-use super::base::{Interp, bind_attr};
+use super::base::Interp;
 use crate::analysis::state::{DepKey, Env, State, Writes};
+
+/// Return True if dispatching `tok` in `apply` can recursively re-enter `apply` via a cycle.
+fn needs_cycle_guard(tok: &Token) -> bool {
+    match tok {
+        Token::BoundMethod { .. } | Token::StaticMethod(_) | Token::Instance { .. } | Token::ClassObj(_) => true,
+        Token::Builtin { bound, bound_kw, .. } => !bound.is_empty() || !bound_kw.is_empty(),
+        _ => false,
+    }
+}
 
 impl Interp<'_> {
     /// Evaluate default value `d` of closure `func` (created in `parent`) in read-only mode,
@@ -153,6 +162,125 @@ impl Interp<'_> {
         })
     }
 
+    /// Dispatch a non-`Closure` callable token `tok`, guarding against recursive cycles.
+    ///
+    /// Widening deep nested wrappers into a heap `Box` can introduce cycles (such as recursive
+    /// `classmethod` or `partial(staticmethod(...))` wrapping). The first time an active
+    /// wrapper token is re-entered, its positional arguments are widened into `*args` for one
+    /// sound pass; a subsequent re-entry stops.
+    fn dispatch_wrapper(
+        &mut self,
+        tok: TokId,
+        pos: &[Vals],
+        star: Option<Vals>,
+        kws: &Kws,
+        kwstar: Option<Vals>,
+        site: Site,
+    ) -> Vals {
+        let data = self.tok(tok);
+        let guard = needs_cycle_guard(&data);
+        let mut entered_active = false;
+        let mut entered_widened = false;
+        let (call_pos, call_star) = if guard {
+            if self.active_apply.contains(&tok) {
+                if self.widened_apply.contains(&tok) {
+                    return EMPTY;
+                }
+                self.widened_apply.insert(tok);
+                entered_widened = true;
+                let widened_star = if !pos.is_empty() || star.is_some() {
+                    let p = self.state.values.union_all(pos.iter().copied());
+                    Some(self.u(star.unwrap_or(EMPTY), p))
+                } else {
+                    None
+                };
+                (&[][..], widened_star)
+            } else {
+                self.active_apply.insert(tok);
+                entered_active = true;
+                (pos, star)
+            }
+        } else {
+            (pos, star)
+        };
+        let res = match data {
+            Token::Builtin { name, bound, bound_kw } => {
+                if let Some(f) = STUBS.get(name) {
+                    // stubs read their arguments as elements
+                    let mut args = Args::default();
+                    for &v in bound.iter().chain(call_pos) {
+                        let d = self.state.deref(v);
+                        args.pos.push(d);
+                    }
+                    args.star = call_star.map(|s| self.state.deref(s));
+                    for &(k, v) in bound_kw.iter() {
+                        let d = self.state.deref(v);
+                        args.kws.insert(k, d);
+                    }
+                    for (&k, &v) in kws {
+                        let d = self.state.deref(v);
+                        args.kws.insert(k, d);
+                    }
+                    args.kwstar = kwstar.map(|s| self.state.deref(s));
+                    self.weakly(|it| f(it, &args, site))
+                } else {
+                    EMPTY
+                }
+            }
+            Token::BoundMethod { func, receiver } => {
+                let f = self.unwrap_widen(func);
+                let mut args = vec![self.single(receiver)];
+                args.extend_from_slice(call_pos);
+                self.apply(f, &args, call_star, kws, kwstar, site)
+            }
+            Token::ClassObj(cls) => {
+                let metas = self.state.get_metaclasses(cls);
+                let mut meta_calls = EMPTY;
+                for m in metas {
+                    let call_fns = self.state.lookup_class_attr(m, name!("__call__"), None);
+                    for &f in self.toks(call_fns).iter() {
+                        let b = if matches!(self.state.values.get(f), Token::Closure { .. }) {
+                            self.one(Token::BoundMethod { func: f, receiver: tok })
+                        } else {
+                            self.bind_one(f, m, tok)
+                        };
+                        meta_calls = self.u(meta_calls, b);
+                    }
+                }
+                if meta_calls == EMPTY {
+                    self.instantiate(tok, call_pos, call_star, kws, kwstar, site)
+                } else {
+                    self.apply(meta_calls, call_pos, call_star, kws, kwstar, site)
+                }
+            }
+            Token::StaticMethod(f) => {
+                let fv = self.unwrap_widen(f);
+                self.apply(fv, call_pos, call_star, kws, kwstar, site)
+            }
+            Token::Instance { cls, .. } => {
+                let call_fn = self.state.lookup_class_attr(cls, name!("__call__"), None);
+                if call_fn != EMPTY {
+                    let others: Vec<TokId> = self.toks(call_fn).iter().copied().filter(|&t| t != tok).collect();
+                    let ov = self.state.values.of(others);
+                    let bv = self.bind_all(ov, cls, tok);
+                    self.apply(bv, call_pos, call_star, kws, kwstar, site)
+                } else {
+                    EMPTY
+                }
+            }
+            _ => EMPTY,
+        };
+        if entered_active {
+            self.active_apply.remove(&tok);
+            if self.active_apply.is_empty() {
+                self.widened_apply.clear();
+            }
+        } else if entered_widened && self.active_apply.is_empty() {
+            self.widened_apply.clear();
+        }
+        res
+    }
+
     /// Call every callable in `callee` with these arguments at `site`, and return the results.
     ///
     /// What happens depends on the token:
@@ -204,73 +332,13 @@ impl Interp<'_> {
         }
         for &tok in toks.iter() {
             match self.tok(tok) {
-                Token::Builtin { name, bound, bound_kw } => {
-                    let Some(f) = STUBS.get(name) else {
-                        continue;
-                    };
-                    // stubs read their arguments as elements
-                    let mut args = Args::default();
-                    for &v in bound.iter().chain(pos) {
-                        let d = self.state.deref(v);
-                        args.pos.push(d);
-                    }
-                    args.star = star.map(|s| self.state.deref(s));
-                    for &(k, v) in bound_kw.iter() {
-                        let d = self.state.deref(v);
-                        args.kws.insert(k, d);
-                    }
-                    for (&k, &v) in kws {
-                        let d = self.state.deref(v);
-                        args.kws.insert(k, d);
-                    }
-                    args.kwstar = kwstar.map(|s| self.state.deref(s));
-                    let r = self.weakly(|it| f(it, &args, site));
+                Token::Builtin { .. }
+                | Token::BoundMethod { .. }
+                | Token::ClassObj(_)
+                | Token::StaticMethod(_)
+                | Token::Instance { .. } => {
+                    let r = self.dispatch_wrapper(tok, pos, star, kws, kwstar, site);
                     out = self.u(out, r);
-                }
-                Token::BoundMethod { func, receiver } => {
-                    let f = self.single(func);
-                    let mut args = vec![self.single(receiver)];
-                    args.extend_from_slice(pos);
-                    let r = self.apply(f, &args, star, kws, kwstar, site);
-                    out = self.u(out, r);
-                }
-                Token::ClassObj(cls) => {
-                    let metas = self.state.get_metaclasses(cls);
-                    let mut meta_calls: Vec<TokId> = Vec::new();
-                    for m in metas {
-                        let call_fns = self.state.lookup_class_attr(m, name!("__call__"), None);
-                        for &f in self.toks(call_fns).iter() {
-                            let b = if matches!(self.state.values.get(f), Token::Closure { .. }) {
-                                self.state.values.tok(Token::BoundMethod { func: f, receiver: tok })
-                            } else {
-                                bind_attr(&mut self.state.values, f, m, tok)
-                            };
-                            meta_calls.push(b);
-                        }
-                    }
-                    let r = if meta_calls.is_empty() {
-                        self.instantiate(tok, pos, star, kws, kwstar, site)
-                    } else {
-                        let mc = self.state.values.of(meta_calls);
-                        self.apply(mc, pos, star, kws, kwstar, site)
-                    };
-                    out = self.u(out, r);
-                }
-                Token::StaticMethod(f) => {
-                    let fv = self.single(f);
-                    let r = self.apply(fv, pos, star, kws, kwstar, site);
-                    out = self.u(out, r);
-                }
-                Token::Instance { cls, .. } => {
-                    let call_fn = self.state.lookup_class_attr(cls, name!("__call__"), None);
-                    if call_fn != EMPTY {
-                        let others: Vec<TokId> = self.toks(call_fn).iter().copied().filter(|&t| t != tok).collect();
-                        let bound: Vec<TokId> =
-                            others.into_iter().map(|t| bind_attr(&mut self.state.values, t, cls, tok)).collect();
-                        let bv = self.state.values.of(bound);
-                        let r = self.apply(bv, pos, star, kws, kwstar, site);
-                        out = self.u(out, r);
-                    }
                 }
                 Token::ClassMethod(_)
                 | Token::Super { .. }

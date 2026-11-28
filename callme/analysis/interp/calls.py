@@ -27,10 +27,16 @@ from ...model import (
     Token,
     Vals,
 )
-from ...stubs import STUBS, Args
+from ...stubs import STUBS, Args, union
 from ..state import Env, Writes
-from .base import bind_attr
 from .modules import ModuleLayer
+
+
+def _needs_cycle_guard(tok: Token) -> bool:
+    """Return True if dispatching `tok` in `apply` can recursively re-enter `apply` via a cycle."""
+    if isinstance(tok, (BoundMethod, StaticMethod, Instance, ClassObj)):
+        return True
+    return isinstance(tok, Builtin) and (bool(tok.bound) or bool(tok.bound_kw))
 
 
 class CallLayer(ModuleLayer, ABC):
@@ -123,7 +129,7 @@ class CallLayer(ModuleLayer, ABC):
         try:
             new_fn = self.state.lookup_class_attr(tok.cls, "__new__")
             if new_fn:
-                bound_new = frozenset(bind_attr(t, tok.cls, tok) for t in new_fn)
+                bound_new = self.bind_all(new_fn, tok.cls, tok)
                 created = self.apply(bound_new, [frozenset([tok]), *pos], star, kws, kwstar, site)
             else:
                 created = frozenset([Instance(tok.cls, Alloc.of(site))])
@@ -131,11 +137,80 @@ class CallLayer(ModuleLayer, ABC):
                 if isinstance(obj, Instance) and tok.cls in self.state.mro(obj.cls):
                     init = self.state.lookup_class_attr(obj.cls, "__init__")
                     if init:
-                        bound_init = frozenset(bind_attr(t, obj.cls, obj) for t in init)
+                        bound_init = self.bind_all(init, obj.cls, obj)
                         self.apply(bound_init, pos, star, kws, kwstar, site)
             return created
         finally:
             self._weak_depth -= 1
+
+    def _dispatch_wrapper(self, tok: Token, pos: Sequence[Vals], star: Vals | None,
+                          kws: Mapping[str, Vals], kwstar: Vals | None, site: Site) -> Vals:
+        """Dispatch a non-`Closure` callable token `tok`, guarding against recursive cycles.
+
+        Widening deep nested wrappers into a heap `Box` can introduce cycles (such as recursive
+        `classmethod` or `partial(staticmethod(...))` wrapping). The first time an active
+        wrapper token is re-entered, its positional arguments are widened into `*args` for one
+        sound pass; a subsequent re-entry stops.
+        """
+        guard = _needs_cycle_guard(tok)
+        entered_active = False
+        entered_widened = False
+        if guard:
+            if tok in self._active_apply:
+                if tok in self._widened_apply:
+                    return EMPTY
+                self._widened_apply.add(tok)
+                entered_widened = True
+                star = ((star or EMPTY) | union(pos)) if (pos or star is not None) else None
+                pos = ()
+            else:
+                self._active_apply.add(tok)
+                entered_active = True
+        try:
+            if isinstance(tok, Builtin):
+                fn = STUBS.get(tok.name)
+                if fn is None:
+                    return EMPTY
+                d = self.state.deref  # stubs read their arguments as elements
+                args = Args([d(v) for v in (*tok.bound, *pos)],
+                            None if star is None else d(star),
+                            {k: d(v) for k, v in {**dict(tok.bound_kw), **kws}.items()},
+                            None if kwstar is None else d(kwstar))
+                self._weak_depth += 1
+                try:
+                    return fn(self, args, site)
+                finally:
+                    self._weak_depth -= 1
+            if isinstance(tok, BoundMethod):
+                return self.apply(self.unwrap_widen(tok.func), [frozenset([tok.receiver]), *pos],
+                                  star, kws, kwstar, site)
+            if isinstance(tok, ClassObj):
+                metas = self.state.get_metaclasses(tok.cls)
+                meta_calls: set[Token] = set()
+                for m in metas:
+                    for fn in self.state.lookup_class_attr(m, "__call__"):
+                        if isinstance(fn, Closure):
+                            meta_calls.add(BoundMethod(fn, tok))
+                        else:
+                            meta_calls.update(self.bind_one(fn, m, tok))
+                if meta_calls:
+                    return self.apply(frozenset(meta_calls), pos, star, kws, kwstar, site)
+                return self.instantiate(tok, pos, star, kws, kwstar, site)
+            if isinstance(tok, StaticMethod):
+                return self.apply(self.unwrap_widen(tok.func), pos, star, kws, kwstar, site)
+            if isinstance(tok, Instance):
+                call_fn = self.state.lookup_class_attr(tok.cls, "__call__")
+                if call_fn:
+                    bound_call = self.bind_all(frozenset(t for t in call_fn if t != tok), tok.cls, tok)
+                    return self.apply(bound_call, pos, star, kws, kwstar, site)
+            return EMPTY
+        finally:
+            if entered_active:
+                self._active_apply.discard(tok)
+                if not self._active_apply:
+                    self._widened_apply.clear()
+            elif entered_widened and not self._active_apply:
+                self._widened_apply.clear()
 
     @override
     def apply(self, callee: Vals, pos: Sequence[Vals], star: Vals | None,
@@ -172,46 +247,8 @@ class CallLayer(ModuleLayer, ABC):
             self._weak_depth += 1
         try:
             for tok in callee:
-                if isinstance(tok, Builtin):
-                    fn = STUBS.get(tok.name)
-                    if fn is not None:  # stubs read their arguments as elements
-                        d = self.state.deref
-                        args = Args([d(v) for v in (*tok.bound, *pos)],
-                                    None if star is None else d(star),
-                                    {k: d(v) for k, v in {**dict(tok.bound_kw), **kws}.items()},
-                                    None if kwstar is None else d(kwstar))
-                        self._weak_depth += 1
-                        try:
-                            out |= fn(self, args, site)
-                        finally:
-                            self._weak_depth -= 1
-                    continue
-                if isinstance(tok, BoundMethod):
-                    out |= self.apply(frozenset([tok.func]), [frozenset([tok.receiver]), *pos],
-                                      star, kws, kwstar, site)
-                    continue
-                if isinstance(tok, ClassObj):
-                    metas = self.state.get_metaclasses(tok.cls)
-                    meta_calls: set[Token] = set()
-                    for m in metas:
-                        for fn in self.state.lookup_class_attr(m, "__call__"):
-                            if isinstance(fn, Closure):
-                                meta_calls.add(BoundMethod(fn, tok))
-                            else:
-                                meta_calls.add(bind_attr(fn, m, tok))
-                    if meta_calls:
-                        out |= self.apply(frozenset(meta_calls), pos, star, kws, kwstar, site)
-                    else:
-                        out |= self.instantiate(tok, pos, star, kws, kwstar, site)
-                    continue
-                if isinstance(tok, StaticMethod):
-                    out |= self.apply(frozenset([tok.func]), pos, star, kws, kwstar, site)
-                    continue
-                if isinstance(tok, Instance):
-                    call_fn = self.state.lookup_class_attr(tok.cls, "__call__")
-                    if call_fn:
-                        bound_call = frozenset(bind_attr(t, tok.cls, tok) for t in call_fn if t != tok)
-                        out |= self.apply(bound_call, pos, star, kws, kwstar, site)
+                if isinstance(tok, (Builtin, BoundMethod, ClassObj, StaticMethod, Instance)):
+                    out |= self._dispatch_wrapper(tok, pos, star, kws, kwstar, site)
                     continue
                 if isinstance(tok, (ClassMethod, Super, Property, Box, Module)):
                     continue

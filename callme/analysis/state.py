@@ -23,6 +23,7 @@ from ..model import (
     ParamState,
     Site,
     Vals,
+    is_widen_kind,
 )
 from .deps import DepKey, Deps
 
@@ -189,13 +190,17 @@ class State:
         """Return `vals` plus everything stored into the containers it holds, transitively.
 
         Containers found among the stored values are read too, so a list of lists yields the
-        elements of both. Every container looked at is recorded as read, even while the heap is
-        still empty.
+        elements of both. Internal widening boxes (`is_widen_kind`) are expanded and stripped
+        from the result so they do not leak into user values or contexts. Every box looked at
+        is recorded as read, even while the heap is still empty.
         """
         todo = [t for t in vals if isinstance(t, Box)]
-        if not todo or (not self.heap and self.deps is None):
+        if not todo:
             return vals
-        out = set(vals)
+        has_widen = any(is_widen_kind(t.kind) for t in todo)
+        if not self.heap and self.deps is None and not has_widen:
+            return vals
+        out = {t for t in vals if not (isinstance(t, Box) and is_widen_kind(t.kind))}
         seen: set[Box] = set()
         while todo:
             box = todo.pop()
@@ -204,10 +209,13 @@ class State:
             seen.add(box)
             self.read(("heap", box))
             for t in self.heap.get(box, EMPTY):
-                if t not in out:
-                    out.add(t)
-                    if isinstance(t, Box):
+                if isinstance(t, Box):
+                    if t not in seen:
                         todo.append(t)
+                    if not is_widen_kind(t.kind):
+                        out.add(t)
+                else:
+                    out.add(t)
         return frozenset(out)
 
     def add_bases(self, cls: ClassId, new_bases: Sequence[ClassId]) -> None:

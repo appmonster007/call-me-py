@@ -215,6 +215,10 @@ impl HostState for State {
         State::add_heap(self, b, vals);
     }
 
+    fn deref(&mut self, vals: Vals) -> Vals {
+        State::deref(self, vals)
+    }
+
     fn lookup_class_attr(&mut self, cls: ClassId, name: Name, after: Option<ClassId>) -> Vals {
         State::lookup_class_attr(self, cls, name, after)
     }

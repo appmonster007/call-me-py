@@ -96,7 +96,7 @@ takes the rest, so the contexts can differ. The function-level graph does not.
 | contexts per function (`max_contexts`, `--max-contexts`) | 16 | further calls go to one widened node `f[*]` (`Ctx(merged=True)`), whose entry state is the union of all calls that reach it (`State.entry`); `0` makes the analysis context-insensitive |
 | closure parent depth (`analysis.MAX_DEPTH`) | 3 | the closure forgets its defining node (`parent=None`), and its free variables are read from the union over every context of the enclosing function |
 | arguments bound in a partial (`registry.MAX_PARTIAL_ARGS`) | 4 | the partial is widened to `<partial*>`, which passes every bound argument via `*` |
-| token nesting inside partial, property, classmethod and staticmethod arguments (`registry.MAX_PARTIAL_DEPTH`) | 3 | deeper tokens are dropped |
+| token nesting inside partial, property, classmethod, staticmethod and stub wrapper arguments (`registry.MAX_PARTIAL_DEPTH`) | 3 | tokens at or past the depth bound are widened into a depth-0 allocation-site heap `Box` (`State.heap`), expanded back via `State.deref` when invoked or read; cyclic wrapper dispatch in `Interp.apply` widens positional arguments into `*args` once and stops |
 
 ## 5. Names and scopes
 

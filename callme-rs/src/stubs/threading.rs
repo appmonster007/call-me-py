@@ -5,7 +5,7 @@ use crate::name;
 
 use crate::syntax::Name;
 
-use super::registry::{Args, Host, Kws, Registry, builtin_val, call, shallow};
+use super::registry::{Args, Host, Kws, Registry, builtin_val, call, shallow, shallow_kind};
 
 /// Register this module's stubs, in the Python version's order.
 pub fn register(r: &mut Registry) {
@@ -37,46 +37,44 @@ pub fn register(r: &mut Registry) {
 ///         `kwargs` are the next two positional parameters. The token is `<thread_args>` when
 ///         arguments for the callback are given at all.
 /// ```
-fn thread_token(it: &mut dyn Host, a: &Args, target: usize, target_kw: Name) -> Vals {
-    let v = it.values();
-    let t = a.get(v, target, Some(target_kw));
-    let target_v = shallow(v, t);
-    let ta = a.get(v, target + 1, Some(name!("args")));
-    let targs = shallow(v, ta);
-    let tk = a.get(v, target + 2, Some(name!("kwargs")));
-    let tkws = shallow(v, tk);
+fn thread_token(it: &mut dyn Host, a: &Args, target: usize, target_kw: Name, site: Site) -> Vals {
+    let t = a.get(it.values(), target, Some(target_kw));
+    let target_v = shallow_kind(it, t, site, name!("widen:target"));
+    let ta = a.get(it.values(), target + 1, Some(name!("args")));
+    let targs = shallow_kind(it, ta, site, name!("widen:args"));
+    let tk = a.get(it.values(), target + 2, Some(name!("kwargs")));
+    let tkws = shallow_kind(it, tk, site, name!("widen:kwargs"));
     let has_args = a.pos.len() > target + 1
         || a.kws.contains_key(&name!("args"))
         || a.kws.contains_key(&name!("kwargs"))
         || a.star.is_some()
         || a.kwstar.is_some();
     let kind = if has_args { name!("<thread_args>") } else { name!("<thread>") };
-    builtin_val(v, kind, vec![target_v, targs, tkws])
+    builtin_val(it.values(), kind, vec![target_v, targs, tkws])
 }
 
 /// Model `threading.Thread(group=None, target=None, name=None, args=(), kwargs=None)`.
 ///
 /// `name` sits between `target` and `args`, so `args` is positional argument 3.
-fn thread(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    let v = it.values();
-    let t = a.get(v, 1, Some(name!("target")));
-    let target = shallow(v, t);
-    let ta = a.get(v, 3, Some(name!("args")));
-    let targs = shallow(v, ta);
-    let tk = a.get(v, 4, Some(name!("kwargs")));
-    let tkws = shallow(v, tk);
+fn thread(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let t = a.get(it.values(), 1, Some(name!("target")));
+    let target = shallow_kind(it, t, site, name!("widen:target"));
+    let ta = a.get(it.values(), 3, Some(name!("args")));
+    let targs = shallow_kind(it, ta, site, name!("widen:args"));
+    let tk = a.get(it.values(), 4, Some(name!("kwargs")));
+    let tkws = shallow_kind(it, tk, site, name!("widen:kwargs"));
     let has_args = a.pos.len() > 3
         || a.kws.contains_key(&name!("args"))
         || a.kws.contains_key(&name!("kwargs"))
         || a.star.is_some()
         || a.kwstar.is_some();
     let kind = if has_args { name!("<thread_args>") } else { name!("<thread>") };
-    builtin_val(v, kind, vec![target, targs, tkws])
+    builtin_val(it.values(), kind, vec![target, targs, tkws])
 }
 
 /// Model `threading.Timer(interval, function, args=None, kwargs=None)`.
-fn timer(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    thread_token(it, a, 1, name!("function"))
+fn timer(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    thread_token(it, a, 1, name!("function"), site)
 }
 
 /// Model `t.start()` / `t.run()` when no `args`/`kwargs` were passed: call `target()`.
@@ -97,11 +95,10 @@ fn noop(_it: &mut dyn Host, _a: &Args, _site: Site) -> Vals {
 }
 
 /// Model `threading.Barrier(parties, action=None)`: remember the barrier action.
-fn barrier(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    let v = it.values();
-    let act = a.get(v, 1, Some(name!("action")));
-    let s = shallow(v, act);
-    builtin_val(v, name!("<barrier>"), vec![s])
+fn barrier(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let act = a.get(it.values(), 1, Some(name!("action")));
+    let s = shallow(it, act, site);
+    builtin_val(it.values(), name!("<barrier>"), vec![s])
 }
 
 /// Model `barrier.wait()`: invoke the barrier's action callback if any.

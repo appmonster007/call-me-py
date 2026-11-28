@@ -30,4 +30,6 @@ pub mod values;
 
 pub use graphs::{CFG, CFGEdge, CFGNode, Edge, EdgeKind, IEdge, PointKind};
 pub use ids::{ClassId, FuncId, Site, SiteKind, Style, SymId, module_name};
-pub use values::{Alloc, CtxData, CtxId, EMPTY, IdTable, NodeData, NodeId, TokId, Token, Vals, Values};
+pub use values::{
+    Alloc, CtxData, CtxId, EMPTY, IdTable, NodeData, NodeId, TokId, Token, Vals, Values, is_widen_box, is_widen_kind,
+};

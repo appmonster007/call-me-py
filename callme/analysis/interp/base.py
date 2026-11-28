@@ -23,6 +23,7 @@ from ...model import (
     StaticMethod,
     Token,
     Vals,
+    is_widen_box,
 )
 from ..state import Env, State
 
@@ -92,6 +93,8 @@ class BaseLayer(ABC):
     tries: list[Env]  # enclosing try / with bodies: union of every state seen inside (may raise)
     empty_decos: set[Site]  # decorator sites that evaluated to EMPTY in this run
     _weak_depth: int  # > 0 inside conditional expressions, stubs, or implicit calls: no strong kills
+    _active_apply: set[Token]  # wrapper tokens currently being dispatched in `apply` (cycle guard)
+    _widened_apply: set[Token]  # wrapper tokens that already ran a widened cycle-breaking pass
 
     def __init__(self, prog: Program, state: State, node: Node | None, *,
                  readonly: bool = False, func: FuncId | None = None) -> None:
@@ -117,6 +120,25 @@ class BaseLayer(ABC):
         self.tries = []
         self.empty_decos = set()
         self._weak_depth = 0
+        self._active_apply = set()
+        self._widened_apply = set()
+
+    def unwrap_widen(self, tok: Token) -> Vals:
+        """Return the tokens widened into `tok` if it is a widening `Box`, else `{tok}`."""
+        if is_widen_box(tok):
+            return self.state.deref(frozenset([tok]))
+        return frozenset([tok])
+
+    def bind_one(self, tok: Token, owner_cls: ClassId, receiver: ClassObj | Instance) -> Vals:
+        """Bind `tok` through `receiver` (`bind_attr`), unwrapping any widened `StaticMethod`."""
+        return self.unwrap_widen(bind_attr(tok, owner_cls, receiver))
+
+    def bind_all(self, toks: Vals, owner_cls: ClassId, receiver: ClassObj | Instance) -> Vals:
+        """Bind every token in `toks` through `receiver`, unwrapping widened `StaticMethod`s."""
+        out: set[Token] = set()
+        for t in toks:
+            out.update(self.bind_one(t, owner_cls, receiver))
+        return frozenset(out)
 
     @abstractmethod
     def eval(self, e: ast.expr | None) -> Vals:

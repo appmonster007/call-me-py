@@ -7,7 +7,6 @@ from typing import Final
 from ...frontend import make_site
 from ...model import EMPTY, ClassId, ClassObj, Site, Vals, token_label
 from ..state import mk_closure
-from .base import bind_attr
 from .statements import StmtLayer
 
 
@@ -99,12 +98,12 @@ class DefLayer(StmtLayer):
         cls_site = Site(self.info.id, s.lineno, s.col_offset, f"class {s.name}", "class")
         init_sub = self.state.lookup_class_attr(cid, "__init_subclass__", after=cid)
         if init_sub:
-            bound_sub = frozenset(bind_attr(t, cid, cls_obj) for t in init_sub)
+            bound_sub = self.bind_all(init_sub, cid, cls_obj)
             self.apply(bound_sub, [], None, extra_kws, extra_kwstar, cls_site)
         for meta_cid in sorted(self.state.get_metaclasses(cid), key=lambda c: c.uid):
             meta_new = self.state.lookup_class_attr(meta_cid, "__new__")
             if meta_new:
-                bound_new = frozenset(bind_attr(t, meta_cid, ClassObj(meta_cid)) for t in meta_new)
+                bound_new = self.bind_all(meta_new, meta_cid, ClassObj(meta_cid))
                 self.apply(bound_new, [frozenset([ClassObj(meta_cid)]), EMPTY, bases_val, ns_val],
                            None, extra_kws, extra_kwstar, cls_site)
             meta_init = self.state.lookup_class_attr(meta_cid, "__init__")

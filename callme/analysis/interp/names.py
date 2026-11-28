@@ -21,10 +21,11 @@ from ...model import (
     Site,
     StaticMethod,
     Vals,
+    is_widen_box,
 )
 from ...stubs import BUILTIN_NAMES, STUBS
 from ..state import Env
-from .base import BaseLayer, bind_attr
+from .base import BaseLayer
 
 
 _LITERAL_CONTAINERS = (
@@ -152,9 +153,10 @@ class NameLayer(BaseLayer, ABC):
                 elif isinstance(tok, Instance):
                     set_fn = self.state.lookup_class_attr(tok.cls, "__set__")
                     if set_fn:
-                        bound = frozenset(bind_attr(f, tok.cls, tok) for f in set_fn)
+                        bound = self.bind_all(set_fn, tok.cls, tok)
                         self.apply(bound, [frozenset([obj]), vals], None, {}, None, site)
                         handled = True
+            fsets = self.state.deref(fsets)
             if fsets:
                 self.apply(fsets, [frozenset([obj]), vals], None, {}, None, site)
                 handled = True
@@ -174,7 +176,7 @@ class NameLayer(BaseLayer, ABC):
             if isinstance(t, Instance):
                 setattr_fn = self.state.lookup_class_attr(t.cls, "__setattr__")
                 if setattr_fn:
-                    bound = frozenset(bind_attr(f, t.cls, t) for f in setattr_fn)
+                    bound = self.bind_all(setattr_fn, t.cls, t)
                     self._weak_depth += 1
                     try:
                         self.apply(bound, [EMPTY, vals], None, {}, None, site)
@@ -233,7 +235,7 @@ class NameLayer(BaseLayer, ABC):
         """
         if not vals:
             return
-        boxes = [t for t in recv if isinstance(t, Box)]
+        boxes = [t for t in recv if isinstance(t, Box) and not is_widen_box(t)]
         if boxes:
             if not self.readonly:
                 for box in boxes:
@@ -260,7 +262,7 @@ class NameLayer(BaseLayer, ABC):
                     fn = self.state.lookup_class_attr(t.cls, name)
                     if fn:
                         found = True
-                        bound = frozenset(bind_attr(f, t.cls, t) for f in fn)
+                        bound = self.bind_all(fn, t.cls, t)
                         out |= self.apply(bound, pos, None, {}, None, site)
                 elif isinstance(t, Builtin) and f"{t.name}.{name}" in STUBS:
                     found = True
@@ -286,7 +288,7 @@ class NameLayer(BaseLayer, ABC):
                 if isinstance(t, Instance):
                     it_fn = self.state.lookup_class_attr(t.cls, iter_name)
                     if it_fn:
-                        bound = frozenset(bind_attr(f, t.cls, t) for f in it_fn)
+                        bound = self.bind_all(it_fn, t.cls, t)
                         iters = self.apply(bound, [], None, {}, None, site)
                         _, elem = self.invoke_dunder(iters, next_name, [], site)
                         out |= elem

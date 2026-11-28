@@ -1,9 +1,9 @@
 """Abstract values: the tokens, `Vals`, and the contexts and nodes that closures capture.
 
 An abstract value `Vals` is a frozenset of tokens. A token's `depth` says how deeply other
-tokens nest inside it; the analysis drops or widens tokens that nest too deeply, which keeps
-every value finite. `Closure` points to the `Node` it was created in, and a `Node`'s `Ctx`
-holds tokens, so the three live in one module.
+tokens nest inside it; the analysis widens tokens that nest too deeply, which keeps every
+value finite while preserving soundness. `Closure` points to the `Node` it was created in, and
+a `Node`'s `Ctx` holds tokens, so the three live in one module.
 """
 from __future__ import annotations
 
@@ -255,6 +255,16 @@ class Module:
 
 Token = (Closure | Builtin | ClassObj | Instance | BoundMethod
          | ClassMethod | StaticMethod | Super | Property | Box | Module)
+
+
+def is_widen_kind(kind: str) -> bool:
+    """Return True if `Box.kind` marks an internal heap box created to widen deep tokens."""
+    return kind == "widen" or kind.startswith("widen:")
+
+
+def is_widen_box(tok: Token) -> bool:
+    """Return True if `tok` is an internal heap `Box` created to widen deep tokens."""
+    return isinstance(tok, Box) and is_widen_kind(tok.kind)
 
 
 def token_label(tok: Token, style: str = "full") -> str:

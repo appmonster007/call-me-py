@@ -24,8 +24,8 @@ Vocabulary:
 
 Tokens, `Ctx` and `Node` are frozen dataclasses that compute their hash once, in
 `__post_init__`, and keep it in `_h`, because they are hashed in every set operation.
-A token's `depth` says how deeply other tokens nest inside it; the analysis drops or
-widens tokens that nest too deeply, which keeps every value finite.
+A token's `depth` says how deeply other tokens nest inside it; the analysis widens tokens
+that nest too deeply, which keeps every value finite while preserving soundness.
 
 The modules: `ids` (FuncId, ClassId, Site), `values` (the tokens, `Vals`, Ctx and Node) and
 `graphs` (Edge, the CFG types and kind constants, IEdge). Import the names from this package.
@@ -74,6 +74,8 @@ from .values import (
     Super,
     Token,
     Vals,
+    is_widen_box,
+    is_widen_kind,
     token_label,
 )
 
@@ -84,6 +86,6 @@ __all__ = [
     "ClassId", "FuncId", "module_name",
     "EMPTY", "Alloc", "BoundMethod", "Box", "Builtin", "ClassMethod", "ClassObj", "Closure",
     "Instance", "Module", "ParamState", "Property", "StaticMethod", "Super", "Token", "Vals",
-    "token_label",
+    "is_widen_box", "is_widen_kind", "token_label",
     "Ctx", "Edge", "Node", "Site",
 ]

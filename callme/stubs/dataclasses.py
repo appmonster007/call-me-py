@@ -13,7 +13,9 @@ from ..model import (
     Instance,
     Site,
     StaticMethod,
+    Token,
     Vals,
+    is_widen_box,
 )
 from .registry import Args, Host, call, shallow, stub, union
 
@@ -50,10 +52,10 @@ def _dataclass_deco(it: Host, a: Args, _site: Site) -> Vals:
 
 
 @stub("dataclasses.field")
-def _dataclass_field(_it: Host, a: Args, _site: Site) -> Vals:
+def _dataclass_field(it: Host, a: Args, site: Site) -> Vals:
     """Model `dataclasses.field(default=..., default_factory=...)`: record factory and default."""
-    factory = shallow(a.kw("default_factory"))
-    default = shallow(a.kw("default"))
+    factory = shallow(it, a.kw("default_factory"), site, "widen:factory")
+    default = shallow(it, a.kw("default"), site, "widen:default")
     if not factory and not default:
         return EMPTY
     return frozenset([Builtin("<dataclass_field>", (factory, default))])
@@ -77,18 +79,24 @@ def _dataclass_init(it: Host, a: Args, site: Site) -> Vals:
                     seen.add(attr)
                     for tok in toks:
                         if isinstance(tok, Builtin) and tok.name == "<dataclass_field>":
-                            val = call(it, tok.bound[0], [], site) | tok.bound[1]
+                            val = (call(it, it.state.deref(tok.bound[0]), [], site)
+                                   | it.state.deref(tok.bound[1]))
                             if val and not it.readonly:
                                 it.state.add_inst_attr(obj, attr, val)
             post = it.state.lookup_class_attr(obj.cls, "__post_init__")
             if post:
-                bound = frozenset(
-                    BoundMethod(t.func, ClassObj(obj.cls)) if isinstance(t, ClassMethod)
-                    else t.func if isinstance(t, StaticMethod)
-                    else BoundMethod(t, obj)
-                    for t in post
-                )
-                it.apply(bound, [], None, {}, None, site)
+                bound: set[Token] = set()
+                for t in post:
+                    if isinstance(t, ClassMethod):
+                        bound.add(BoundMethod(t.func, ClassObj(obj.cls)))
+                    elif isinstance(t, StaticMethod):
+                        if is_widen_box(t.func):
+                            bound.update(it.state.deref(frozenset([t.func])))
+                        else:
+                            bound.add(t.func)
+                    else:
+                        bound.add(BoundMethod(t, obj))
+                it.apply(frozenset(bound), [], None, {}, None, site)
     return EMPTY
 
 

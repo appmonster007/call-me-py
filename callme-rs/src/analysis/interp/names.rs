@@ -3,7 +3,7 @@
 //! targets and container stores, and the implicit dunder calls (`invoke_dunder`, `iterate`).
 
 use crate::frontend::{FuncKind, NameSet};
-use crate::model::{Alloc, EMPTY, FuncId, Site, SiteKind, TokId, Token, Vals};
+use crate::model::{Alloc, EMPTY, FuncId, Site, SiteKind, TokId, Token, Vals, is_widen_box};
 use crate::name;
 use crate::stubs::{BUILTIN_NAMES, Kws, STUBS};
 use crate::syntax::Name;
@@ -192,6 +192,7 @@ impl Interp<'_> {
                     _ => {}
                 }
             }
+            let fsets = it.state.deref(fsets);
             if fsets != EMPTY {
                 it.apply(fsets, &[objv, vals], None, &Kws::default(), None, site);
                 handled = true;
@@ -290,7 +291,7 @@ impl Interp<'_> {
             .toks(recv)
             .iter()
             .copied()
-            .filter(|&t| matches!(self.state.values.get(t), Token::Box { .. }))
+            .filter(|&t| matches!(self.state.values.get(t), Token::Box { .. }) && !is_widen_box(&self.state.values, t))
             .collect();
         if !boxes.is_empty() {
             if !self.readonly {

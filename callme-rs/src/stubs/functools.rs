@@ -7,7 +7,8 @@ use crate::syntax::Name;
 
 use super::objects::property_fn;
 use super::registry::{
-    Args, Host, Kws, MAX_PARTIAL_ARGS, Registry, boxes_of, builtin, builtin_val, call, fold, shallow,
+    Args, Host, Kws, MAX_PARTIAL_ARGS, MAX_PARTIAL_DEPTH, Registry, boxes_of, builtin, builtin_val, call, fold,
+    shallow, shallow_kind,
 };
 
 /// Register this module's stubs, in the Python version's order.
@@ -87,68 +88,102 @@ fn update_wrapper(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
 ///
 /// A partial of a partial is flattened into one. With more than `MAX_PARTIAL_ARGS` bound
 /// arguments, or `*` or `**` at construction, the order of arguments is lost and the token is
-/// widened to `wide_name`. Too deep argument tokens are dropped (`shallow`).
+/// widened to `wide_name`. Tokens at or past `MAX_PARTIAL_DEPTH` are widened into heap boxes
+/// (`shallow`) so nested partials stay finite without losing call edges.
 #[allow(clippy::too_many_arguments)]
 pub fn make_partial(
-    v: &mut Values,
+    it: &mut dyn Host,
     fn_vals: Vals,
     pos: &[Vals],
     star: Option<Vals>,
     kws: &Kws,
     kwstar: Option<Vals>,
+    site: Site,
     name: Name,
     wide_name: Name,
 ) -> Vals {
-    let rest: Vec<Vals> = pos.iter().map(|&p| shallow(v, p)).collect();
-    let kw_map: Vec<(Name, Vals)> = kws.iter().map(|(&k, &x)| (k, shallow(v, x))).collect();
-    let se = v.union(star.unwrap_or(EMPTY), kwstar.unwrap_or(EMPTY));
-    let extra = shallow(v, se);
+    let rest: Vec<Vals> = pos.iter().map(|&p| shallow(it, p, site)).collect();
+    let kw_map: Vec<(Name, Vals)> = kws.iter().map(|(&k, &x)| (k, shallow(it, x, site))).collect();
+    let se = it.values().union(star.unwrap_or(EMPTY), kwstar.unwrap_or(EMPTY));
+    let extra = shallow(it, se, site);
     let partials = [name!("<partial>"), name!("<partial*>"), name!("<partialmethod>"), name!("<partialmethod*>")];
     let mut out: Vec<TokId> = Vec::new();
-    for &t in v.toks(fn_vals).iter() {
-        let (f, args, mut kw, widened) = match v.get(t).clone() {
-            Token::Builtin { name: n, bound, bound_kw } if partials.contains(&n) => {
-                let mut args: Vec<Vals> = bound.get(1..).unwrap_or(&[]).to_vec();
-                args.extend(&rest);
-                let mut kw: Vec<(Name, Vals)> = bound_kw.to_vec();
-                for &(k, x) in &kw_map {
-                    match kw.iter_mut().find(|(kk, _)| *kk == k) {
-                        Some(slot) => slot.1 = v.union(slot.1, x),
-                        None => kw.push((k, x)),
+    let mut deep_fns: Vec<TokId> = Vec::new();
+    {
+        let v = it.values();
+        for &t in v.toks(fn_vals).iter() {
+            let (f, args, mut kw, widened) = match v.get(t).clone() {
+                Token::Builtin { name: n, bound, bound_kw } if partials.contains(&n) => {
+                    let mut args: Vec<Vals> = bound.get(1..).unwrap_or(&[]).to_vec();
+                    args.extend(&rest);
+                    let mut kw: Vec<(Name, Vals)> = bound_kw.to_vec();
+                    for &(k, x) in &kw_map {
+                        match kw.iter_mut().find(|(kk, _)| *kk == k) {
+                            Some(slot) => slot.1 = v.union(slot.1, x),
+                            None => kw.push((k, x)),
+                        }
                     }
+                    (bound.first().copied().unwrap_or(EMPTY), args, kw, n.ends_with("*>"))
                 }
-                (bound.first().copied().unwrap_or(EMPTY), args, kw, n.ends_with("*>"))
+                _ if v.depth(t) >= MAX_PARTIAL_DEPTH => {
+                    deep_fns.push(t);
+                    continue;
+                }
+                _ => (v.single(t), rest.clone(), kw_map.clone(), false),
+            };
+            if widened || extra != EMPTY || args.len() > MAX_PARTIAL_ARGS {
+                let a = v.union_all(args.iter().copied());
+                let k = v.union_all(kw.iter().map(|(_, x)| *x));
+                let ak = v.union(a, k);
+                let everything = v.union(ak, extra);
+                out.push(builtin(v, wide_name, vec![f, everything], Vec::new()));
+            } else {
+                let mut bound = vec![f];
+                bound.extend(args);
+                kw.sort_by_key(|x| x.0);
+                out.push(builtin(v, name, bound, kw));
             }
-            _ => (v.single(t), rest.clone(), kw_map.clone(), false),
+        }
+    }
+    if !deep_fns.is_empty() {
+        let (b, deep_vals) = {
+            let v = it.values();
+            let b = v.tok(Token::Box { kind: name!("widen:fn"), alloc: Alloc::of(&site) });
+            let dv = v.of(deep_fns);
+            (b, dv)
         };
-        if widened || extra != EMPTY || args.len() > MAX_PARTIAL_ARGS {
-            let a = v.union_all(args.iter().copied());
-            let k = v.union_all(kw.iter().map(|(_, x)| *x));
+        if !it.readonly() {
+            it.state().add_heap(b, deep_vals);
+        }
+        let v = it.values();
+        let f = v.single(b);
+        if extra != EMPTY || rest.len() > MAX_PARTIAL_ARGS {
+            let a = v.union_all(rest.iter().copied());
+            let k = v.union_all(kw_map.iter().map(|(_, x)| *x));
             let ak = v.union(a, k);
             let everything = v.union(ak, extra);
             out.push(builtin(v, wide_name, vec![f, everything], Vec::new()));
         } else {
             let mut bound = vec![f];
-            bound.extend(args);
+            bound.extend(rest);
+            let mut kw = kw_map;
             kw.sort_by_key(|x| x.0);
             out.push(builtin(v, name, bound, kw));
         }
     }
-    v.of(out)
+    it.values().of(out)
 }
 
 /// Model `functools.partial(f, *args, **kws)`: return a `<partial>` token per function.
-fn partial(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    let v = it.values();
-    let f = a.get(v, 0, None);
-    make_partial(v, f, a.from(1), a.star, &a.kws, a.kwstar, name!("<partial>"), name!("<partial*>"))
+fn partial(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let f = a.get(it.values(), 0, None);
+    make_partial(it, f, a.from(1), a.star, &a.kws, a.kwstar, site, name!("<partial>"), name!("<partial*>"))
 }
 
 /// Model `functools.partialmethod(f, *args, **kws)`: descriptor binding `self` before `args`.
-fn partialmethod(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    let v = it.values();
-    let f = a.get(v, 0, None);
-    make_partial(v, f, a.from(1), a.star, &a.kws, a.kwstar, name!("<partialmethod>"), name!("<partialmethod*>"))
+fn partialmethod(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let f = a.get(it.values(), 0, None);
+    make_partial(it, f, a.from(1), a.star, &a.kws, a.kwstar, site, name!("<partialmethod>"), name!("<partialmethod*>"))
 }
 
 /// Call a `<partial>` token: its function gets the bound arguments, then the call's own.
@@ -164,10 +199,10 @@ fn call_partial_widened(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 }
 
 /// Model `functools.cached_property(f)`: non-data descriptor calling `f(self)` on read.
-fn cached_property(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
+fn cached_property(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let f = a.get(it.values(), 0, None);
+    let fget = property_fn(it, f, site, name!("widen:fget"));
     let v = it.values();
-    let f = a.get(v, 0, None);
-    let fget = property_fn(v, f);
     let t = v.tok(Token::Property { fget, fset: EMPTY, fdel: EMPTY });
     v.single(t)
 }
@@ -178,19 +213,18 @@ fn total_ordering(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
 }
 
 /// Model `functools.cmp_to_key(mycmp)`: return a key function wrapping `mycmp`.
-fn cmp_to_key(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    let v = it.values();
-    let f = a.get(v, 0, None);
-    let s = shallow(v, f);
-    builtin_val(v, name!("<cmp_to_key>"), vec![s])
+fn cmp_to_key(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let f = a.get(it.values(), 0, None);
+    let s = shallow(it, f, site);
+    builtin_val(it.values(), name!("<cmp_to_key>"), vec![s])
 }
 
 /// Model calling a `cmp_to_key` wrapper on an element: return a comparable key object.
-fn call_cmp_to_key(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
-    let v = it.values();
-    let e = a.get(v, 1, None);
-    let s = shallow(v, e);
-    builtin_val(v, name!("<cmp_key>"), vec![a.p(0), s])
+fn call_cmp_to_key(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let c = shallow_kind(it, a.p(0), site, name!("widen:cmp"));
+    let e = a.get(it.values(), 1, None);
+    let s = shallow_kind(it, e, site, name!("widen:elem"));
+    builtin_val(it.values(), name!("<cmp_key>"), vec![c, s])
 }
 
 /// Model comparing two `cmp_to_key` keys: call the underlying comparison function.
