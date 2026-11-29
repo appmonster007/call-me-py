@@ -1,14 +1,18 @@
 //! Layer 3 of the interpreter: calls. Binding arguments to parameters (with default values),
 //! creating instances, and `apply`, which calls every callable a value may be.
 
+use indexmap::IndexMap;
+use rustc_hash::FxBuildHasher;
+
 use crate::frontend::NameSet;
-use crate::model::{Alloc, EMPTY, FuncId, Site, TokId, Token, Vals};
+use crate::model::{Alloc, EMPTY, FuncId, Site, TokId, Token, ValBuilder, Vals};
 use crate::name;
 use crate::stubs::{Args, Kws, STUBS};
 use crate::syntax::Name;
 
 use super::base::Interp;
-use crate::analysis::state::{DepKey, Env, State, Writes};
+use crate::analysis::staging::LocalEnv;
+use crate::analysis::state::{DepKey, Writes};
 
 /// Return True if dispatching `tok` in `apply` can recursively re-enter `apply` via a cycle.
 fn needs_cycle_guard(tok: &Token) -> bool {
@@ -39,52 +43,65 @@ impl Interp<'_> {
     ) -> Option<Vec<(Name, Vals)>> {
         let prog = self.prog;
         let sig = &prog.func(func).sig;
-        let mut vals = Env::default();
+        let mut vals: IndexMap<Name, ValBuilder, FxBuildHasher> = IndexMap::default();
         let mut assigned = NameSet::default();
-        let values = &mut self.state.values;
         for (i, &v) in pos.iter().enumerate() {
             if let Some(&p) = sig.pos.get(i) {
-                State::join_into(values, &mut vals, p, v);
+                if v != EMPTY {
+                    vals.entry(p).or_default().push(v);
+                }
                 assigned.insert(p);
             } else {
                 let va = sig.vararg?; // without `*args`: too many positional arguments
-                State::join_into(values, &mut vals, va, v);
+                if v != EMPTY {
+                    vals.entry(va).or_default().push(v);
+                }
             }
         }
-        if let Some(s) = star {
+        if let Some(s) = star
+            && s != EMPTY
+        {
             for &n in sig.pos.iter().skip(pos.len()) {
-                State::join_into(values, &mut vals, n, s);
+                vals.entry(n).or_default().push(s);
             }
             if let Some(va) = sig.vararg {
-                State::join_into(values, &mut vals, va, s);
+                vals.entry(va).or_default().push(s);
             }
         }
-        let kw_pos = &sig.pos[sig.posonly..];
-        let is_param = |n: &Name| kw_pos.contains(n) || sig.kwonly.contains(n);
-        for (&k, &v) in kws {
-            if is_param(&k) {
-                if assigned.contains(&k) {
-                    return None;
+        if !kws.is_empty() || kwstar.is_some() {
+            let kw_pos = &sig.pos[sig.posonly..];
+            let is_param = |n: &Name| kw_pos.contains(n) || sig.kwonly.contains(n);
+            for (&k, &v) in kws {
+                if is_param(&k) {
+                    if assigned.contains(&k) {
+                        return None;
+                    }
+                    if v != EMPTY {
+                        vals.entry(k).or_default().push(v);
+                    }
+                    assigned.insert(k);
+                } else {
+                    let kw = sig.kwarg?; // without `**kwargs`: an unknown keyword
+                    if v != EMPTY {
+                        vals.entry(kw).or_default().push(v);
+                    }
                 }
-                State::join_into(values, &mut vals, k, v);
-                assigned.insert(k);
-            } else {
-                let kw = sig.kwarg?; // without `**kwargs`: an unknown keyword
-                State::join_into(values, &mut vals, kw, v);
             }
-        }
-        if let Some(ks) = kwstar {
-            for &n in kw_pos.iter().chain(&sig.kwonly) {
-                if !assigned.contains(&n) {
-                    State::join_into(values, &mut vals, n, ks);
+            if let Some(ks) = kwstar
+                && ks != EMPTY
+            {
+                for &n in kw_pos.iter().chain(&sig.kwonly) {
+                    if !assigned.contains(&n) {
+                        vals.entry(n).or_default().push(ks);
+                    }
                 }
-            }
-            if let Some(kw) = sig.kwarg {
-                State::join_into(values, &mut vals, kw, ks);
+                if let Some(kw) = sig.kwarg {
+                    vals.entry(kw).or_default().push(ks);
+                }
             }
         }
         let missing_posonly =
-            sig.pos[..sig.posonly].iter().any(|n| sig.required.contains(n) && !assigned.contains(n));
+            sig.posonly > 0 && sig.pos[..sig.posonly].iter().any(|n| sig.required.contains(n) && !assigned.contains(n));
         if (missing_posonly && star.is_none())
             || (sig.required.iter().any(|n| !assigned.contains(n)) && star.is_none() && kwstar.is_none())
         {
@@ -92,15 +109,22 @@ impl Interp<'_> {
         }
         if !sig.defaults.is_empty() {
             self.state.read(DepKey::Defaults(tok));
-            if let Some(defaults) = self.state.defaults.get(tok) {
+            if let Some(defaults) = self.state.defaults_of(tok) {
                 for (&n, &v) in defaults {
-                    if !assigned.contains(&n) {
-                        State::join_into(&mut self.state.values, &mut vals, n, v);
+                    if !assigned.contains(&n) && v != EMPTY {
+                        vals.entry(n).or_default().push(v);
                     }
                 }
             }
         }
-        let mut out: Vec<(Name, Vals)> = vals.into_iter().filter(|&(_, v)| v != EMPTY).collect();
+        let values = &mut self.state.values;
+        let mut out: Vec<(Name, Vals)> = vals
+            .into_iter()
+            .filter_map(|(n, b)| {
+                let v = b.finish(values);
+                (v != EMPTY).then_some((n, v))
+            })
+            .collect();
         out.sort_by_key(|p| p.0);
         Some(out)
     }
@@ -183,14 +207,15 @@ impl Interp<'_> {
         let first = pos.first().copied().unwrap_or(EMPTY);
         let args = self.u(first, star.unwrap_or(EMPTY));
         let (vals, keys) = self.iter_split(args, site, false);
-        let mut extra = EMPTY;
+        let mut extra = ValBuilder::new();
         for &v in kws.values() {
-            extra = self.u(extra, v);
+            extra.push(v);
         }
         if let Some(ks) = kwstar {
             let d = self.state.deref(ks);
-            extra = self.u(extra, d);
+            extra.push(d);
         }
+        let extra = extra.finish(&mut self.state.values);
         for &kind in kinds.iter() {
             let b = self.state.values.tok(Token::Box { kind, alloc });
             let added = if &*kind == "dict" {
@@ -281,7 +306,7 @@ impl Interp<'_> {
             }
             Token::ClassObj(cls) => {
                 let metas = self.state.get_metaclasses(cls);
-                let mut meta_calls = EMPTY;
+                let mut meta_calls = ValBuilder::new();
                 for m in metas {
                     let call_fns = self.state.lookup_class_attr(m, name!("__call__"), None);
                     for &f in self.toks(call_fns).iter() {
@@ -290,9 +315,10 @@ impl Interp<'_> {
                         } else {
                             self.bind_one(f, m, tok)
                         };
-                        meta_calls = self.u(meta_calls, b);
+                        meta_calls.push(b);
                     }
                 }
+                let meta_calls = meta_calls.finish(&mut self.state.values);
                 if meta_calls == EMPTY {
                     self.instantiate(tok, call_pos, call_star, kws, kwstar, site)
                 } else {
@@ -385,12 +411,12 @@ impl Interp<'_> {
         site: Site,
         exact: bool,
     ) -> Vals {
-        let mut out = EMPTY;
+        let mut out = ValBuilder::new();
         let toks = self.toks(callee);
         let all_closures =
             !toks.is_empty() && toks.iter().all(|&t| matches!(self.state.values.get(t), Token::Closure { .. }));
         let can_kill = exact && self.flow && self.weak_depth == 0 && !self.state.ctx_of(self.node).merged;
-        let mut collected_writes = Writes::default();
+        let mut collected_writes: IndexMap<FuncId, LocalEnv, FxBuildHasher> = IndexMap::default();
         let mut kills: Option<NameSet> = None;
         let guard_poly = !all_closures && toks.len() > 1;
         if guard_poly {
@@ -404,7 +430,7 @@ impl Interp<'_> {
                 | Token::StaticMethod(_)
                 | Token::Instance { .. } => {
                     let r = self.dispatch_wrapper(tok, pos, star, kws, kwstar, site);
-                    out = self.u(out, r);
+                    out.push(r);
                 }
                 Token::ClassMethod(_)
                 | Token::Super { .. }
@@ -420,11 +446,11 @@ impl Interp<'_> {
                     self.calls.push((site, target));
                     if self.flow {
                         self.state.read(DepKey::Writes(target));
-                        if let Some(tw) = self.state.writes.get(target).cloned() {
+                        if let Some(tw) = self.state.writes_of(target).cloned() {
                             for (owner, env) in tw {
                                 let dst = collected_writes.entry(owner).or_default();
                                 for (name, vals) in env {
-                                    State::join_into(&mut self.state.values, dst, name, vals);
+                                    dst.join(&mut self.state.values, name, vals);
                                 }
                             }
                         }
@@ -437,8 +463,8 @@ impl Interp<'_> {
                         }
                     }
                     self.state.read(DepKey::Ret(target));
-                    let r = self.state.ret.get(target).copied().unwrap_or(EMPTY);
-                    out = self.u(out, r);
+                    let r = self.state.ret_of(target);
+                    out.push(r);
                 }
             }
         }
@@ -447,8 +473,10 @@ impl Interp<'_> {
         }
         let kills = kills.unwrap_or_default();
         if !collected_writes.is_empty() || !kills.is_empty() {
-            self.apply_writes(&collected_writes, &kills);
+            let finished: Writes =
+                collected_writes.into_iter().map(|(owner, acc)| (owner, acc.finish(&mut self.state.values))).collect();
+            self.apply_writes(&finished, &kills);
         }
-        out
+        out.finish(&mut self.state.values)
     }
 }

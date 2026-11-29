@@ -1,7 +1,7 @@
 //! Layer 8 of the interpreter: definitions. `def` and `class` statements, and decorators.
 
 use crate::frontend::def_annotations;
-use crate::model::{EMPTY, Site, SiteKind, Style, TokId, Token, Vals};
+use crate::model::{EMPTY, Site, SiteKind, Style, TokId, Token, ValBuilder, Vals};
 use crate::name;
 use crate::stubs::{CONTAINER_BASES, Kws};
 use crate::syntax::Name;
@@ -87,10 +87,10 @@ impl Interp<'_> {
         let cid = self.prog.class_by_node[&s.key];
         let decs: Vec<Vals> = s.decorator_list.iter().map(|d| self.eval(d)).collect();
         let mut slots: Vec<Slot> = Vec::new(); // per base, the classes it may be (`add_bases`)
-        let mut bases_val = EMPTY;
+        let mut bases_acc = ValBuilder::new();
         for b in &s.bases {
             let bv = self.eval(b);
-            bases_val = self.u(bases_val, bv);
+            bases_acc.push(bv);
             let mut toks: Vec<TokId> = self.toks(bv).to_vec();
             let prog = self.prog;
             toks.sort_by_cached_key(|&t| self.state.values.label(prog, t, Style::Full));
@@ -105,19 +105,22 @@ impl Interp<'_> {
             }
             slots.push(slot);
         }
-        let mut meta_vals = EMPTY;
+        let bases_val = bases_acc.finish(&mut self.state.values);
+        let mut meta_acc = ValBuilder::new();
         let mut extra_kws = Kws::default();
-        let mut extra_kwstar: Option<Vals> = None;
+        let mut extra_kwstar_acc: Option<ValBuilder> = None;
         for k in &s.keywords {
             let kv = self.eval(&k.value);
             match k.arg {
-                Some(a) if a == name!("metaclass") => meta_vals = self.u(meta_vals, kv),
-                None => extra_kwstar = Some(self.u(extra_kwstar.unwrap_or(EMPTY), kv)),
+                Some(a) if a == name!("metaclass") => meta_acc.push(kv),
+                None => extra_kwstar_acc.get_or_insert_with(ValBuilder::new).push(kv),
                 Some(a) => {
                     State::join_into(&mut self.state.values, &mut extra_kws, a, kv);
                 }
             }
         }
+        let meta_vals = meta_acc.finish(&mut self.state.values);
+        let extra_kwstar = extra_kwstar_acc.map(|b| b.finish(&mut self.state.values));
         if slots.iter().any(|s| !s.is_empty()) {
             self.state.add_bases(cid, &slots);
         }

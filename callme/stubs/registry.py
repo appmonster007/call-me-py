@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from ..frontend import FuncInfo, Program
-from ..model import EMPTY, Alloc, Box, ClassId, ClassObj, Instance, Site, Vals
+from ..model import EMPTY, Alloc, Box, ClassId, ClassObj, Instance, Site, ValAcc, Vals
 
 STUB_MODULES = frozenset({
     "asyncio",
@@ -255,10 +255,10 @@ def stub(*names: str) -> Callable[[StubFn], StubFn]:
 
 def union(vs: Iterable[Vals]) -> Vals:
     """Return the union of all the value sets in `vs`."""
-    out = EMPTY
+    out = ValAcc()
     for v in vs:
-        out |= v
-    return out
+        out.add(v)
+    return out.finish()
 
 
 def call(it: Host, f: Vals, args: list[Vals], site: Site, star: Vals | None = None) -> Vals:
@@ -281,7 +281,7 @@ def fold(it: Host, f: Vals, acc: Vals, elems: Vals, site: Site) -> Vals:
     """
     while True:
         r = call(it, f, [acc, elems], site)
-        if r <= acc:
+        if not r or r is acc or r <= acc:
             return acc
         acc |= r
 

@@ -14,6 +14,7 @@ from ...model import (
     ClassMethod,
     ClassObj,
     Closure,
+    FuncId,
     Instance,
     Module,
     ParamState,
@@ -25,7 +26,8 @@ from ...model import (
     Vals,
 )
 from ...stubs import STUBS, Args, union
-from ..state import Env, Writes
+from ..staging import LocalEnv
+from ..state import Writes
 from .modules import ModuleLayer
 
 
@@ -56,12 +58,30 @@ class CallLayer(ModuleLayer, ABC):
         keyword, or a missing required argument.
         """
         sig = self.prog.funcs[tok.func].sig
-        vals: Env = {}
+        vals: dict[str, Vals] = {}
+        multi: dict[str, set[Token]] | None = None
         assigned: set[str] = set()
 
         def put(n: str, v: Vals) -> None:
             """Join `v` into the value bound to parameter `n`."""
-            vals[n] = vals.get(n, EMPTY) | v
+            nonlocal multi
+            if not v:
+                return
+            if multi is not None and n in multi:
+                multi[n].update(v)
+                return
+            old = vals.get(n)
+            if old is None:
+                vals[n] = v
+            elif v is not old:
+                if len(old) >= 8:
+                    if multi is None:
+                        multi = {}
+                    s = set(old)
+                    s.update(v)
+                    multi[n] = s
+                else:
+                    vals[n] = old | v
 
         for i, v in enumerate(pos):
             if i < len(sig.pos):
@@ -76,34 +96,38 @@ class CallLayer(ModuleLayer, ABC):
                 put(n, star)
             if sig.vararg:
                 put(sig.vararg, star)
-        names = set(sig.pos[sig.posonly:]) | set(sig.kwonly)
-        for k, v in kws.items():
-            if k in names:
-                if k in assigned:
+        if kws or kwstar is not None:
+            names = set(sig.pos[sig.posonly:]) | set(sig.kwonly)
+            for k, v in kws.items():
+                if k in names:
+                    if k in assigned:
+                        return None
+                    put(k, v)
+                    assigned.add(k)
+                elif sig.kwarg:
+                    put(sig.kwarg, v)
+                else:
                     return None
-                put(k, v)
-                assigned.add(k)
-            elif sig.kwarg:
-                put(sig.kwarg, v)
-            else:
-                return None
-        if kwstar is not None:
-            for n in names - assigned:
-                put(n, kwstar)
-            if sig.kwarg:
-                put(sig.kwarg, kwstar)
-        missing_posonly = any(n not in assigned for n in sig.pos[:sig.posonly] if n in sig.required)
+            if kwstar is not None:
+                for n in names - assigned:
+                    put(n, kwstar)
+                if sig.kwarg:
+                    put(sig.kwarg, kwstar)
+        missing_posonly = bool(sig.posonly) and any(
+            n not in assigned for n in sig.pos[:sig.posonly] if n in sig.required)
         if (missing_posonly and star is None) or (
                 any(n not in assigned for n in sig.required)
                 and star is None and kwstar is None):
             return None  # missing required argument
         if sig.defaults:
             self.state.read(("defaults", tok))
-            for n, v in self.state.defaults.get(tok, {}).items():
+            for n, v in self.state.defaults_of(tok).items():
                 if n not in assigned:
                     put(n, v)
-        return tuple(sorted(((n, frozenset(v)) for n, v in vals.items() if v),
-                            key=lambda p: p[0]))
+        if multi is not None:
+            for n, s in multi.items():
+                vals[n] = frozenset(s)
+        return tuple(sorted(vals.items(), key=lambda p: p[0]))
 
     def instantiate(self, tok: ClassObj, pos: Sequence[Vals], star: Vals | None,
                     kws: Mapping[str, Vals], kwstar: Vals | None, site: Site) -> Vals:
@@ -259,10 +283,12 @@ class CallLayer(ModuleLayer, ABC):
         exact   `callee` is every value the callee can have, each made by a def of this
                 activation (`NameLayer.holds_its_def`); without it nothing is killed
         """
-        out = EMPTY
+        out: Vals = EMPTY
+        out_last: Vals = EMPTY
+        out_acc: set[Token] | None = None
         all_closures = bool(callee) and all(isinstance(t, Closure) for t in callee)
         can_kill = exact and self.flow and self._weak_depth == 0 and not self.node.ctx.merged
-        collected_writes: Writes = {}
+        collected_writes: dict[FuncId, LocalEnv] = {}
         kills: set[str] | None = None
         guard_poly = not all_closures and len(callee) > 1
         if guard_poly:
@@ -270,32 +296,45 @@ class CallLayer(ModuleLayer, ABC):
         try:
             for tok in callee:
                 if isinstance(tok, (Builtin, BoundMethod, ClassObj, StaticMethod, Instance)):
-                    out |= self._dispatch_wrapper(tok, pos, star, kws, kwstar, site)
+                    r = self._dispatch_wrapper(tok, pos, star, kws, kwstar, site)
+                elif isinstance(tok, (ClassMethod, Super, Property, Box, Module)):
                     continue
-                if isinstance(tok, (ClassMethod, Super, Property, Box, Module)):
-                    continue
-                params = self.bind_args(tok, pos, star, kws, kwstar)
-                if params is None:
-                    continue
-                target = self.state.resolve(tok.func, params, tok.parent)
-                self.visit_fresh(target)
-                self.calls.append((site, target))
-                if self.flow:
-                    self.state.read(("writes", target))
-                    tw = self.state.writes.get(target)
-                    if tw:
-                        for owner, env in tw.items():
-                            dst = collected_writes.setdefault(owner, {})
-                            for name, vals in env.items():
-                                dst[name] = dst.get(name, EMPTY) | vals
-                    if can_kill and all_closures:
-                        tk = self._must_kills(tok)
-                        kills = set(tk) if kills is None else (kills & tk)
-                self.state.read(("ret", target))
-                out |= self.state.ret.get(target, EMPTY)
+                else:
+                    params = self.bind_args(tok, pos, star, kws, kwstar)
+                    if params is None:
+                        continue
+                    target = self.state.resolve(tok.func, params, tok.parent)
+                    self.visit_fresh(target)
+                    self.calls.append((site, target))
+                    if self.flow:
+                        self.state.read(("writes", target))
+                        tw = self.state.writes_of(target)
+                        if tw:
+                            for owner, env in tw.items():
+                                dst = collected_writes.get(owner)
+                                if dst is None:
+                                    dst = LocalEnv()
+                                    collected_writes[owner] = dst
+                                for name, vals in env.items():
+                                    dst.join(name, vals)
+                        if can_kill and all_closures:
+                            tk = self._must_kills(tok)
+                            kills = set(tk) if kills is None else (kills & tk)
+                    self.state.read(("ret", target))
+                    r = self.state.ret_of(target)
+                if r and r is not out_last:
+                    out_last = r
+                    if out_acc is not None:
+                        out_acc.update(r)
+                    elif not out:
+                        out = r
+                    elif r is not out:
+                        out_acc = set(out)
+                        out_acc.update(r)
         finally:
             if guard_poly:
                 self._weak_depth -= 1
         if collected_writes or kills:
-            self._apply_writes(collected_writes, frozenset(kills) if kills else frozenset())
-        return out
+            finished: Writes = {owner: acc.finish() for owner, acc in collected_writes.items()}
+            self._apply_writes(finished, frozenset(kills) if kills else frozenset())
+        return frozenset(out_acc) if out_acc is not None else out

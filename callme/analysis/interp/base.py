@@ -24,6 +24,7 @@ from ...model import (
     Vals,
     is_widen_box,
 )
+from ..staging import LocalEnv
 from ..state import Env, State
 
 
@@ -83,17 +84,19 @@ class BaseLayer(ABC):
     info: FuncInfo
     env: Env  # flow mode: the locals at the current program point
     ret: Vals
+    _ret_acc: set[Token] | None
     calls: Calls
     class_stack: list[tuple[ClassId, Env]]
     comp_stack: list[dict[str, str]]  # comprehensions being run, innermost last: name -> key
     flow: bool
-    summary: Env  # flow mode: every value each local takes anywhere (what State.envs stores)
+    summary: LocalEnv  # flow mode: every value each local takes anywhere (what State.envs stores)
     live: bool  # flow mode: False after return / raise / break / continue (until a live path joins)
     loops: list[LoopFrame]  # enclosing loops, innermost last
-    tries: list[Env]  # enclosing try / with bodies: union of every state seen inside (may raise)
+    tries: list[LocalEnv]  # enclosing try / with bodies: union of every state seen inside (may raise)
     empty_decos: set[Site]  # decorator sites that evaluated to EMPTY in this run
     pending_defaults: dict[Closure, Env]  # fi mode: defaults kept until the body is stable
     nest: Callable[[Node], None] | None  # analyses a fresh callee at once (`analyze`'s `nest`)
+    _dirty_env: set[str]  # locals changed since the last `visit_fresh` flush into `State.envs`
     _weak_depth: int  # > 0 inside conditional expressions, stubs, or implicit calls: no strong kills
     _active_apply: set[Token]  # wrapper tokens currently being dispatched in `apply` (cycle guard)
     _widened_apply: set[Token]  # wrapper tokens that already ran a widened cycle-breaking pass
@@ -104,50 +107,69 @@ class BaseLayer(ABC):
         self.info = prog.funcs[node.func]
         self.env = {}
         self.ret = EMPTY
+        self._ret_acc = None
         self.calls = []
         self.class_stack = []
         self.comp_stack = []
         self.flow = state.flow
-        self.summary = {}
+        self.summary = LocalEnv()
         self.live = True
         self.loops = []
         self.tries = []
         self.empty_decos = set()
         self.pending_defaults = {}
         self.nest = None
+        self._dirty_env = set()
         self._weak_depth = 0
         self._active_apply = set()
         self._widened_apply = set()
+
+    def add_ret(self, vals: Vals) -> None:
+        """Join `vals` into the return value accumulated for this visit."""
+        if not vals:
+            return
+        if self._ret_acc is not None:
+            self._ret_acc.update(vals)
+        elif not self.ret:
+            self.ret = vals
+        elif vals is not self.ret:
+            s = set(self.ret)
+            s.update(vals)
+            self._ret_acc = s
+
+    def finish_ret(self) -> Vals:
+        """Return the immutable return value accumulated for this visit."""
+        return frozenset(self._ret_acc) if self._ret_acc is not None else self.ret
 
     def visit_fresh(self, node: Node) -> None:
         """Have `nest` analyse callee `node` now if it was never analysed, so its results show here.
 
         A caller run before its callees would otherwise call further functions with partial
-        values, and the contexts made from those stay for good. First the environment so far,
-        the summary in flow mode, is joined into `State.envs` for this node, where a closure
-        defined here reads it. Every value in it is one the finished run reports too: in
-        flow-insensitive mode, the variables of the comprehensions being run are left out
-        unless a lambda reads them (`_end_comp` drops those). The callers further out need no
-        such join, since they are paused at their own calls.
+        values, and the contexts made from those stay for good. First any locals that grew since
+        the last flush are joined into `State.envs` for this node, where a closure defined here
+        reads them. Every value in it is one the finished run reports too: in flow-insensitive
+        mode, comprehension variables are only flushed when a lambda reads them
+        (`FuncInfo.comp_captured`). The callers further out need no such join, since they are
+        paused at their own calls.
         """
         st = self.state
         if self.nest is None or node not in st.fresh:
             return
-        src = self.summary if self.flow else self.env
-        dropped = {k for f in self.comp_stack for k in f.values()
-                   if k not in self.info.comp_captured} if not self.flow else ()
-        old = st.envs.get(self.node, {})
-        new: Env | None = None
-        for k, v in src.items():
-            o = old.get(k, EMPTY)
-            if not v <= o and k not in dropped:
-                if new is None:
-                    new = dict(old)
-                new[k] = o | v
-        if new is not None:
-            st.envs[self.node] = new
-            st.grew(("env", self.node))
-            st.grew(("func_env", self.node.func))
+        if self._dirty_env:
+            grew = False
+            if self.flow:
+                for k in self._dirty_env:
+                    if st.join_env_key(self.node, k, self.summary.get(k)):
+                        grew = True
+            else:
+                for k in self._dirty_env:
+                    v = self.env.get(k)
+                    if v and st.join_env_key(self.node, k, v):
+                        grew = True
+            self._dirty_env.clear()
+            if grew:
+                st.grew(("env", self.node))
+                st.grew(("func_env", self.node.func))
         self.nest(node)
 
     def unwrap_widen(self, tok: Token) -> Vals:

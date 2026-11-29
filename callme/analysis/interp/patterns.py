@@ -4,7 +4,7 @@ from __future__ import annotations
 import ast
 from typing import Final
 
-from ...model import EMPTY, Box, Builtin, ClassId, ClassObj, Instance, Site, Token, Vals
+from ...model import EMPTY, Box, Builtin, ClassId, ClassObj, Instance, Site, Token, ValAcc, Vals, join_vals
 from ...stubs import dataclass_match_args
 from .definitions import DefLayer
 
@@ -15,7 +15,8 @@ MATCH_SELF: Final = frozenset({"bool", "bytearray", "bytes", "dict", "float", "f
 
 def _join(binds: dict[str, Vals], name: str, vals: Vals) -> None:
     """Join `vals` into the capture `name` of `binds`."""
-    binds[name] = binds.get(name, EMPTY) | vals
+    old = binds.get(name)
+    binds[name] = vals if old is None else join_vals(old, vals)
 
 
 class PatternLayer(DefLayer):
@@ -61,10 +62,10 @@ class PatternLayer(DefLayer):
                 _join(binds, p.name, got)
             return got
         if isinstance(p, ast.MatchOr):
-            out = EMPTY
+            out = ValAcc()
             for alt in p.patterns:
-                out |= self.match_pattern(alt, vals, binds)
-            return out
+                out.add(self.match_pattern(alt, vals, binds))
+            return out.finish()
         return vals  # MatchSingleton
 
     def _class_pattern(self, p: ast.MatchClass, vals: Vals, binds: dict[str, Vals]) -> Vals:
@@ -128,13 +129,14 @@ class PatternLayer(DefLayer):
             if got is None:
                 return self.state.deref(objs) | self._all_attrs(objs, site)
             lists.extend(got)
-        out = EMPTY
+        out = ValAcc()
         for names in lists:
             if names is None:
-                out |= objs if i == 0 else EMPTY
+                if i == 0:
+                    out.add(objs)
             elif i < len(names):
-                out |= self.attr_value(objs, names[i], site)
-        return out
+                out.add(self.attr_value(objs, names[i], site))
+        return out.finish()
 
     def _match_args(self, cls: ClassId) -> list[tuple[str, ...]] | None:
         """Return the `__match_args__` class `cls` may have, one per MRO; None if not known.
@@ -173,7 +175,7 @@ class PatternLayer(DefLayer):
                 names.update(dict.fromkeys(self.state.inst_attrs.get(t, {})))
                 for c in self.state.mro(t.cls):
                     names.update(dict.fromkeys(n for n, _ in self.state.class_attr_items(c)))
-        out = EMPTY
+        out = ValAcc()
         for n in names:
-            out |= self.attr_value(objs, n, site)
-        return out
+            out.add(self.attr_value(objs, n, site))
+        return out.finish()

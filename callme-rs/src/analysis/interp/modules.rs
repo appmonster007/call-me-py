@@ -51,7 +51,7 @@ impl Interp<'_> {
             self.visit_fresh(mod_node);
             self.state.read(DepKey::Writes(mod_node));
             if self.flow
-                && let Some(mw) = self.state.writes.get(mod_node).cloned()
+                && let Some(mw) = self.state.writes_of(mod_node).cloned()
                 && !mw.is_empty()
             {
                 self.apply_writes(&mw, &NameSet::default());
@@ -70,7 +70,7 @@ impl Interp<'_> {
         if let Some(body) = self.prog.module(name).and_then(|m| m.func) {
             let summary = self.state.union_env(body, attr);
             self.state.read(DepKey::Extern(body));
-            let ext = self.state.extern_.get(body).and_then(|e| e.get(&attr)).copied().unwrap_or(EMPTY);
+            let ext = self.state.extern_val(body, attr);
             out = self.u(summary, ext);
         }
         let sub = Name::new(&format!("{name}.{attr}"));

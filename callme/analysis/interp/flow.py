@@ -7,6 +7,7 @@ from typing import Final
 
 from ...frontend import pattern_names
 from ...model import EMPTY, Site, Vals
+from ..staging import LocalEnv
 from ..state import Env, join_envs
 from .base import End, LoopFrame
 from .patterns import PatternLayer
@@ -105,13 +106,13 @@ class FlowLayer(PatternLayer):
             return self.generic_stmt(s)
         loop = self.loops[-1] if self.loops else None
         marks = (len(loop.breaks), len(loop.continues)) if loop else (0, 0)
-        fin = dict(self.env) if s.finalbody else None
+        fin = LocalEnv(self.env) if s.finalbody else None
         if fin is not None:
             self.tries.append(fin)
-        caught = dict(self.env)
-        self.tries.append(caught)
+        caught_acc = LocalEnv(self.env)
+        self.tries.append(caught_acc)
         self.block(s.body)
-        self.tries.pop()
+        caught = self.tries.pop().finish()
         ends: list[End] = []
         body_live = self.live
         env, ok = self._path(self.env, s.orelse)  # else: only after the body completes
@@ -123,9 +124,9 @@ class FlowLayer(PatternLayer):
         if fin is None:
             self._meet(ends)
             return
-        self.tries.pop()
+        fin_env = self.tries.pop().finish()
         normal = [e for e, ok in ends if ok]
-        self.env, self.live = join_envs([*normal, fin]), True
+        self.env, self.live = join_envs([*normal, fin_env]), True
         self.block(s.finalbody)
         if loop is not None and self.live:  # a break / continue in the try ran this finally first
             if len(loop.breaks) > marks[0]:
@@ -194,12 +195,11 @@ class FlowLayer(PatternLayer):
             exits.append((v, site))
             if it.optional_vars is not None:
                 self.assign(it.optional_vars, entered if found else v)
-        suppressed = dict(self.env) if self.flow else None  # every state of the body
-        if suppressed is not None:
-            self.tries.append(suppressed)
+        suppressed_acc = LocalEnv(self.env) if self.flow else None  # every state of the body
+        if suppressed_acc is not None:
+            self.tries.append(suppressed_acc)
         self.block(s.body)
-        if suppressed is not None:
-            self.tries.pop()
+        suppressed = self.tries.pop().finish() if suppressed_acc is not None else None
         for v, site in reversed(exits):
             self.invoke_dunder(v, exit_name, [EMPTY, EMPTY, EMPTY], site)
         if suppressed is not None:  # __exit__ may swallow an exception from anywhere in the body

@@ -5,8 +5,8 @@ import ast
 from typing import Final
 
 from ...frontend import def_annotations
-from ...model import EMPTY, Builtin, ClassId, ClassObj, Site, Vals, token_label
-from ...stubs import CONTAINER_BASES
+from ...model import EMPTY, Builtin, ClassId, ClassObj, Site, ValAcc, Vals, join_vals, token_label
+from ...stubs import CONTAINER_BASES, union
 from .names import inexact_key
 from .statements import StmtLayer
 
@@ -80,26 +80,32 @@ class DefLayer(StmtLayer):
         cid = self.prog.class_by_node[id(s)]
         decs = [self.eval(dec) for dec in s.decorator_list]
         slots: list[list[ClassId | None]] = []  # per base, the classes it may be (`add_bases`)
-        bases_val = EMPTY
+        bases_acc = ValAcc()
         for b in s.bases:
             bv = self.eval(b)
-            bases_val |= bv
+            bases_acc.add(bv)
             slot: list[ClassId | None] = [t.cls for t in sorted(bv, key=token_label)
                                           if isinstance(t, ClassObj)]
             if slot and len(slot) < len(bv):  # it may also be no user class
                 slot.append(None)
             slots.append(slot)
-        meta_vals = EMPTY
+        bases_val = bases_acc.finish()
+        meta_acc = ValAcc()
         extra_kws: dict[str, Vals] = {}
-        extra_kwstar: Vals | None = None
+        extra_kwstar_acc: ValAcc | None = None
         for k in s.keywords:
             kv = self.eval(k.value)
             if k.arg == "metaclass":
-                meta_vals |= kv
+                meta_acc.add(kv)
             elif k.arg is None:
-                extra_kwstar = (extra_kwstar or EMPTY) | kv
+                if extra_kwstar_acc is None:
+                    extra_kwstar_acc = ValAcc()
+                extra_kwstar_acc.add(kv)
             else:
-                extra_kws[k.arg] = extra_kws.get(k.arg, EMPTY) | kv
+                old = extra_kws.get(k.arg)
+                extra_kws[k.arg] = kv if old is None else join_vals(old, kv)
+        meta_vals = meta_acc.finish()
+        extra_kwstar = None if extra_kwstar_acc is None else extra_kwstar_acc.finish()
         if any(slots):
             self.state.add_bases(cid, slots)
         kinds = {CONTAINER_BASES[t.name] for t in bases_val
@@ -112,9 +118,7 @@ class DefLayer(StmtLayer):
         self.class_stack.append((cid, {}))
         self.block(s.body)
         _, ns = self.class_stack.pop()
-        ns_val = EMPTY
-        for v in ns.values():
-            ns_val |= v
+        ns_val = union(ns.values())
 
         cls_obj = ClassObj(cid)
         cls_site = Site(self.info.id, s.lineno, s.col_offset, f"class {s.name}", "class")

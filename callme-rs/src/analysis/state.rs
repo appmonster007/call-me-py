@@ -14,10 +14,12 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 pub use super::deps::{DepKey, Deps};
 use super::mro::{Mro, Slot, compute_mro};
+use super::staging::{EnvAcc, FlatAcc, LocalEnv, PROMOTE_AT, WritesAcc};
 use super::trace::SolveTrace;
 use crate::frontend::NameSet;
 use crate::model::{
-    ClassId, CtxData, EMPTY, Edge, FuncId, NodeId, Site, TokId, Token, Vals, Values, is_widen_kind, keys_box,
+    ClassId, CtxData, EMPTY, Edge, FuncId, NodeId, Site, TokId, Token, ValBuilder, Vals, Values, is_widen_kind,
+    keys_box,
 };
 use crate::name;
 use crate::stubs::defaultdict_hook;
@@ -187,6 +189,26 @@ pub struct State {
     /// memoised `deref` results with the boxes they read and whether they read the hierarchy,
     /// cleared when the heap grows or the container classes change
     deref_cache: FxHashMap<Vals, (Vals, Arc<[TokId]>, bool)>,
+    /// cached widened `func[*]` node per widened function
+    merged_node: Table<FuncId, NodeId>,
+    /// deferred mutable staging for widened `entry` slots
+    entry_acc: EnvAcc<NodeId>,
+    /// deferred mutable staging for `envs`
+    envs_acc: EnvAcc<NodeId>,
+    /// deferred mutable staging for `ret`
+    ret_acc: FlatAcc<NodeId>,
+    /// deferred mutable staging for `defaults`
+    defaults_acc: EnvAcc<TokId>,
+    /// deferred mutable staging for `class_attrs`
+    class_acc: EnvAcc<ClassId>,
+    /// deferred mutable staging for `inst_attrs`
+    inst_acc: EnvAcc<TokId>,
+    /// deferred mutable staging for `heap`
+    heap_acc: FlatAcc<TokId>,
+    /// deferred mutable staging for `extern_`
+    extern_acc: EnvAcc<FuncId>,
+    /// deferred mutable staging for `writes`
+    writes_acc: WritesAcc,
     /// set by any write that grew something
     pub changed: bool,
     /// dependency tracking, while the worklist solver runs
@@ -226,15 +248,56 @@ impl State {
             mro_cache: FxHashMap::default(),
             kinds_cache: FxHashMap::default(),
             deref_cache: FxHashMap::default(),
+            merged_node: Table::default(),
+            entry_acc: EnvAcc::new(0), // widened entries grow across many calls
+            envs_acc: EnvAcc::new(PROMOTE_AT),
+            ret_acc: FlatAcc::new(PROMOTE_AT),
+            defaults_acc: EnvAcc::new(PROMOTE_AT),
+            class_acc: EnvAcc::new(PROMOTE_AT),
+            inst_acc: EnvAcc::new(PROMOTE_AT),
+            heap_acc: FlatAcc::new(PROMOTE_AT),
+            extern_acc: EnvAcc::new(PROMOTE_AT),
+            writes_acc: WritesAcc::new(PROMOTE_AT),
             changed: false,
             deps: None,
             trace: None,
         }
     }
 
+    /// Return True if any staged table holds un-materialized updates.
+    pub fn has_dirty(&self) -> bool {
+        self.entry_acc.is_dirty()
+            || self.envs_acc.is_dirty()
+            || self.ret_acc.is_dirty()
+            || self.defaults_acc.is_dirty()
+            || self.class_acc.is_dirty()
+            || self.inst_acc.is_dirty()
+            || self.heap_acc.is_dirty()
+            || self.extern_acc.is_dirty()
+            || self.writes_acc.is_dirty()
+    }
+
+    /// Materialise every staged mutable set back into the public `State` tables.
+    ///
+    /// ```text
+    /// clear  when True, also drop the staging sets after flushing to release memory
+    /// ```
+    pub fn flush(&mut self, clear: bool) {
+        self.entry_acc.flush_all(&mut self.entry, &mut self.values, clear);
+        self.envs_acc.flush_all(&mut self.envs, &mut self.values, clear);
+        self.ret_acc.flush_all(&mut self.ret, &mut self.values, clear);
+        self.defaults_acc.flush_all(&mut self.defaults, &mut self.values, clear);
+        self.class_acc.flush_all(&mut self.class_attrs, &mut self.values, clear);
+        self.inst_acc.flush_all(&mut self.inst_attrs, &mut self.values, clear);
+        self.heap_acc.flush_all(&mut self.heap, &mut self.values, clear);
+        self.extern_acc.flush_all(&mut self.extern_, &mut self.values, clear);
+        self.writes_acc.flush_all(&mut self.writes, &mut self.values, clear);
+    }
+
     /// Return an independent copy that also starts with no pending decorator sites and no trace.
     pub fn copy(&self) -> State {
         let mut s = self.clone();
+        s.flush(true);
         s.pending_decos.clear();
         s.trace = None;
         s
@@ -276,10 +339,13 @@ impl State {
                 true
             }
             Some(old) => {
-                if values.subset(vals, old) {
+                if vals == old || vals == EMPTY {
+                    return false;
+                }
+                let new = values.union(old, vals);
+                if new == old {
                     false
                 } else {
-                    let new = values.union(old, vals);
                     env.insert(name, new);
                     true
                 }
@@ -294,8 +360,7 @@ impl State {
     ///       sets it, so it hides the attribute of the same name on the bases
     /// ```
     pub fn add_class_attr(&mut self, cls: ClassId, name: Name, vals: Vals, must: bool) {
-        let env = self.class_attrs.entry(cls);
-        let mut grown = State::join_into(&mut self.values, env, name, vals);
+        let mut grown = self.class_acc.join(&mut self.class_attrs, &mut self.values, cls, name, vals, true);
         if must && self.class_must.entry(cls).insert(name) {
             grown = true;
         }
@@ -306,8 +371,7 @@ impl State {
 
     /// Join `vals` into attribute `name` of instance token `inst`, setting `changed` if it grew.
     pub fn add_inst_attr(&mut self, inst: TokId, name: Name, vals: Vals) {
-        let env = self.inst_attrs.entry(inst);
-        if State::join_into(&mut self.values, env, name, vals) {
+        if self.inst_acc.join(&mut self.inst_attrs, &mut self.values, inst, name, vals, true) {
             self.grew(DepKey::Inst(inst));
         }
     }
@@ -318,31 +382,41 @@ impl State {
     /// leave the parameter open bind them (`Interp::bind_args`). Closures whose parent was
     /// widened away share one token, so their defaults are joined.
     pub fn add_defaults(&mut self, tok: TokId, env: &Env) {
-        let own = self.defaults.entry(tok);
+        self.defaults.entry(tok);
         let mut grown = false;
         for (&name, &vals) in env {
-            grown |= State::join_into(&mut self.values, own, name, vals);
+            grown |= self.defaults_acc.join(&mut self.defaults, &mut self.values, tok, name, vals, false);
         }
         if grown {
             self.grew(DepKey::Defaults(tok));
         }
     }
 
+    /// Materialise and return the default values of closure token `tok`.
+    pub fn defaults_of(&mut self, tok: TokId) -> Option<&Env> {
+        self.defaults_acc.flush_key(&mut self.defaults, &mut self.values, tok);
+        self.defaults.get(tok)
+    }
+
     /// Return what has been stored into attribute `name` of instance token `inst` itself.
     pub fn inst_attr(&mut self, inst: TokId, name: Name) -> Vals {
         self.read(DepKey::Inst(inst));
+        self.inst_acc.flush_name(&mut self.inst_attrs, &mut self.values, inst, name);
         self.inst_attrs.get(inst).and_then(|e| e.get(&name)).copied().unwrap_or(EMPTY)
     }
 
     /// Join `vals` into what is stored in container token `b`, setting `changed` if it grew.
     pub fn add_heap(&mut self, b: TokId, vals: Vals) {
-        let old = self.heap.get(b).copied().unwrap_or(EMPTY);
-        if !self.values.subset(vals, old) {
-            let new = self.values.union(old, vals);
-            self.heap.insert(b, new);
+        if self.heap_acc.join(&mut self.heap, &mut self.values, b, vals) {
             self.deref_cache.clear();
             self.grew(DepKey::Heap(b));
         }
+    }
+
+    /// Return what is stored in container token `b`, materialising any staged updates.
+    #[inline]
+    pub fn heap_val(&mut self, b: TokId) -> Vals {
+        self.heap_acc.get(&mut self.heap, &mut self.values, b)
     }
 
     /// Join `vals` into the writes to variable `name` of `func` made from other scopes.
@@ -350,13 +424,22 @@ impl State {
     /// These are `global` and `nonlocal` writes, and attribute writes to a module object,
     /// which `func`, a module body, then holds as a global.
     pub fn add_extern(&mut self, func: FuncId, name: Name, vals: Vals) {
-        let env = self.extern_.entry(func); // created even when nothing grows, as in Python
-        let old = env.get(&name).copied().unwrap_or(EMPTY);
-        if !self.values.subset(vals, old) {
-            let new = self.values.union(old, vals);
-            env.insert(name, new);
+        self.extern_.entry(func); // created even when nothing grows, as in Python
+        if self.extern_acc.join(&mut self.extern_, &mut self.values, func, name, vals, false) {
             self.grew(DepKey::Extern(func));
         }
+    }
+
+    /// Materialise and return the cross-scope writes targeting `func`.
+    pub fn extern_of(&mut self, func: FuncId) -> Option<&Env> {
+        self.extern_acc.flush_key(&mut self.extern_, &mut self.values, func);
+        self.extern_.get(func)
+    }
+
+    /// Materialise and return the cross-scope writes targeting `(func, name)`.
+    pub fn extern_val(&mut self, func: FuncId, name: Name) -> Vals {
+        self.extern_acc.flush_name(&mut self.extern_, &mut self.values, func, name);
+        self.extern_.get(func).and_then(|e| e.get(&name)).copied().unwrap_or(EMPTY)
     }
 
     /// Join `vals` into the side-effect writes of `node` to `(func, name)`.
@@ -364,15 +447,65 @@ impl State {
     /// Records `global`, `nonlocal` and module-attribute writes performed directly by `node`
     /// or transitively by its callees, so callers in flow mode can apply them at call sites.
     pub fn add_write(&mut self, node: NodeId, func: FuncId, name: Name, vals: Vals) {
-        if vals == EMPTY {
-            return;
-        }
-        let old = self.writes.get(node).and_then(|w| w.get(&func)).and_then(|e| e.get(&name)).copied().unwrap_or(EMPTY);
-        if !self.values.subset(vals, old) {
-            let new = self.values.union(old, vals);
-            self.writes.entry(node).entry(func).or_default().insert(name, new);
+        if self.writes_acc.join(&mut self.writes, &mut self.values, node, func, name, vals) {
             self.grew(DepKey::Writes(node));
         }
+    }
+
+    /// Materialise and return the side-effect writes recorded for `node`.
+    pub fn writes_of(&mut self, node: NodeId) -> Option<&Writes> {
+        self.writes_acc.flush_node(&mut self.writes, &mut self.values, node);
+        self.writes.get(node)
+    }
+
+    /// Materialise and return the widened entry environment of `node`.
+    pub fn entry_of(&mut self, node: NodeId) -> Option<&Env> {
+        self.entry_acc.flush_key(&mut self.entry, &mut self.values, node);
+        self.entry.get(node)
+    }
+
+    /// Materialise and return the summary environment of `node`.
+    pub fn env_of(&mut self, node: NodeId) -> Option<&Env> {
+        self.envs_acc.flush_key(&mut self.envs, &mut self.values, node);
+        self.envs.get(node)
+    }
+
+    /// Materialise and return local `name` from `node`'s summary.
+    pub fn env_val(&mut self, node: NodeId, name: Name) -> Vals {
+        self.envs_acc.flush_name(&mut self.envs, &mut self.values, node, name);
+        self.envs.get(node).and_then(|e| e.get(&name)).copied().unwrap_or(EMPTY)
+    }
+
+    /// Join `vals` into `envs[node][name]`; return True if it grew.
+    pub fn join_env_key(&mut self, node: NodeId, name: Name, vals: Vals) -> bool {
+        self.envs_acc.join(&mut self.envs, &mut self.values, node, name, vals, false)
+    }
+
+    /// Join every binding of `env` into `envs[node]`; return True if anything grew.
+    pub fn join_env(&mut self, node: NodeId, env: &Env) -> bool {
+        let mut grown = false;
+        for (&k, &v) in env {
+            grown |= self.envs_acc.join(&mut self.envs, &mut self.values, node, k, v, false);
+        }
+        grown
+    }
+
+    /// Materialise and return the return value of `node`.
+    #[inline]
+    pub fn ret_of(&mut self, node: NodeId) -> Vals {
+        self.ret_acc.get(&mut self.ret, &mut self.values, node)
+    }
+
+    /// Join `ret` into `ret[node]`; return True if it grew.
+    pub fn join_ret(&mut self, node: NodeId, ret: Vals) -> bool {
+        self.ret_acc.join(&mut self.ret, &mut self.values, node, ret)
+    }
+
+    /// Materialise and return the attributes defined on class `cls` itself.
+    pub fn class_attr_items(&mut self, cls: ClassId) -> Vec<(Name, Vals)> {
+        self.read(DepKey::Class(cls));
+        self.class_acc.flush_key(&mut self.class_attrs, &mut self.values, cls);
+        self.class_attrs.get(cls).map(|e| e.iter().map(|(&n, &v)| (n, v)).collect()).unwrap_or_default()
     }
 
     /// Return `vals` plus everything stored into the containers it holds, transitively.
@@ -418,27 +551,44 @@ impl State {
             return vals;
         }
         let mut seen: Vec<TokId> = Vec::new();
-        let mut out = if has_widen {
+        let mut seen_set: Option<FxHashSet<TokId>> = None;
+        let mut out = ValBuilder::new();
+        let base = if has_widen {
             self.values.filter(vals, |v, t| !matches!(v.get(t), Token::Box { kind, .. } if is_widen_kind(kind)))
         } else {
             vals
         };
+        out.push(base);
         if !backing.is_empty() {
             let extra = self.values.of(backing);
-            out = self.values.union(out, extra);
+            out.push(extra);
         }
         while let Some(b) = todo.pop() {
-            if seen.contains(&b) {
+            let already = match seen_set.as_ref() {
+                Some(s) => s.contains(&b),
+                None => seen.contains(&b),
+            };
+            if already {
                 continue;
             }
             seen.push(b);
-            let Some(&stored) = self.heap.get(b) else {
+            if let Some(s) = seen_set.as_mut() {
+                s.insert(b);
+            } else if seen.len() == 16 {
+                seen_set = Some(seen.iter().copied().collect());
+            }
+            let stored = self.heap_val(b);
+            if stored == EMPTY {
                 continue;
-            };
+            }
             let mut stored_has_widen = false;
             for &t in self.values.slice(stored) {
                 if let Token::Box { kind, .. } = *self.values.get(t) {
-                    if !seen.contains(&t) {
+                    let is_seen = match seen_set.as_ref() {
+                        Some(s) => s.contains(&t),
+                        None => seen.contains(&t),
+                    };
+                    if !is_seen {
                         todo.push(t);
                     }
                     if is_widen_kind(&kind) {
@@ -451,8 +601,9 @@ impl State {
             } else {
                 stored
             };
-            out = self.values.union(out, add);
+            out.push(add);
         }
+        let out = out.finish(&mut self.values);
         for &b in &seen {
             self.read(DepKey::Heap(b));
         }
@@ -471,7 +622,7 @@ impl State {
     /// element of the list, and iterating the list yields the dict itself. Each keys box looked
     /// at is recorded as read.
     pub fn dict_keys(&mut self, vals: Vals) -> Vals {
-        let mut out = EMPTY;
+        let mut out = ValBuilder::new();
         let subclasses = !self.builtin_bases.is_empty() || self.deps.is_some();
         let dict = name!("dict");
         for i in 0..self.values.slice(vals).len() {
@@ -488,11 +639,12 @@ impl State {
             };
             let kb = self.values.tok(keys_box(alloc));
             self.read(DepKey::Heap(kb));
-            if let Some(&keys) = self.heap.get(kb) {
-                out = self.values.union(out, keys);
+            let keys = self.heap_val(kb);
+            if keys != EMPTY {
+                out.push(keys);
             }
         }
-        out
+        out.finish(&mut self.values)
     }
 
     /// Return what iterating `vals` may yield: `deref(vals)` and its dicts' keys, dereferenced.
@@ -534,10 +686,7 @@ impl State {
                 && kind == dict
             {
                 let kb = self.values.tok(keys_box(alloc));
-                let old = self.heap.get(kb).copied().unwrap_or(EMPTY);
-                if !self.values.subset(keys, old) {
-                    let new = self.values.union(old, keys);
-                    self.heap.insert(kb, new);
+                if self.heap_acc.join(&mut self.heap, &mut self.values, kb, keys) {
                     self.grew(DepKey::Heap(kb));
                 }
             }
@@ -727,14 +876,14 @@ impl State {
             && let Some(order) = self.mro_cache[&cls].single()
         {
             // the common case, without cloning the cached orders
-            let mut out: Option<Vals> = None;
+            let mut out = ValBuilder::new();
             let mut end = order.len();
             for (i, &c) in order.iter().enumerate() {
-                if let Some(&v) = self.class_attrs.get(c).and_then(|attrs| attrs.get(&name)) {
-                    out = Some(match out {
-                        None => v,
-                        Some(o) => self.values.union(o, v),
-                    });
+                if self.class_attrs.get(c).is_some_and(|attrs| attrs.contains_key(&name)) {
+                    self.class_acc.flush_name(&mut self.class_attrs, &mut self.values, c, name);
+                    if let Some(&v) = self.class_attrs.get(c).and_then(|attrs| attrs.get(&name)) {
+                        out.push(v);
+                    }
                     if self.class_must.get(c).is_some_and(|m| m.contains(&name)) {
                         end = i + 1;
                         break;
@@ -747,10 +896,10 @@ impl State {
                     self.read(DepKey::Class(c));
                 }
             }
-            return out.unwrap_or(EMPTY);
+            return out.finish(&mut self.values);
         }
         let m = self.mro_cache[&cls].clone();
-        let mut out = EMPTY;
+        let mut out = ValBuilder::new();
         for order in &m.orders {
             let found = match after {
                 None => self.lookup_in(order, name, m.exact),
@@ -765,9 +914,9 @@ impl State {
                     }
                 }
             };
-            out = self.values.union(out, found);
+            out.push(found);
         }
-        out
+        out.finish(&mut self.values)
     }
 
     /// Return the values of `name` on the classes of `order`, up to one that surely binds it.
@@ -776,14 +925,14 @@ impl State {
     /// hide  stop at a class that binds `name` on every path; false joins every class
     /// ```
     fn lookup_in(&mut self, order: &[ClassId], name: Name, hide: bool) -> Vals {
-        let mut out: Option<Vals> = None;
+        let mut out = ValBuilder::new();
         let mut end = order.len();
         for (i, &c) in order.iter().enumerate() {
-            if let Some(&v) = self.class_attrs.get(c).and_then(|attrs| attrs.get(&name)) {
-                out = Some(match out {
-                    None => v,
-                    Some(o) => self.values.union(o, v),
-                });
+            if self.class_attrs.get(c).is_some_and(|attrs| attrs.contains_key(&name)) {
+                self.class_acc.flush_name(&mut self.class_attrs, &mut self.values, c, name);
+                if let Some(&v) = self.class_attrs.get(c).and_then(|attrs| attrs.get(&name)) {
+                    out.push(v);
+                }
                 if hide && self.class_must.get(c).is_some_and(|m| m.contains(&name)) {
                     end = i + 1;
                     break;
@@ -796,7 +945,7 @@ impl State {
                 self.read(DepKey::Class(c));
             }
         }
-        out.unwrap_or(EMPTY)
+        out.finish(&mut self.values)
     }
 
     /// Return True if every lookup of `name` on `cls` finds it on a class.
@@ -879,25 +1028,42 @@ impl State {
     /// every new context is widened: the call goes to the single `func[*]` node, whose context is
     /// merged, and `params` are joined into its entry state in `entry`.
     pub fn resolve(&mut self, func: FuncId, params: &[(Name, Vals)], parent: Option<NodeId>) -> NodeId {
-        let node = self.node_of(func, params, parent, false);
-        let group_len = match self.by_func.get(func) {
-            Some(g) if g.contains(&node) => return node,
-            Some(g) => g.len(),
-            None => 0,
+        let group_len = if let Some(g) = self.by_func.get(func) {
+            if g.len() >= self.max_ctx {
+                if let Some(existing) = self.values.find_node(func, params, parent, false)
+                    && g.contains(&existing)
+                {
+                    return existing;
+                }
+                g.len()
+            } else {
+                g.len()
+            }
+        } else {
+            0
         };
         if group_len < self.max_ctx {
+            let node = self.node_of(func, params, parent, false);
+            if self.by_func.get(func).is_some_and(|g| g.contains(&node)) {
+                return node;
+            }
             self.register(node);
             return node;
         }
-        let merged = self.node_of(func, &[], None, true); // too many contexts: widen
-        self.register(merged);
-        let mut new = self.entry.get(merged).cloned().unwrap_or_default();
+        let merged = match self.merged_node.get(func).copied() {
+            Some(m) => m,
+            None => {
+                let m = self.node_of(func, &[], None, true); // too many contexts: widen
+                self.merged_node.insert(func, m);
+                self.register(m);
+                m
+            }
+        };
         let mut grew = false;
         for &(name, toks) in params {
-            grew |= State::join_into(&mut self.values, &mut new, name, toks);
+            grew |= self.entry_acc.join(&mut self.entry, &mut self.values, merged, name, toks, false);
         }
         if grew {
-            self.entry.insert(merged, new);
             self.grew(DepKey::Entry(merged));
         }
         merged
@@ -910,9 +1076,12 @@ impl State {
         let Some(group) = self.by_func.get(func) else {
             return EMPTY;
         };
-        let vs: Vec<Vals> =
-            group.iter().filter_map(|n| self.envs.get(*n).and_then(|e| e.get(&name)).copied()).collect();
-        self.values.union_all(vs)
+        let nodes: Vec<NodeId> = group.clone();
+        let mut out = ValBuilder::new();
+        for n in nodes {
+            out.push(self.env_val(n, name));
+        }
+        out.finish(&mut self.values)
     }
 
     /// Return the context data of node `n`.
@@ -923,13 +1092,17 @@ impl State {
 
 /// Return the pointwise union of environments, the join where control-flow paths meet.
 pub fn join_envs<'e>(values: &mut Values, envs: impl IntoIterator<Item = &'e Env>) -> Env {
-    let mut out = Env::default();
+    let mut acc = LocalEnv::default();
     for env in envs {
         for (&k, &v) in env {
-            State::join_into(values, &mut out, k, v);
+            if v == EMPTY {
+                acc.env.entry(k).or_insert(EMPTY);
+            } else {
+                acc.join(values, k, v);
+            }
         }
     }
-    out
+    acc.finish(values)
 }
 
 /// Return the closure token for `func` defined while `node` was running.

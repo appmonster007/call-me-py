@@ -4,7 +4,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable, Iterable
 
-from ...model import EMPTY, Alloc, ClassObj, Instance, Property, Vals
+from ...model import EMPTY, Alloc, ClassObj, Instance, Property, ValAcc
 from .names import INEXACT, inexact_key
 from .operators import OperatorLayer
 
@@ -15,7 +15,6 @@ class StmtLayer(OperatorLayer):
     """
 
     # fields of BaseLayer that this layer assigns
-    ret: Vals
     live: bool
     _weak_depth: int
 
@@ -125,18 +124,18 @@ class StmtLayer(OperatorLayer):
                     for obj in self.eval(t.value):
                         if isinstance(obj, Instance):
                             cls_vals = self.state.lookup_class_attr(obj.cls, t.attr)
-                            fdels = EMPTY
+                            fdels = ValAcc()
                             for tok in cls_vals:
                                 if isinstance(tok, Property) and tok.fdel:
-                                    fdels |= tok.fdel
+                                    fdels.add(tok.fdel)
                                 elif isinstance(tok, Instance):
                                     del_fn = self.state.lookup_class_attr(tok.cls, "__delete__")
                                     if del_fn:
                                         bound = self.bind_all(del_fn, tok.cls, tok)
                                         self.apply(bound, [frozenset([obj])], None, {}, None, site)
-                            fdels = self.state.deref(fdels)
-                            if fdels:
-                                self.apply(fdels, [frozenset([obj])], None, {}, None, site)
+                            fdels_val = self.state.deref(fdels.finish())
+                            if fdels_val:
+                                self.apply(fdels_val, [frozenset([obj])], None, {}, None, site)
                 finally:
                     self._weak_depth -= 1
             elif isinstance(t, ast.Subscript):
@@ -151,7 +150,7 @@ class StmtLayer(OperatorLayer):
 
     def s_Return(self, s: ast.Return) -> None:
         """Join the returned value into the node's return value and end the current path."""
-        self.ret |= self.eval(s.value)
+        self.add_ret(self.eval(s.value))
         if self.flow:
             self.live = False
 
@@ -166,6 +165,6 @@ class StmtLayer(OperatorLayer):
                 self.env[inexact_key(name)] = INEXACT
         node = self.info.node
         if self.info.kind == "lambda" and isinstance(node, ast.Lambda):
-            self.ret = self.eval(node.body)
+            self.add_ret(self.eval(node.body))
         else:
             self.block(self.info.body)

@@ -62,7 +62,7 @@ not be initialised yet. Each package's `__init__` re-exports its public names.
 | Module | Holds |
 |---|---|
 | `ids.py` | `module_name`, `FuncId`, `ClassId`, `Site` |
-| `values.py` | the 11 token classes, `Alloc`, `Token`, `token_label`, `Vals`, `EMPTY`, `ParamState`, `Ctx`, `Node` (a closure holds its defining node and a context holds tokens, so they share a module) |
+| `values.py` | the 11 token classes, `Alloc`, `Token`, `token_label`, `Vals`, `EMPTY`, `ParamState`, `join_vals`, `ValAcc`, `Ctx`, `Node` (a closure holds its defining node and a context holds tokens, so they share a module) |
 | `graphs.py` | `Edge`, CFG kind constants, `CFGNode`, `CFGEdge`, `CFG`, `IEdge` |
 
 **`frontend/`**: loading modules, ids, scopes, signatures, CFGs.
@@ -91,6 +91,7 @@ the fixpoint.
 | Module | Holds |
 |---|---|
 | `state.py` | `State`, `Env`, `Writes`, `join_envs`, `mk_closure`, `MAX_DEPTH` |
+| `staging.py` | `FlatAcc`, `EnvAcc`, `WritesAcc`, `LocalEnv`: deferred mutable staging for monotonically growing `State` and interpreter tables |
 | `mro.py` | `compute_mro`: the C3 MROs of a class whose base expressions may each be one of several classes, `Mro`, `MAX_ORDERS` |
 | `interp/` | `Interp`, `analyze`, and the layers below |
 | `pipeline.py` | generic multi-pass fixpoint driver: `Pass`, `PassState`, `Facts`, `run_passes` |

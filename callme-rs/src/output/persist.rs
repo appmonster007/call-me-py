@@ -196,6 +196,9 @@ fn site_key(s: &Json) -> SiteKey {
 ///
 /// prog  the program, which names the functions and classes by uid
 pub fn state_to_json(state: &State, prog: &Program) -> Json {
+    if state.has_dirty() {
+        return state_to_json(&state.copy(), prog);
+    }
     let mut enc = Encoder { state, prog, rows: Vec::new(), ids: FxHashMap::default() };
     let order: Vec<Json> = state.order.iter().map(|&n| enc.node(n).into()).collect();
     let envs: Vec<Json> = state.envs.iter().map(|(n, e)| Json::List(vec![enc.node(n).into(), enc.env(e)])).collect();

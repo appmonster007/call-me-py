@@ -2,7 +2,7 @@
 //! lambdas, calls, literals and containers, conditional and boolean expressions, `await`,
 //! `yield` and comprehensions live here.
 
-use crate::model::{EMPTY, FuncId, SiteKind, TokId, Vals};
+use crate::model::{EMPTY, FuncId, SiteKind, TokId, ValBuilder, Vals};
 use crate::name;
 use crate::stubs::{Kws, MUTATOR_KINDS, boxes_of, holds_box};
 use crate::syntax::Name;
@@ -34,20 +34,20 @@ impl<'a> Interp<'a> {
                 })
             }
             Expr::BoolOp(x) => {
-                let mut out = match x.values.first() {
-                    Some(v) => self.eval(v),
-                    None => EMPTY,
-                };
+                let mut out = ValBuilder::new();
+                if let Some(first) = x.values.first() {
+                    let v = self.eval(first);
+                    out.push(v);
+                }
                 if x.values.len() > 1 {
-                    out = self.weakly(|it| {
+                    self.weakly(|it| {
                         for v in &x.values[1..] {
                             let r = it.eval(v);
-                            out = it.u(out, r);
+                            out.push(r);
                         }
-                        out
                     });
                 }
-                out
+                out.finish(&mut self.state.values)
             }
             Expr::NamedExpr(x) => {
                 // the binding is weak, since it may sit in a branch
@@ -71,27 +71,29 @@ impl<'a> Interp<'a> {
             Expr::Dict(d) => {
                 // the keys, and those of **other, become the box's keys
                 let bx = self.new_box(name!("dict"), e);
-                let mut out = bx;
-                let mut keys = EMPTY;
+                let mut out = ValBuilder::new();
+                out.push(bx);
+                let mut keys = ValBuilder::new();
                 for (k, v) in d.keys.iter().zip(&d.values) {
                     let r = match k {
                         None => {
                             // {**other}
                             let x = self.eval(v);
                             let ks = self.state.dict_keys(x);
-                            keys = self.u(keys, ks);
+                            keys.push(ks);
                             self.state.deref(x)
                         }
                         Some(k) => {
                             let ks = self.eval(k);
-                            keys = self.u(keys, ks);
+                            keys.push(ks);
                             self.eval(v)
                         }
                     };
-                    out = self.u(out, r);
+                    out.push(r);
                 }
+                let keys = keys.finish(&mut self.state.values);
                 self.state.add_dict_keys(bx, keys);
-                out
+                out.finish(&mut self.state.values)
             }
             Expr::Starred(s) => {
                 // [*xs]: the elements of xs
@@ -109,13 +111,13 @@ impl<'a> Interp<'a> {
                     Some(x) => self.eval(x),
                     None => EMPTY,
                 };
-                self.ret = self.u(self.ret, v);
+                self.ret.push(v);
                 EMPTY
             }
             Expr::YieldFrom(y) => {
                 let v = self.eval(&y.value);
                 let d = self.state.elements(v);
-                self.ret = self.u(self.ret, d);
+                self.ret.push(d);
                 EMPTY
             }
             Expr::GeneratorExp(c) => self.e_comp_elements(c.pos, &c.generators, &c.elt),
@@ -223,17 +225,17 @@ impl<'a> Interp<'a> {
             }
         };
         let mut pos: Vec<Vals> = Vec::new();
-        let mut star: Option<Vals> = None; // None = no */** at the call
+        let mut star_acc: Option<ValBuilder> = None; // None = no `*` at the call
         let mut kws = Kws::default();
-        let mut kwstar: Option<Vals> = None;
+        let mut kwstar_acc: Option<ValBuilder> = None; // None = no `**` at the call
         for a in &c.args {
             if let Expr::Starred(s) = a {
                 let v = self.eval(&s.value);
                 let d = self.state.elements(v);
-                star = Some(self.u(star.unwrap_or(EMPTY), d));
-            } else if let Some(prev) = star {
+                star_acc.get_or_insert_with(ValBuilder::new).push(d);
+            } else if let Some(acc) = star_acc.as_mut() {
                 let v = self.eval(a);
-                star = Some(self.u(prev, v));
+                acc.push(v);
             } else {
                 let v = self.eval(a);
                 pos.push(v);
@@ -244,13 +246,15 @@ impl<'a> Interp<'a> {
             match k.arg {
                 None => {
                     let d = self.state.deref(v);
-                    kwstar = Some(self.u(kwstar.unwrap_or(EMPTY), d));
+                    kwstar_acc.get_or_insert_with(ValBuilder::new).push(d);
                 }
                 Some(name) => {
                     State::join_into(&mut self.state.values, &mut kws, name, v);
                 }
             }
         }
+        let star = star_acc.map(|b| b.finish(&mut self.state.values));
+        let kwstar = kwstar_acc.map(|b| b.finish(&mut self.state.values));
         let site = self.site(e, SiteKind::Call);
         let mut out = self.apply_exact(callee, &pos, star, &kws, kwstar, site, exact);
         if let (Some(mut recv), Expr::Attribute(a)) = (recv, &*c.func) {
@@ -312,10 +316,12 @@ impl<'a> Interp<'a> {
             "update" | "symmetric_difference_update" => {
                 let a = self.u(p(0), star);
                 let src = self.u(a, kwstar.unwrap_or(EMPTY));
-                let mut added = self.state.deref(src);
+                let mut added_b = ValBuilder::new();
+                added_b.push(self.state.deref(src));
                 for &v in kws.values() {
-                    added = self.u(added, v);
+                    added_b.push(v);
                 }
+                let added = added_b.finish(&mut self.state.values);
                 let keys = self.state.dict_keys(src);
                 let all = self.u(added, keys);
                 self.state.add_dict_keys(recv, all);
@@ -335,12 +341,12 @@ impl<'a> Interp<'a> {
 
     /// Return the union of the values of the expressions in `elts`.
     fn union_of(&mut self, elts: &[Expr]) -> Vals {
-        let mut out = EMPTY;
+        let mut out = ValBuilder::new();
         for x in elts {
             let v = self.eval(x);
-            out = self.u(out, v);
+            out.push(v);
         }
-        out
+        out.finish(&mut self.state.values)
     }
 
     /// Drop the variables of a finished comprehension from `env`, as they have their own scope.
@@ -368,7 +374,7 @@ impl<'a> Interp<'a> {
         let frame: &'a [(Name, Name)] = &self.info.comps[&pos];
         self.comp_stack.push(frame);
         let out = if self.flow {
-            let mut out = EMPTY;
+            let mut out = ValBuilder::new();
             let mut head = self.env.clone();
             loop {
                 self.env = head.clone();
@@ -386,7 +392,7 @@ impl<'a> Interp<'a> {
                     }
                     body(it)
                 });
-                out = self.u(out, r);
+                out.push(r);
                 self.end_comp(frame);
                 let grown = join_envs(&mut self.state.values, [&head, &self.env]);
                 if grown == head {
@@ -395,7 +401,7 @@ impl<'a> Interp<'a> {
                 head = grown;
             }
             self.env = head;
-            out
+            out.finish(&mut self.state.values)
         } else {
             self.assign(&gens[0].target, first_elems);
             for c in &gens[0].ifs {

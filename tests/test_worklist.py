@@ -179,3 +179,113 @@ def test_cli_solver_option(tmp_path: Path) -> None:
     assert cli([entry, "-o", str(a)]) == 0
     assert cli([entry, "--solver", "worklist", "-o", str(b)]) == 0
     assert _canonical(a.read_text()) == _canonical(b.read_text())
+
+
+def test_staged_growth_matches_rounds_and_flushes() -> None:
+    """Widened entries, promoted heap/attrs/extern/writes, and local accumulators stay exact."""
+    n = 20
+    lines = [
+        "def pipe(*fns):",
+        "    for fn in fns:",
+        "        fn()",
+        "class BoxObj: pass",
+        "obj = BoxObj()",
+        "reg_list = []",
+        "reg_dict = {}",
+        "G = None",
+    ]
+    for i in range(n):
+        lines.append(f"def f{i}(): return f{i}")
+        lines.append(f"def w{i}():\n    global G\n    G = f{i}")
+    lines.append("def multi_ret(k):")
+    for i in range(n):
+        lines.append(f"    if k == {i}: return f{i}")
+    lines.append("def run():")
+    lines.append("    try:")
+    lines.append("        x = None")
+    for i in range(n):
+        lines.append(f"        x = f{i}")
+        lines.append(f"        reg_list.append(f{i})")
+        lines.append(f"        reg_dict[f{i}] = f{i}")
+        lines.append(f"        obj.cb = f{i}")
+        lines.append(f"        BoxObj.cb = f{i}")
+        lines.append(f"        w{i}()")
+        lines.append(f"        pipe(f{i}, lambda: f{i}())")
+    lines.append("    except Exception:")
+    lines.append("        x()")
+    lines.append("    G()")
+    lines.append("    obj.cb()")
+    lines.append("    BoxObj.cb()")
+    lines.append("    for fn in reg_list: fn()")
+    lines.append("    for k in reg_dict: k()")
+    lines.append("    reg_dict[0]()")
+    lines.append("    multi_ret(0)()")
+    lines.append("big_dict = {" + ", ".join(f"'k{i}': f{i}" for i in range(n)) + "}")
+    lines.append("big_dict['k0']()")
+    lines.append("run()")
+    prog = build_program("\n".join(lines) + "\n", "staged.py")
+    for flow in (True, False):
+        wl = solve(prog, max_contexts=2, flow_sensitive=flow, solver="worklist")
+        rd = solve(prog, max_contexts=2, flow_sensitive=flow, solver="rounds")
+        assert not step(prog, wl.copy()).changed
+        assert {
+            (e.caller.func.name, e.callee.func.name) for e in wl.edges
+        } == {
+            (e.caller.func.name, e.callee.func.name) for e in rd.edges
+        }
+        # Every f0..f{n-1} is reached via pipe, reg_list, reg_dict, obj.cb, BoxObj.cb, G, x, multi_ret
+        callees = {e.callee.func.name for e in wl.edges}
+        for i in range(n):
+            assert f"f{i}" in callees
+
+
+def test_unflushed_staged_state_flushes_on_copy_compare_and_persist() -> None:
+    """Direct State writes past promotion flush transparently on copy, same_result and persist."""
+    from callme.model import Alloc, Box, Builtin, Instance
+    from callme.output import state_from_dict, state_to_dict
+
+    prog = build_program("class C: pass\ndef f(x): pass\n", "t.py")
+    fid = next(fid for fid in prog.funcs if fid.name == "f")
+    cid = next(iter(prog.classes))
+    box = Box("list", Alloc(prog.module, 1, 0))
+    inst = Instance(cid, Alloc(prog.module, 1, 0))
+    mod_node = next(iter(solve(prog).order))
+
+    s1 = State(max_ctx=1, program=prog.fingerprint)
+    s2 = State(max_ctx=1, program=prog.fingerprint)
+    for i in range(15):
+        tok = frozenset([Builtin(f"<t{i}>")])
+        s1.resolve(fid, (("x", tok),), None)
+        s1.add_heap(box, tok)
+        s1.add_inst_attr(inst, "a", tok)
+        s1.add_class_attr(cid, "a", tok)
+        s1.add_extern(prog.module, "g", tok)
+        s1.add_write(mod_node, prog.module, "g", tok)
+    for i in reversed(range(15)):
+        tok = frozenset([Builtin(f"<t{i}>")])
+        s2.resolve(fid, (("x", tok),), None)
+        s2.add_heap(box, tok)
+        s2.add_inst_attr(inst, "a", tok)
+        s2.add_class_attr(cid, "a", tok)
+        s2.add_extern(prog.module, "g", tok)
+        s2.add_write(mod_node, prog.module, "g", tok)
+
+    # Check copy, same_result and persist before any explicit flush
+    c1 = s1.copy()
+    assert len(c1.heap[box]) == 15
+    assert len(c1.inst_attrs[inst]["a"]) == 15
+    assert len(c1.class_attrs[cid]["a"]) == 15
+    assert len(c1.extern[prog.module]["g"]) == 15
+    assert len(c1.writes[mod_node][prog.module]["g"]) == 15
+    doc = state_to_dict(s2)
+    loaded = state_from_dict(prog, doc)
+    assert loaded.heap == c1.heap
+    assert loaded.inst_attrs == c1.inst_attrs
+    assert loaded.class_attrs == c1.class_attrs
+    assert loaded.extern == c1.extern
+    assert loaded.writes == c1.writes
+    # Entry on merged node holds all non-first calls (14 tokens)
+    merged = next(n for n in s1.entry if n.ctx.merged)
+    assert len(c1.entry[merged]["x"]) == 14
+    assert c1.same_result(s1)
+    assert loaded.same_result(s2)

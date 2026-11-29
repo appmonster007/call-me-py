@@ -16,6 +16,7 @@ from ..model import (
     Site,
     StaticMethod,
     Token,
+    ValAcc,
     Vals,
     is_widen_box,
 )
@@ -92,13 +93,14 @@ def _missing_value(it: Host, cls: ClassId, name: str, site: Site) -> Vals:
     A `field(default_factory=...)` has its factory called, and a `field(default=...)` gives the
     default. Any other class attribute is the default itself.
     """
-    out = EMPTY
+    out = ValAcc()
     for tok in it.state.lookup_class_attr(cls, name):
         if isinstance(tok, Builtin) and tok.name == "<dataclass_field>":
-            out |= call(it, it.state.deref(tok.bound[0]), [], site) | it.state.deref(tok.bound[1])
+            out.add(call(it, it.state.deref(tok.bound[0]), [], site))
+            out.add(it.state.deref(tok.bound[1]))
         else:
-            out |= frozenset([tok])
-    return out
+            out.add_tok(tok)
+    return out.finish()
 
 
 def _post_init(it: Host, obj: Instance, initvars: list[Vals], site: Site) -> None:
@@ -222,7 +224,7 @@ def _dataclass_replace(it: Host, a: Args, site: Site) -> Vals:
     otherwise the field's current value on `obj`. An `InitVar` gets only its change; when there
     is none, its default applies.
     """
-    out = EMPTY
+    out = ValAcc()
     extra = a.kwstar or EMPTY
     for obj in a.get(0):
         if not (isinstance(obj, Instance) and _is_dataclass(it, obj.cls)):
@@ -235,8 +237,8 @@ def _dataclass_replace(it: Host, a: Args, site: Site) -> Vals:
                 kws[f.name] = a.kws[f.name] | extra
             elif not f.initvar:
                 kws[f.name] = _current(it, obj, f.name) | extra
-        out |= it.instantiate(ClassObj(obj.cls), [], None, kws, None, site)
-    return out
+        out.add(it.instantiate(ClassObj(obj.cls), [], None, kws, None, site))
+    return out.finish()
 
 
 def _current(it: Host, obj: Instance, name: str) -> Vals:
@@ -245,13 +247,13 @@ def _current(it: Host, obj: Instance, name: str) -> Vals:
     A `field(default=...)` stands for its default; a default factory's results are already on
     the instance.
     """
-    out = it.state.inst_attr(obj, name)
+    out = ValAcc(it.state.inst_attr(obj, name))
     for tok in it.state.lookup_class_attr(obj.cls, name):
         if isinstance(tok, Builtin) and tok.name == "<dataclass_field>":
-            out |= it.state.deref(tok.bound[1])
+            out.add(it.state.deref(tok.bound[1]))
         else:
-            out |= frozenset([tok])
-    return out
+            out.add_tok(tok)
+    return out.finish()
 
 
 def _field_values(it: Host, objs: Vals, seen: set[Instance]) -> Vals:

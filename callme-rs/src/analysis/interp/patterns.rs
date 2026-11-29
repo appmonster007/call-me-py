@@ -4,7 +4,7 @@
 use indexmap::{IndexMap, IndexSet};
 use rustc_hash::FxBuildHasher;
 
-use crate::model::{ClassId, EMPTY, Site, SiteKind, TokId, Token, Vals, is_widen_kind};
+use crate::model::{ClassId, Site, SiteKind, TokId, Token, ValBuilder, Vals, is_widen_kind};
 use crate::name;
 use crate::stubs::{HostState, dataclass_match_args};
 use crate::syntax::Name;
@@ -76,12 +76,12 @@ impl Interp<'_> {
                 got
             }
             Pattern::MatchOr { patterns, .. } => {
-                let mut out = EMPTY;
+                let mut out = ValBuilder::new();
                 for alt in patterns {
                     let got = self.match_pattern(alt, vals, binds);
-                    out = self.u(out, got);
+                    out.push(got);
                 }
-                out
+                out.finish(&mut self.state.values)
             }
             Pattern::MatchSingleton { .. } | Pattern::MatchStar { .. } => vals,
         }
@@ -89,7 +89,7 @@ impl Interp<'_> {
 
     /// Join `vals` into the capture `name` of `binds`.
     fn join_bind(&mut self, binds: &mut Binds, name: Name, vals: Vals) {
-        let old = binds.get(&name).copied().unwrap_or(EMPTY);
+        let old = binds.get(&name).copied().unwrap_or(crate::model::EMPTY);
         let new = self.u(old, vals);
         binds.insert(name, new);
     }
@@ -182,20 +182,20 @@ impl Interp<'_> {
                 }
             }
         }
-        let mut out = EMPTY;
+        let mut out = ValBuilder::new();
         for names in lists {
             match names {
-                None if i == 0 => out = self.u(out, objs),
+                None if i == 0 => out.push(objs),
                 None => {}
                 Some(ns) => {
                     if let Some(&n) = ns.get(i) {
                         let got = self.attr_value(objs, n, site);
-                        out = self.u(out, got);
+                        out.push(got);
                     }
                 }
             }
         }
-        out
+        out.finish(&mut self.state.values)
     }
 
     /// Return the `__match_args__` class `cls` may have, one per MRO; None if not known.
@@ -245,11 +245,11 @@ impl Interp<'_> {
                 }
             }
         }
-        let mut out = EMPTY;
+        let mut out = ValBuilder::new();
         for n in names {
             let got = self.attr_value(objs, n, site);
-            out = self.u(out, got);
+            out.push(got);
         }
-        out
+        out.finish(&mut self.state.values)
     }
 }

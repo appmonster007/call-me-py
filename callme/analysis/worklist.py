@@ -76,5 +76,6 @@ def solve_worklist(prog: Program, state: State) -> State:
         any_change = True
     state.deps = None
     state.pending_decos.clear()
+    state.flush(clear=True)
     state.changed = any_change
     return state

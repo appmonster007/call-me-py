@@ -194,21 +194,12 @@ fn join_visit(prog: &Program, state: &mut State, node: crate::model::NodeId, dep
         eprintln!("callme: visited {label} in {:.3}s", t.elapsed().as_secs_f64());
     }
     let mut changed = false;
-    let old_env = state.envs.get(node).cloned().unwrap_or_default();
-    let mut new_env = old_env.clone();
-    for (k, v) in env {
-        State::join_into(&mut state.values, &mut new_env, k, v);
-    }
-    if new_env != old_env {
-        state.envs.insert(node, new_env);
+    if state.join_env(node, &env) {
         state.grew(DepKey::Env(node));
         state.grew(DepKey::FuncEnv(state.values.node_func(node)));
         changed = true;
     }
-    let old_ret = state.ret.get(node).copied().unwrap_or(crate::model::EMPTY);
-    if !state.values.subset(ret, old_ret) {
-        let r = state.values.union(old_ret, ret);
-        state.ret.insert(node, r);
+    if state.join_ret(node, ret) {
         state.grew(DepKey::Ret(node));
         changed = true;
     }
@@ -261,6 +252,7 @@ pub fn step(prog: &Program, state: &mut State) {
         state.changed = true;
     }
     state.pending_decos.clear();
+    state.flush(false);
 }
 
 /// The call graph analysis as a pipeline pass, whose state is a `State`.

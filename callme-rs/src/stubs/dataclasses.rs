@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
 use crate::frontend::{DataField, NameSet};
-use crate::model::{Alloc, ClassId, EMPTY, Site, TokId, Token, Vals, is_widen_box};
+use crate::model::{Alloc, ClassId, EMPTY, Site, TokId, Token, ValBuilder, Vals, is_widen_box};
 use crate::name;
 use crate::syntax::Name;
 
@@ -109,21 +109,21 @@ fn field_parts(it: &mut dyn Host, tok: TokId) -> Option<(Vals, Vals)> {
 /// A `field(default_factory=...)` has its factory called, and a `field(default=...)` gives the
 /// default. Any other class attribute is the default itself.
 fn missing_value(it: &mut dyn Host, cls: ClassId, name: Name, site: Site) -> Vals {
-    let mut out = EMPTY;
+    let mut out = ValBuilder::new();
     let attr = it.state().lookup_class_attr(cls, name, None);
     for &tok in it.values().toks(attr).iter() {
-        let v = match field_parts(it, tok) {
+        match field_parts(it, tok) {
             Some((factory, default)) => {
                 let f = it.state().deref(factory);
                 let made = call(it, f, &[], site, None);
                 let d = it.state().deref(default);
-                it.values().union(made, d)
+                out.push(made);
+                out.push(d);
             }
-            None => it.values().single(tok),
-        };
-        out = it.values().union(out, v);
+            None => out.push_tok(it.values(), tok),
+        }
     }
-    out
+    out.finish(it.values())
 }
 
 /// Call `__post_init__` on instance token `obj` with the `InitVar` values, if its class has one.
@@ -279,16 +279,20 @@ fn bind_fields(it: &mut dyn Host, cls: ClassId, fs: &[DataField], a: &Args, site
 /// That is its own value or the class default: a `field(default=...)` stands for its default,
 /// and a default factory's results are already on the instance.
 fn current(it: &mut dyn Host, obj: TokId, cls: ClassId, name: Name) -> Vals {
-    let mut out = it.state().inst_attr(obj, name);
+    let mut out = ValBuilder::new();
+    let own = it.state().inst_attr(obj, name);
+    out.push(own);
     let attr = it.state().lookup_class_attr(cls, name, None);
     for &tok in it.values().toks(attr).iter() {
-        let v = match field_parts(it, tok) {
-            Some((_, default)) => it.state().deref(default),
-            None => it.values().single(tok),
-        };
-        out = it.values().union(out, v);
+        match field_parts(it, tok) {
+            Some((_, default)) => {
+                let d = it.state().deref(default);
+                out.push(d);
+            }
+            None => out.push_tok(it.values(), tok),
+        }
     }
-    out
+    out.finish(it.values())
 }
 
 /// Model `dataclasses.replace(obj, **changes)`: build a new instance of `obj`'s class.
@@ -297,7 +301,7 @@ fn current(it: &mut dyn Host, obj: TokId, cls: ClassId, name: Name) -> Vals {
 /// otherwise the field's current value on `obj`. An `InitVar` gets only its change; when there
 /// is none, its default applies.
 fn replace(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
-    let mut out = EMPTY;
+    let mut out = ValBuilder::new();
     let extra = a.kwstar.unwrap_or(EMPTY);
     let objs = a.get(it.values(), 0, None);
     for &obj in it.values().toks(objs).iter() {
@@ -323,9 +327,9 @@ fn replace(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
         }
         let cls_tok = it.values().tok(Token::ClassObj(cls));
         let r = it.instantiate(cls_tok, &[], None, &kws, None, site);
-        out = it.values().union(out, r);
+        out.push(r);
     }
-    out
+    out.finish(it.values())
 }
 
 /// Return the values of the fields of the dataclass instances in `objs`, nested ones flattened.

@@ -204,6 +204,7 @@ def _site(s: Site) -> SiteRow:
 
 def state_to_dict(state: State) -> StateDoc:
     """Encode `state` as a JSON-ready `StateDoc`."""
+    state.flush()
     enc = _Encoder()
     order = [enc.node(n) for n in state.order]
     envs = [(enc.node(n), enc.env(e)) for n, e in state.envs.items()]

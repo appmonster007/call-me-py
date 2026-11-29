@@ -3,26 +3,23 @@
 //! targets and container stores, and the implicit dunder calls (`invoke_dunder`, `iterate`).
 
 use crate::frontend::{FuncKind, NameSet};
-use crate::model::{Alloc, EMPTY, FuncId, Site, SiteKind, TokId, Token, Vals, is_widen_box};
+use crate::model::{Alloc, EMPTY, FuncId, Site, SiteKind, TokId, Token, ValBuilder, Vals, is_widen_box};
 use crate::name;
 use crate::stubs::{BUILTIN_NAMES, Kws, STUBS};
 use crate::syntax::Name;
 use crate::syntax::ast::{Ctx, Expr};
 
 use super::base::Interp;
-use crate::analysis::state::{DepKey, Env, State, Writes};
-
-/// Join `vals` into `acc[name]` (the summary or a `try` accumulator).
-fn acc_join(values: &mut crate::model::Values, acc: &mut Env, name: Name, vals: Vals) {
-    State::join_into(values, acc, name, vals);
-}
+use crate::analysis::state::{DepKey, State, Writes};
 
 impl Interp<'_> {
     /// Join `vals` into `name` in the summary and in every enclosing `try` accumulator.
     fn join_summary(&mut self, name: Name, vals: Vals) {
-        acc_join(&mut self.state.values, &mut self.summary, name, vals);
+        if self.summary.join(&mut self.state.values, name, vals) {
+            self.dirty_env.insert(name);
+        }
         for acc in &mut self.tries {
-            acc_join(&mut self.state.values, acc, name, vals);
+            acc.join(&mut self.state.values, name, vals);
         }
     }
 
@@ -35,8 +32,8 @@ impl Interp<'_> {
             } else {
                 self.env.insert(name, vals);
             }
-        } else if vals != EMPTY {
-            State::join_into(&mut self.state.values, &mut self.env, name, vals);
+        } else if vals != EMPTY && State::join_into(&mut self.state.values, &mut self.env, name, vals) && !self.flow {
+            self.dirty_env.insert(name);
         }
         if self.flow && vals != EMPTY {
             self.join_summary(name, vals);
@@ -60,7 +57,7 @@ impl Interp<'_> {
         let mark = self.inexact();
         self.env.insert(key, mark);
         for acc in &mut self.tries {
-            acc.insert(key, mark);
+            acc.set_val(key, mark);
         }
     }
 
@@ -96,11 +93,19 @@ impl Interp<'_> {
             } else {
                 self.env.insert(key, vals);
             }
-        } else if vals != EMPTY {
-            State::join_into(&mut self.state.values, &mut self.env, key, vals);
+        } else if vals != EMPTY
+            && State::join_into(&mut self.state.values, &mut self.env, key, vals)
+            && !self.flow
+            && self.info.comp_captured.contains(&key)
+        {
+            self.dirty_env.insert(key);
         }
-        if self.flow && vals != EMPTY && self.info.comp_captured.contains(&key) {
-            acc_join(&mut self.state.values, &mut self.summary, key, vals);
+        if self.flow
+            && vals != EMPTY
+            && self.info.comp_captured.contains(&key)
+            && self.summary.join(&mut self.state.values, key, vals)
+        {
+            self.dirty_env.insert(key);
         }
     }
 
@@ -125,7 +130,7 @@ impl Interp<'_> {
             let mod_id = self.prog.module_body(&self.info.sym);
             let mod_node = self.state.node_of(mod_id, &[], None, false);
             self.state.read(DepKey::Env(mod_node));
-            self.state.envs.get(mod_node).and_then(|e| e.get(&name)).copied().unwrap_or(EMPTY)
+            self.state.env_val(mod_node, name)
         };
         if val != EMPTY {
             return val;
@@ -268,7 +273,7 @@ impl Interp<'_> {
                 return match parent_node {
                     Some(p) => {
                         self.state.read(DepKey::Env(p));
-                        self.state.envs.get(p).and_then(|e| e.get(&key)).copied().unwrap_or(EMPTY)
+                        self.state.env_val(p, key)
                     }
                     None => self.state.union_env(id, key),
                 };
@@ -277,7 +282,7 @@ impl Interp<'_> {
                 return match parent_node {
                     Some(p) => {
                         self.state.read(DepKey::Env(p));
-                        self.state.envs.get(p).and_then(|e| e.get(&name)).copied().unwrap_or(EMPTY)
+                        self.state.env_val(p, name)
                     }
                     None => self.state.union_env(id, name),
                 };
@@ -286,7 +291,7 @@ impl Interp<'_> {
                 let val = match parent_node {
                     Some(p) => {
                         self.state.read(DepKey::Env(p));
-                        self.state.envs.get(p).and_then(|e| e.get(&name)).copied().unwrap_or(EMPTY)
+                        self.state.env_val(p, name)
                     }
                     None => self.state.union_env(id, name),
                 };
@@ -311,12 +316,12 @@ impl Interp<'_> {
     /// if any setter was found, which means the value is not stored on the instance.
     pub fn invoke_data_descriptor_set(&mut self, obj: TokId, cls_vals: Vals, vals: Vals, site: Site) -> bool {
         self.weakly(|it| {
-            let mut fsets = EMPTY;
+            let mut fsets = ValBuilder::new();
             let mut handled = false;
             let objv = it.single(obj);
             for &tok in it.toks(cls_vals).iter() {
                 match it.tok(tok) {
-                    Token::Property { fset, .. } if fset != EMPTY => fsets = it.u(fsets, fset),
+                    Token::Property { fset, .. } if fset != EMPTY => fsets.push(fset),
                     Token::Instance { cls, .. } => {
                         let set_fn = it.state.lookup_class_attr(cls, name!("__set__"), None);
                         if set_fn != EMPTY {
@@ -328,6 +333,7 @@ impl Interp<'_> {
                     _ => {}
                 }
             }
+            let fsets = fsets.finish(&mut it.state.values);
             let fsets = it.state.deref(fsets);
             if fsets != EMPTY {
                 it.apply(fsets, &[objv, vals], None, &Kws::default(), None, site);
@@ -494,7 +500,7 @@ impl Interp<'_> {
     ) -> (bool, Vals) {
         self.weakly(|it| {
             let mut found = false;
-            let mut out = EMPTY;
+            let mut out = ValBuilder::new();
             for &t in it.toks(recv).iter() {
                 match it.tok(t) {
                     Token::Instance { cls, .. } => {
@@ -506,7 +512,7 @@ impl Interp<'_> {
                             }
                             let bound = it.bind_all(f, cls, t);
                             let r = it.apply(bound, pos, None, &Kws::default(), None, site);
-                            out = it.u(out, r);
+                            out.push(r);
                         }
                     }
                     Token::Builtin { name: bname, bound, bound_kw } => {
@@ -518,13 +524,13 @@ impl Interp<'_> {
                             }
                             let callee = it.one(Token::Builtin { name: full, bound, bound_kw });
                             let r = it.apply(callee, pos, None, &Kws::default(), None, site);
-                            out = it.u(out, r);
+                            out.push(r);
                         }
                     }
                     _ => {}
                 }
             }
-            (found, out)
+            (found, out.finish(&mut it.state.values))
         })
     }
 

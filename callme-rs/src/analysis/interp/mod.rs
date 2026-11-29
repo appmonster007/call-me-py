@@ -43,12 +43,13 @@ pub mod statements;
 use std::sync::Arc;
 
 use crate::frontend::{FuncInfo, Program};
-use crate::model::{ClassId, EMPTY, NodeId, Site, TokId, Vals, Values};
+use crate::model::{ClassId, NodeId, Site, TokId, Vals, Values};
 use crate::stubs::{Host, HostState, Kws};
 use crate::syntax::Name;
 
 pub use base::{Calls, End, Interp, LoopFrame, bind_attr};
 
+use super::staging::LocalEnv;
 use super::state::{DepKey, Env, State, join_envs};
 
 /// Analyse one node to its local fixpoint, and return (environment, return value, call edges).
@@ -88,25 +89,36 @@ pub fn analyze(
     }
     state.read(DepKey::Extern(func));
     let start: Env = if ctx.merged {
-        state.entry.get(node).cloned().unwrap_or_default()
+        state.entry_of(node).cloned().unwrap_or_default()
     } else {
         ctx.params.iter().copied().collect()
     };
+    let explicit_env = env.is_some();
     let known = match env {
         Some(e) => e,
-        None => state.envs.get(node).cloned().unwrap_or_default(),
+        None => state.env_of(node).cloned().unwrap_or_default(),
     };
-    let ext = state.extern_.get(func).cloned().unwrap_or_default();
+    let ext = state.extern_of(func).cloned().unwrap_or_default();
     if state.flow {
         // callee writes are applied at call sites; `known` only joins the summary
         let summary = join_envs(&mut state.values, [&start, &ext, &known]);
         let mut it = Interp::new(prog, state, node);
         it.nest = nest;
+        for &k in start.keys().chain(ext.keys()) {
+            it.dirty_env.insert(k);
+        }
+        if explicit_env {
+            for &k in known.keys() {
+                it.dirty_env.insert(k);
+            }
+        }
         it.env = start;
-        it.summary = summary;
+        it.summary = LocalEnv::from_env(summary);
         it.run();
         let pending: Vec<Site> = it.empty_decos.iter().copied().collect();
-        let (summary, ret, calls) = (std::mem::take(&mut it.summary), it.ret, std::mem::take(&mut it.calls));
+        let summary = std::mem::take(&mut it.summary).finish(&mut it.state.values);
+        let ret = std::mem::take(&mut it.ret).finish(&mut it.state.values);
+        let calls = std::mem::take(&mut it.calls);
         for site in pending {
             if !state.unknown_decos.contains(&(node, site)) {
                 state.pending_decos.entry(node).or_default().insert(site);
@@ -116,6 +128,14 @@ pub fn analyze(
     }
     let mut it = Interp::new(prog, state, node);
     it.nest = nest;
+    for &k in start.keys().chain(ext.keys()) {
+        it.dirty_env.insert(k);
+    }
+    if explicit_env {
+        for &k in known.keys() {
+            it.dirty_env.insert(k);
+        }
+    }
     it.env = start;
     for (&name, &vals) in ext.iter().chain(known.iter()) {
         // global / nonlocal writes, then what is already known
@@ -123,14 +143,16 @@ pub fn analyze(
     }
     loop {
         let snapshot = it.env.clone();
-        it.ret = EMPTY;
+        it.ret.clear();
         it.calls.clear();
         it.empty_decos.clear();
         it.run();
         if it.env == snapshot {
             let pending: Vec<Site> = it.empty_decos.iter().copied().collect();
             let defaults = std::mem::take(&mut it.pending_defaults);
-            let (env, ret, calls) = (std::mem::take(&mut it.env), it.ret, std::mem::take(&mut it.calls));
+            let env = std::mem::take(&mut it.env);
+            let ret = std::mem::take(&mut it.ret).finish(&mut it.state.values);
+            let calls = std::mem::take(&mut it.calls);
             for site in pending {
                 if !state.unknown_decos.contains(&(node, site)) {
                     state.pending_decos.entry(node).or_default().insert(site);
@@ -220,8 +242,7 @@ impl HostState for State {
     }
 
     fn class_attr_items(&mut self, cls: ClassId) -> Vec<(Name, Vals)> {
-        self.read(DepKey::Class(cls));
-        self.class_attrs.get(cls).map(|e| e.iter().map(|(&n, &v)| (n, v)).collect()).unwrap_or_default()
+        State::class_attr_items(self, cls)
     }
 
     fn has_own_class_attr(&mut self, cls: ClassId, name: Name) -> bool {

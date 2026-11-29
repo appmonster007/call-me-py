@@ -5,7 +5,7 @@ import ast
 from abc import ABC
 
 from ...frontend import absolute_module
-from ...model import EMPTY, Builtin, Ctx, Module, Node, Vals
+from ...model import EMPTY, Builtin, Ctx, Module, Node, Vals, join_vals
 from ...stubs import BUILTIN_NAMES, STUBS, STUB_MODULES, STUB_PACKAGES
 from .names import NameLayer
 
@@ -42,7 +42,7 @@ class ModuleLayer(NameLayer, ABC):
                 self.visit_fresh(mod_node)
                 self.state.read(("writes", mod_node))
                 if self.flow:
-                    mw = self.state.writes.get(mod_node)
+                    mw = self.state.writes_of(mod_node)
                     if mw:
                         self._apply_writes(mw)
 
@@ -58,11 +58,10 @@ class ModuleLayer(NameLayer, ABC):
         body = self.prog.modules[name].func if name in self.prog.modules else None
         if body is not None:
             self.state.read(("extern", body))
-            out = (self.state.union_env(body, attr)
-                   | self.state.extern.get(body, {}).get(attr, EMPTY))
+            out = join_vals(self.state.union_env(body, attr), self.state.extern_val(body, attr))
         sub = f"{name}.{attr}"
         if sub in self.prog.modules:
-            out |= frozenset([Module(sub)])
+            out = join_vals(out, frozenset([Module(sub)]))
         return out
 
     def import_any(self) -> Vals:

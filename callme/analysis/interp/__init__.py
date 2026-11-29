@@ -35,7 +35,8 @@ from collections.abc import Callable
 from typing import final
 
 from ...frontend import Program
-from ...model import EMPTY, Node, Vals
+from ...model import EMPTY, Node, Vals, join_vals
+from ..staging import LocalEnv
 from ..state import Env, State, join_envs
 from .base import Calls
 from .flow import FlowLayer
@@ -82,23 +83,29 @@ def analyze(node: Node, state: State, prog: Program, env: Env | None = None,
     if not state.flow:
         state.read(("env", node))
     state.read(("extern", node.func))
-    it.env = dict(state.entry.get(node, {})) if node.ctx.merged else dict(node.ctx.params)
-    known = state.envs.get(node, {}) if env is None else env
+    it.env = dict(state.entry_of(node)) if node.ctx.merged else dict(node.ctx.params)
+    ext = state.extern_of(node.func)
+    known = state.env_of(node) if env is None else env
+    it._dirty_env = set(it.env) | set(ext)
+    if env is not None:
+        it._dirty_env |= set(known)
     if state.flow:  # callee writes are applied at call sites; `known` only joins the summary
-        it.summary = join_envs([it.env, state.extern.get(node.func, {}), known])
+        it.summary = LocalEnv(join_envs([it.env, ext, known]), copy=False)
         it.run()
         if it.empty_decos:
             pending = {site for site in it.empty_decos if (node, site) not in state.unknown_decos}
             if pending:
                 state.pending_decos.setdefault(node, set()).update(pending)
-        return it.summary, it.ret, it.calls
-    for name, vals in state.extern.get(node.func, {}).items():  # global / nonlocal writes
-        it.env[name] = it.env.get(name, EMPTY) | vals
+        return it.summary.finish(), it.finish_ret(), it.calls
+    for name, vals in ext.items():  # global / nonlocal writes
+        old = it.env.get(name)
+        it.env[name] = vals if old is None else join_vals(old, vals)
     for name, vals in known.items():
-        it.env[name] = it.env.get(name, EMPTY) | vals
+        old = it.env.get(name)
+        it.env[name] = vals if old is None else join_vals(old, vals)
     while True:
         snapshot = dict(it.env)
-        it.ret, it.calls, it.empty_decos = EMPTY, [], set()
+        it.ret, it._ret_acc, it.calls, it.empty_decos = EMPTY, None, [], set()
         it.run()
         if it.env == snapshot:
             if it.empty_decos:
@@ -107,4 +114,4 @@ def analyze(node: Node, state: State, prog: Program, env: Env | None = None,
                     state.pending_decos.setdefault(node, set()).update(pending)
             for tok, defaults in it.pending_defaults.items():
                 state.add_defaults(tok, defaults)
-            return it.env, it.ret, it.calls
+            return it.env, it.finish_ret(), it.calls

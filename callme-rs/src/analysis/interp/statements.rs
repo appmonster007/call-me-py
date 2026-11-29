@@ -2,7 +2,7 @@
 //! assignments, `assert`, `del`, `return`, `raise`, and `run`, which runs the whole body.
 
 use crate::frontend::{Body, FuncKind};
-use crate::model::{Alloc, EMPTY, SiteKind, Token};
+use crate::model::{Alloc, EMPTY, SiteKind, Token, ValBuilder};
 use crate::name;
 use crate::stubs::Kws;
 use crate::syntax::ast::{Delete, ExceptHandler, Expr, Stmt};
@@ -86,7 +86,7 @@ impl Interp<'_> {
             Stmt::Delete(x) => self.s_delete(x),
             Stmt::Return(x) => {
                 let v = self.eval_opt(x.value.as_ref());
-                self.ret = self.u(self.ret, v);
+                self.ret.push(v);
                 if self.flow {
                     self.live = false;
                 }
@@ -166,11 +166,11 @@ impl Interp<'_> {
                                 continue;
                             };
                             let cls_vals = it.state.lookup_class_attr(cls, a.attr, None);
-                            let mut fdels = EMPTY;
+                            let mut fdels = ValBuilder::new();
                             let objv = it.single(obj);
                             for &tok in it.toks(cls_vals).iter() {
                                 match it.tok(tok) {
-                                    Token::Property { fdel, .. } if fdel != EMPTY => fdels = it.u(fdels, fdel),
+                                    Token::Property { fdel, .. } if fdel != EMPTY => fdels.push(fdel),
                                     Token::Instance { cls: dcls, .. } => {
                                         let del_fn = it.state.lookup_class_attr(dcls, name!("__delete__"), None);
                                         if del_fn != EMPTY {
@@ -181,6 +181,7 @@ impl Interp<'_> {
                                     _ => {}
                                 }
                             }
+                            let fdels = fdels.finish(&mut it.state.values);
                             let fdels = it.state.deref(fdels);
                             if fdels != EMPTY {
                                 it.apply(fdels, &[objv], None, &Kws::default(), None, site);
@@ -217,7 +218,10 @@ impl Interp<'_> {
             }
         }
         match info.body() {
-            Body::Expr(e) => self.ret = self.eval(e),
+            Body::Expr(e) => {
+                let v = self.eval(e);
+                self.ret.push(v);
+            }
             Body::Stmts(stmts) => self.block(stmts),
         }
     }

@@ -7,11 +7,12 @@ use indexmap::{IndexMap, IndexSet};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 
 use crate::frontend::{FuncInfo, Program};
-use crate::model::{ClassId, EMPTY, NodeId, Site, TokId, Token, Vals, Values, is_widen_box};
+use crate::model::{ClassId, EMPTY, NodeId, Site, TokId, Token, ValBuilder, Vals, Values, is_widen_box};
 use crate::name;
 use crate::syntax::Name;
 
 use crate::analysis::deps::DepKey;
+use crate::analysis::staging::LocalEnv;
 use crate::analysis::state::{Env, State};
 
 /// The call edges found by one run: (site, callee node) pairs.
@@ -51,8 +52,8 @@ pub struct Interp<'a> {
     pub info: &'a FuncInfo,
     /// flow mode: the locals at the current program point
     pub env: Env,
-    /// the return value so far
-    pub ret: Vals,
+    /// the return value accumulated so far
+    pub ret: ValBuilder,
     /// the call edges found so far
     pub calls: Calls,
     /// the classes whose bodies are running, innermost last, with their namespaces
@@ -62,19 +63,21 @@ pub struct Interp<'a> {
     /// flow-sensitive locals
     pub flow: bool,
     /// flow mode: every value each local takes anywhere (what `State.envs` stores)
-    pub summary: Env,
+    pub summary: LocalEnv,
     /// flow mode: False after return / raise / break / continue, until a live path joins
     pub live: bool,
     /// enclosing loops, innermost last
     pub loops: Vec<LoopFrame>,
     /// enclosing try / with bodies: the union of every state seen inside (may raise)
-    pub tries: Vec<Env>,
+    pub tries: Vec<LocalEnv>,
     /// decorator sites that evaluated to `EMPTY` in this run
     pub empty_decos: IndexSet<Site, FxBuildHasher>,
     /// fi mode: default values per closure token, kept until the body is stable
     pub pending_defaults: IndexMap<TokId, Env, FxBuildHasher>,
     /// the depth a fresh callee's nested visit runs at (`analyze`'s `nest`), or None to nest none
     pub nest: Option<usize>,
+    /// locals changed since the last `visit_fresh` flush into `State.envs`
+    pub dirty_env: FxHashSet<Name>,
     /// above 0 inside conditional expressions, stubs or implicit calls: no strong kills
     pub weak_depth: u32,
     /// wrapper tokens currently being dispatched in `apply` (cycle guard)
@@ -94,18 +97,19 @@ impl<'a> Interp<'a> {
             node,
             info: prog.func(fid),
             env: Env::default(),
-            ret: EMPTY,
+            ret: ValBuilder::new(),
             calls: Vec::new(),
             class_stack: Vec::new(),
             comp_stack: Vec::new(),
             flow,
-            summary: Env::default(),
+            summary: LocalEnv::default(),
             live: true,
             loops: Vec::new(),
             tries: Vec::new(),
             empty_decos: IndexSet::default(),
             pending_defaults: IndexMap::default(),
             nest: None,
+            dirty_env: FxHashSet::default(),
             weak_depth: 0,
             active_apply: FxHashSet::default(),
             widened_apply: FxHashSet::default(),
@@ -169,27 +173,23 @@ impl<'a> Interp<'a> {
         if !self.state.fresh.contains(&node) {
             return;
         }
-        let src = if self.flow { &self.summary } else { &self.env };
-        let dropped: Vec<Name> = if self.flow {
-            Vec::new()
-        } else {
-            let captured = &self.info.comp_captured;
-            self.comp_stack.iter().flat_map(|f| f.iter().map(|&(_, k)| k)).filter(|k| !captured.contains(k)).collect()
-        };
-        let mut new: Option<Env> = None;
-        let old = self.state.envs.get(self.node);
-        for (&k, &v) in src {
-            let o = new.as_ref().or(old).and_then(|e| e.get(&k)).copied().unwrap_or(EMPTY);
-            if !self.state.values.subset(v, o) && !dropped.contains(&k) {
-                let u = self.state.values.union(o, v);
-                new.get_or_insert_with(|| old.cloned().unwrap_or_default()).insert(k, u);
+        if !self.dirty_env.is_empty() {
+            let mut grew = false;
+            for k in self.dirty_env.drain() {
+                let v = if self.flow {
+                    self.summary.get(&mut self.state.values, k)
+                } else {
+                    self.env.get(&k).copied().unwrap_or(EMPTY)
+                };
+                if v != EMPTY && self.state.join_env_key(self.node, k, v) {
+                    grew = true;
+                }
             }
-        }
-        if let Some(env) = new {
-            let func = self.state.values.node_func(self.node);
-            self.state.envs.insert(self.node, env);
-            self.state.grew(DepKey::Env(self.node));
-            self.state.grew(DepKey::FuncEnv(func));
+            if grew {
+                let func = self.state.values.node_func(self.node);
+                self.state.grew(DepKey::Env(self.node));
+                self.state.grew(DepKey::FuncEnv(func));
+            }
         }
         crate::analysis::solver::visit_at(self.prog, self.state, node, depth);
     }
@@ -208,12 +208,12 @@ impl<'a> Interp<'a> {
 
     /// Return `v` with each token bound as an attribute read through `receiver` (`bind_one`).
     pub fn bind_all(&mut self, v: Vals, owner_cls: ClassId, receiver: TokId) -> Vals {
-        let mut out = EMPTY;
+        let mut out = ValBuilder::new();
         for &t in self.toks(v).iter() {
             let b = self.bind_one(t, owner_cls, receiver);
-            out = self.u(out, b);
+            out.push(b);
         }
-        out
+        out.finish(&mut self.state.values)
     }
 
     /// Return the class of an `Instance` token, or None for other tokens.

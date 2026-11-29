@@ -14,6 +14,7 @@ from ..model import (
     StaticMethod,
     Super,
     Token,
+    ValAcc,
     Vals,
 )
 from .registry import MAX_PARTIAL_DEPTH, Args, Host, shallow, stub
@@ -128,11 +129,11 @@ def _type(_it: Host, _a: Args, _site: Site) -> Vals:
 @stub("type.__call__")
 def _type_call(it: Host, a: Args, site: Site) -> Vals:
     """Model the default metaclass call `type.__call__(cls, ...)`: instantiate each class."""
-    out = EMPTY
+    out = ValAcc()
     for tok in a.get(0):
         if isinstance(tok, ClassObj):
-            out |= it.instantiate(tok, a.pos[1:], a.star, a.kws, a.kwstar, site)
-    return out
+            out.add(it.instantiate(tok, a.pos[1:], a.star, a.kws, a.kwstar, site))
+    return out.finish()
 
 
 @stub("object.__new__")

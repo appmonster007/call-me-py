@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Final, override
 
 from ...frontend import CompNode
-from ...model import EMPTY, Closure, FuncId, Vals
+from ...model import EMPTY, Closure, FuncId, ValAcc, Vals, join_vals
 from ...stubs import MUTATOR_KINDS, boxes_of, holds_box
 from ..state import Env, join_envs, mk_closure
 from .attributes import AttributeLayer
@@ -19,7 +19,6 @@ class ExprLayer(AttributeLayer):
     """
 
     # fields of BaseLayer that this layer assigns
-    ret: Vals
     _weak_depth: int
 
     @override
@@ -63,7 +62,8 @@ class ExprLayer(AttributeLayer):
             return tok
         acc = self.pending_defaults.setdefault(tok, {})
         for name, vals in found.items():
-            acc[name] = acc.get(name, EMPTY) | vals
+            old = acc.get(name)
+            acc[name] = vals if old is None else join_vals(old, vals)
         return tok
 
     def e_Lambda(self, e: ast.Lambda) -> Vals:
@@ -89,30 +89,37 @@ class ExprLayer(AttributeLayer):
             callee = self.eval(e.func)
             exact = isinstance(e.func, ast.Name) and self.holds_its_def(e.func.id)
         pos: list[Vals] = []
-        star: Vals | None = None  # None = no */** at the call
+        star_acc: ValAcc | None = None  # None = no `*` at the call
         kws: dict[str, Vals] = {}
-        kwstar: Vals | None = None
+        kwstar_acc: ValAcc | None = None  # None = no `**` at the call
         for a in e.args:
             if isinstance(a, ast.Starred):
-                star = (star or EMPTY) | self.state.elements(self.eval(a.value))
-            elif star is not None:
-                star |= self.eval(a)
+                if star_acc is None:
+                    star_acc = ValAcc()
+                star_acc.add(self.state.elements(self.eval(a.value)))
+            elif star_acc is not None:
+                star_acc.add(self.eval(a))
             else:
                 pos.append(self.eval(a))
         for k in e.keywords:
             v = self.eval(k.value)
             if k.arg is None:
-                kwstar = (kwstar or EMPTY) | self.state.deref(v)
+                if kwstar_acc is None:
+                    kwstar_acc = ValAcc()
+                kwstar_acc.add(self.state.deref(v))
             else:
-                kws[k.arg] = kws.get(k.arg, EMPTY) | v
+                old = kws.get(k.arg)
+                kws[k.arg] = v if old is None else join_vals(old, v)
+        star = None if star_acc is None else star_acc.finish()
+        kwstar = None if kwstar_acc is None else kwstar_acc.finish()
         out = self.apply(callee, pos, star, kws, kwstar, self.site(e), exact=exact)
         if recv is not None and isinstance(e.func, ast.Attribute):
             kinds = MUTATOR_KINDS.get(e.func.attr, ())
             if kinds:  # an instance of a container subclass stands for its boxes
-                recv |= self.container_boxes(recv, e.func.attr)
+                recv = join_vals(recv, self.container_boxes(recv, e.func.attr))
             if not callee or holds_box(recv, kinds):
-                out |= self._mutate_container(e.func.value, recv, e.func.attr, pos, star, kws,
-                                              kwstar)
+                out = join_vals(out, self._mutate_container(
+                    e.func.value, recv, e.func.attr, pos, star, kws, kwstar))
         return out
 
     def _mutate_container(self, target: ast.expr, recv: Vals, method: str, pos: Sequence[Vals],
@@ -144,11 +151,12 @@ class ExprLayer(AttributeLayer):
             return d(recv) | added
         elif method in ("update", "symmetric_difference_update"):
             src = (pos[0] if pos else EMPTY) | (star or EMPTY) | (kwstar or EMPTY)
-            added = d(src)
+            added_acc = ValAcc(d(src))
             for v in kws.values():
-                added |= v
+                added_acc.add(v)
+            added = added_acc.finish()
             keys = self.state.dict_keys(src)
-            self.state.add_dict_keys(recv, added | keys)
+            self.state.add_dict_keys(recv, join_vals(added, keys))
             if keys:  # a set takes the keys of a dict
                 self.store(target, frozenset(boxes_of(recv, "set")), keys, fallback=False)
         else:
@@ -161,21 +169,21 @@ class ExprLayer(AttributeLayer):
         self.eval(e.test)
         self._weak_depth += 1
         try:
-            return self.eval(e.body) | self.eval(e.orelse)
+            return join_vals(self.eval(e.body), self.eval(e.orelse))
         finally:
             self._weak_depth -= 1
 
     def e_BoolOp(self, e: ast.BoolOp) -> Vals:
         """Evaluate `and` or `or`: the union of all operands, since any may be the result."""
-        out = self.eval(e.values[0]) if e.values else EMPTY
+        out = ValAcc(self.eval(e.values[0]) if e.values else EMPTY)
         if len(e.values) > 1:
             self._weak_depth += 1
             try:
                 for v in e.values[1:]:
-                    out |= self.eval(v)
+                    out.add(self.eval(v))
             finally:
                 self._weak_depth -= 1
-        return out
+        return out.finish()
 
     def e_NamedExpr(self, e: ast.NamedExpr) -> Vals:
         """Evaluate `target := value`; the binding is weak, since it may sit in a branch."""
@@ -185,10 +193,10 @@ class ExprLayer(AttributeLayer):
 
     def _union(self, elts: Iterable[ast.expr]) -> Vals:
         """Return the union of the values of the expressions in `elts`."""
-        out = EMPTY
+        out = ValAcc()
         for x in elts:
-            out |= self.eval(x)
-        return out
+            out.add(self.eval(x))
+        return out.finish()
 
     def e_List(self, e: ast.List) -> Vals:
         """Evaluate a list display: its elements plus a new list `Box`."""
@@ -208,18 +216,18 @@ class ExprLayer(AttributeLayer):
         The keys, and those of `**other`, are stored as the box's keys (`State.add_dict_keys`).
         """
         box = self.new_box("dict", e)
-        out = box
-        keys = EMPTY
+        out = ValAcc(box)
+        keys = ValAcc()
         for k, v in zip(e.keys, e.values):
             if k is None:  # {**other}
                 other = self.eval(v)
-                out |= self.state.deref(other)
-                keys |= self.state.dict_keys(other)
+                out.add(self.state.deref(other))
+                keys.add(self.state.dict_keys(other))
             else:
-                keys |= self.eval(k)
-                out |= self.eval(v)
-        self.state.add_dict_keys(box, keys)
-        return out
+                keys.add(self.eval(k))
+                out.add(self.eval(v))
+        self.state.add_dict_keys(box, keys.finish())
+        return out.finish()
 
     def e_Starred(self, e: ast.Starred) -> Vals:  # [*xs]: the elements of xs
         """Evaluate `*xs` in a display: the elements of `xs` (`State.elements`)."""
@@ -238,7 +246,7 @@ class ExprLayer(AttributeLayer):
         expression itself, the value sent in, is `EMPTY`.
         """
         v = self.eval(e.value)
-        self.ret |= self.state.elements(v) if isinstance(e, ast.YieldFrom) else v
+        self.add_ret(self.state.elements(v) if isinstance(e, ast.YieldFrom) else v)
         return EMPTY
 
     e_YieldFrom: Final = e_Yield
@@ -278,7 +286,7 @@ class ExprLayer(AttributeLayer):
                 out = body()
                 self._end_comp(frame)
                 return out
-            out = EMPTY
+            out = ValAcc()
             head = dict(self.env)
             while True:
                 self.env = dict(head)
@@ -291,7 +299,7 @@ class ExprLayer(AttributeLayer):
                         self.assign(g.target, self._iter_expr(g.iter, is_async=bool(g.is_async)))
                         for c in g.ifs:
                             self.eval(c)
-                    out |= body()
+                    out.add(body())
                 finally:
                     self._weak_depth -= 1
                 self._end_comp(frame)
@@ -300,7 +308,7 @@ class ExprLayer(AttributeLayer):
                     break
                 head = grown
             self.env = head
-            return out
+            return out.finish()
         finally:
             self.comp_stack.pop()
 

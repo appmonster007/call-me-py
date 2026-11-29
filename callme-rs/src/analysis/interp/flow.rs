@@ -13,6 +13,7 @@ use crate::syntax::walk::{NodeRef, walk};
 
 use super::base::{End, Interp, LoopFrame};
 use super::patterns::Binds;
+use crate::analysis::staging::LocalEnv;
 use crate::analysis::state::{Env, join_envs};
 
 impl Interp<'_> {
@@ -129,11 +130,11 @@ impl Interp<'_> {
         let marks = self.loops.last().map_or((0, 0), |l| (l.breaks.len(), l.continues.len()));
         let has_fin = !x.finalbody.is_empty();
         if has_fin {
-            self.tries.push(self.env.clone());
+            self.tries.push(LocalEnv::from_env(self.env.clone()));
         }
-        self.tries.push(self.env.clone());
+        self.tries.push(LocalEnv::from_env(self.env.clone()));
         self.block(&x.body);
-        let caught = self.tries.pop().expect("the try accumulator is on top");
+        let caught = self.tries.pop().expect("the try accumulator is on top").finish(&mut self.state.values);
         let mut ends: Vec<End> = Vec::new();
         let body_live = self.live;
         let start = std::mem::take(&mut self.env);
@@ -149,7 +150,7 @@ impl Interp<'_> {
             self.meet(ends);
             return;
         }
-        let fin = self.tries.pop().expect("the finally accumulator is on top");
+        let fin = self.tries.pop().expect("the finally accumulator is on top").finish(&mut self.state.values);
         let normal: Vec<&Env> = ends.iter().filter(|(_, ok)| *ok).map(|(e, _)| e).collect();
         let has_normal = !normal.is_empty();
         let mut parts = normal;
@@ -247,10 +248,10 @@ impl Interp<'_> {
             }
         }
         if self.flow {
-            self.tries.push(self.env.clone());
+            self.tries.push(LocalEnv::from_env(self.env.clone()));
         }
         self.block(&x.body);
-        let suppressed = if self.flow { self.tries.pop() } else { None };
+        let suppressed = if self.flow { self.tries.pop().map(|acc| acc.finish(&mut self.state.values)) } else { None };
         for &(v, site) in exits.iter().rev() {
             self.invoke_dunder(v, exit_name, &[EMPTY, EMPTY, EMPTY], site);
         }

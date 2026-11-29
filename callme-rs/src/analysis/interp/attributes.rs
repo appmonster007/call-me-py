@@ -1,7 +1,7 @@
 //! Layer 4 of the interpreter: attribute reads. Methods and binding, descriptors and
 //! properties, `__getattr__`, `super()`, module attributes and stub methods.
 
-use crate::model::{Alloc, ClassId, EMPTY, Site, SiteKind, TokId, Token, Vals};
+use crate::model::{Alloc, ClassId, EMPTY, Site, SiteKind, TokId, Token, ValBuilder, Vals};
 use crate::name;
 use crate::stubs::{
     BUILTIN_NAMES, CONTAINER_DUNDERS, Kws, METHOD_KINDS, METHOD_STUBS, STUB_MODULES, STUB_PACKAGES, STUBS, holds_box,
@@ -184,15 +184,14 @@ impl Interp<'_> {
                     }
                 }
                 Token::Instance { cls, .. } => {
-                    self.state.read(DepKey::Inst(t));
-                    let own = self.state.inst_attrs.get(t).and_then(|a| a.get(&attr)).copied().unwrap_or(EMPTY);
+                    let own = self.state.inst_attr(t, attr);
                     out.extend(self.toks(own).iter());
                     let cls_vals = self.state.lookup_class_attr(cls, attr, None);
-                    let mut fgets = EMPTY;
+                    let mut fgets = ValBuilder::new();
                     let tv = self.single(t);
                     for &attr_tok in self.toks(cls_vals).iter() {
                         match self.tok(attr_tok) {
-                            Token::Property { fget, .. } => fgets = self.u(fgets, fget),
+                            Token::Property { fget, .. } => fgets.push(fget),
                             Token::Instance { cls: acls, .. } => {
                                 let get_fn = self.state.lookup_class_attr(acls, name!("__get__"), None);
                                 if get_fn == EMPTY {
@@ -210,6 +209,7 @@ impl Interp<'_> {
                             }
                         }
                     }
+                    let fgets = fgets.finish(&mut self.state.values);
                     let fgets = self.state.deref(fgets);
                     if fgets != EMPTY {
                         let r = self.apply(fgets, &[tv], None, &Kws::default(), None, site);

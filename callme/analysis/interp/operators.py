@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ast
 
-from ...model import EMPTY, Alloc, Box, Builtin, Instance, Token, Vals
+from ...model import EMPTY, Alloc, Box, Builtin, Instance, Token, ValAcc, Vals, join_vals
 from ...stubs import STUBS
 from .expressions import ExprLayer
 
@@ -59,7 +59,7 @@ class OperatorLayer(ExprLayer):
     def _subscript_load(self, val: Vals, slc: Vals, e: ast.Subscript) -> Vals:
         """Read `val[slc]` at `e`: call `__getitem__` on instances/stubs and deref containers."""
         site = self.site(e, "op")
-        out = EMPTY
+        out = ValAcc()
         rest: set[Token] = set()
         self._weak_depth += 1
         try:
@@ -68,16 +68,18 @@ class OperatorLayer(ExprLayer):
                     fn = self.state.lookup_class_attr(t.cls, "__getitem__")
                     if fn:
                         bound = self.bind_all(fn, t.cls, t)
-                        out |= self.apply(bound, [slc], None, {}, None, site)
+                        out.add(self.apply(bound, [slc], None, {}, None, site))
                         continue
                 elif isinstance(t, Builtin) and f"{t.name}.__getitem__" in STUBS:
-                    out |= self.apply(frozenset([Builtin(f"{t.name}.__getitem__", t.bound, t.bound_kw)]),
-                                      [slc], None, {}, None, site)
+                    out.add(self.apply(frozenset([Builtin(f"{t.name}.__getitem__", t.bound, t.bound_kw)]),
+                                       [slc], None, {}, None, site))
                     continue
                 rest.add(t)
         finally:
             self._weak_depth -= 1
-        return out | self.state.deref(frozenset(rest))
+        if rest:
+            out.add(self.state.deref(frozenset(rest)))
+        return out.finish()
 
     def e_Subscript(self, e: ast.Subscript) -> Vals:
         """Evaluate `x[i]` when it is read: call `__getitem__` on instances that define it.
@@ -115,9 +117,9 @@ class OperatorLayer(ExprLayer):
             if top_boxes:
                 elems = (self.state.deref(left)
                          | (self.state.deref(right) if include_right else EMPTY))
-                in_heap = {t for b in top_boxes for t in self.state.heap.get(b, EMPTY)}
+                in_heap = {t for b in top_boxes for t in self.state.heap_val(b)}
                 new_boxes = frozenset(Box(b.kind, Alloc.of(site)) for b in top_boxes)
-                out |= (elems - top_boxes.difference(in_heap)) | new_boxes
+                out = join_vals(out, (elems - top_boxes.difference(in_heap)) | new_boxes)
                 self.state.add_dict_keys(new_boxes, self.state.dict_keys(src))  # d1 | d2
             elif not found:
                 out |= (self.state.deref(left)

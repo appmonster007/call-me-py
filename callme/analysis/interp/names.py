@@ -24,8 +24,10 @@ from ...model import (
     StaticMethod,
     Super,
     Token,
+    ValAcc,
     Vals,
     is_widen_box,
+    join_vals,
 )
 from ...stubs import BUILTIN_NAMES, STUBS
 from ..state import Env
@@ -69,10 +71,20 @@ class NameLayer(BaseLayer, ABC):
             else:
                 self.env.pop(name, None)
         elif vals:
-            self.env[name] = self.env.get(name, EMPTY) | vals
+            old = self.env.get(name)
+            if old is None:
+                self.env[name] = vals
+                if not self.flow:
+                    self._dirty_env.add(name)
+            elif vals is not old and not vals <= old:
+                self.env[name] = old | vals
+                if not self.flow:
+                    self._dirty_env.add(name)
         if self.flow and vals:
-            for acc in (self.summary, *self.tries):
-                acc[name] = acc.get(name, EMPTY) | vals
+            if self.summary.join(name, vals):
+                self._dirty_env.add(name)
+            for acc in self.tries:
+                acc.join(name, vals)
         if self.flow and name in self.info.def_names:
             self._mark_inexact(name)  # `s_FunctionDef` clears it again for a plain def
 
@@ -81,7 +93,7 @@ class NameLayer(BaseLayer, ABC):
         key = inexact_key(name)
         self.env[key] = INEXACT
         for acc in self.tries:
-            acc[key] = INEXACT
+            acc.set_val(key, INEXACT)
 
     def holds_its_def(self, name: str) -> bool:
         """Return True if local `name` holds only closures made by its own defs, on every path.
@@ -116,9 +128,18 @@ class NameLayer(BaseLayer, ABC):
             else:
                 self.env.pop(key, None)
         elif vals:
-            self.env[key] = self.env.get(key, EMPTY) | vals
+            old = self.env.get(key)
+            if old is None:
+                self.env[key] = vals
+                if not self.flow and key in self.info.comp_captured:
+                    self._dirty_env.add(key)
+            elif vals is not old and not vals <= old:
+                self.env[key] = old | vals
+                if not self.flow and key in self.info.comp_captured:
+                    self._dirty_env.add(key)
         if self.flow and vals and key in self.info.comp_captured:
-            self.summary[key] = self.summary.get(key, EMPTY) | vals
+            if self.summary.join(key, vals):
+                self._dirty_env.add(key)
 
     def _bind_global(self, name: str, vals: Vals, *, weak: bool = False) -> None:
         """Bind `name` to `vals` in the enclosing module's globals."""
@@ -137,7 +158,7 @@ class NameLayer(BaseLayer, ABC):
         else:
             mod_node = Node(self.prog.module_body(self.info.id), Ctx())
             self.state.read(("env", mod_node))
-            val = self.state.envs.get(mod_node, {}).get(name, EMPTY)
+            val = self.state.env_val(mod_node, name)
         if val:
             return val
         if name in BUILTIN_NAMES:
@@ -180,7 +201,8 @@ class NameLayer(BaseLayer, ABC):
                 vals = frozenset(StaticMethod(t) if isinstance(t, Closure) else t for t in vals)
             elif name == "__init_subclass__":
                 vals = frozenset(ClassMethod(t) if isinstance(t, Closure) else t for t in vals)
-            ns[name] = ns.get(name, EMPTY) | vals
+            old_ns = ns.get(name)
+            ns[name] = vals if old_ns is None else join_vals(old_ns, vals)
             self.state.add_class_attr(cid, name, vals, must=name in cinfo.must_attrs)
         elif name in self.info.locals or self.info.kind == "module":
             self._bind_local(name, vals, weak=weak)
@@ -241,17 +263,17 @@ class NameLayer(BaseLayer, ABC):
             if key is not None:  # a variable of a comprehension that `child` is defined in
                 if parent_node is not None:
                     self.state.read(("env", parent_node))
-                    return self.state.envs.get(parent_node, {}).get(key, EMPTY)
+                    return self.state.env_val(parent_node, key)
                 return self.state.union_env(f, key)
             if name in pinfo.locals:
                 if parent_node is not None:
                     self.state.read(("env", parent_node))
-                    return self.state.envs.get(parent_node, {}).get(name, EMPTY)
+                    return self.state.env_val(parent_node, name)
                 return self.state.union_env(f, name)
             if pinfo.kind == "module":
                 if parent_node is not None:
                     self.state.read(("env", parent_node))
-                    val = self.state.envs.get(parent_node, {}).get(name, EMPTY)
+                    val = self.state.env_val(parent_node, name)
                 else:
                     val = self.state.union_env(f, name)
                 if val:
@@ -270,22 +292,22 @@ class NameLayer(BaseLayer, ABC):
         A property's `fset` and the `__set__` of a descriptor instance are called. Return True
         if any setter was found, which means the value is not stored on the instance.
         """
-        fsets = EMPTY
+        fsets = ValAcc()
         handled = False
         self._weak_depth += 1
         try:
             for tok in cls_vals:
                 if isinstance(tok, Property) and tok.fset:
-                    fsets |= tok.fset
+                    fsets.add(tok.fset)
                 elif isinstance(tok, Instance):
                     set_fn = self.state.lookup_class_attr(tok.cls, "__set__")
                     if set_fn:
                         bound = self.bind_all(set_fn, tok.cls, tok)
                         self.apply(bound, [frozenset([obj]), vals], None, {}, None, site)
                         handled = True
-            fsets = self.state.deref(fsets)
-            if fsets:
-                self.apply(fsets, [frozenset([obj]), vals], None, {}, None, site)
+            fsets_val = self.state.deref(fsets.finish())
+            if fsets_val:
+                self.apply(fsets_val, [frozenset([obj]), vals], None, {}, None, site)
                 handled = True
         finally:
             self._weak_depth -= 1
@@ -405,7 +427,7 @@ class NameLayer(BaseLayer, ABC):
         hits  if given, the tokens that defined it are appended to it
         """
         found = False
-        out = EMPTY
+        out = ValAcc()
         self._weak_depth += 1
         try:
             for t in recv:
@@ -416,16 +438,16 @@ class NameLayer(BaseLayer, ABC):
                         if hits is not None:
                             hits.append(t)
                         bound = self.bind_all(fn, t.cls, t)
-                        out |= self.apply(bound, pos, None, {}, None, site)
+                        out.add(self.apply(bound, pos, None, {}, None, site))
                 elif isinstance(t, Builtin) and f"{t.name}.{name}" in STUBS:
                     found = True
                     if hits is not None:
                         hits.append(t)
-                    out |= self.apply(frozenset([Builtin(f"{t.name}.{name}", t.bound, t.bound_kw)]),
-                                      pos, None, {}, None, site)
+                    out.add(self.apply(frozenset([Builtin(f"{t.name}.{name}", t.bound, t.bound_kw)]),
+                                       pos, None, {}, None, site))
         finally:
             self._weak_depth -= 1
-        return found, out
+        return found, out.finish()
 
     def iterate(self, iterable: Vals, site: Site, *, is_async: bool = False) -> Vals:
         """Return the elements produced by iterating over `iterable`, as a `for` loop does.
@@ -508,16 +530,21 @@ class NameLayer(BaseLayer, ABC):
                 vals = own.get(name, EMPTY) if own else EMPTY
                 if vals:
                     self.env[name] = vals
-                    for acc in (self.summary, *self.tries):
-                        acc[name] = acc.get(name, EMPTY) | vals
+                    if self.summary.join(name, vals):
+                        self._dirty_env.add(name)
+                    for acc in self.tries:
+                        acc.join(name, vals)
                 else:
                     self.env.pop(name, None)
             if own:
                 for name, vals in own.items():
                     if name not in kills and vals:
-                        self.env[name] = self.env.get(name, EMPTY) | vals
-                        for acc in (self.summary, *self.tries):
-                            acc[name] = acc.get(name, EMPTY) | vals
+                        old = self.env.get(name)
+                        self.env[name] = vals if old is None else join_vals(old, vals)
+                        if self.summary.join(name, vals):
+                            self._dirty_env.add(name)
+                        for acc in self.tries:
+                            acc.join(name, vals)
             if self.info.def_names:  # the written names no longer hold just their def
                 for name in self.info.def_names & {*kills, *(own or ())}:
                     self._mark_inexact(name)

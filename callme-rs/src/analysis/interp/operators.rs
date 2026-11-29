@@ -1,7 +1,7 @@
 //! Layer 6 of the interpreter: operators. The dunders behind binary and unary operators,
 //! comparisons, subscripts, f-string fields and augmented assignment.
 
-use crate::model::{Alloc, EMPTY, SiteKind, TokId, Token, Vals};
+use crate::model::{Alloc, EMPTY, SiteKind, TokId, Token, ValBuilder, Vals};
 use crate::name;
 use crate::stubs::{Kws, STUBS};
 use crate::syntax::Name;
@@ -69,7 +69,7 @@ impl Interp<'_> {
     /// Read `val[slc]` at `outer`: call `__getitem__` on instances/stubs and deref containers.
     fn subscript_load(&mut self, val: Vals, slc: Vals, outer: &Expr) -> Vals {
         let site = self.site(outer, SiteKind::Op);
-        let mut out = EMPTY;
+        let mut out = ValBuilder::new();
         let mut rest: Vec<TokId> = Vec::new();
         self.weak_depth += 1;
         for &t in self.toks(val).iter() {
@@ -79,7 +79,7 @@ impl Interp<'_> {
                     if f != EMPTY {
                         let bound = self.bind_all(f, cls, t);
                         let r = self.apply(bound, &[slc], None, &Kws::default(), None, site);
-                        out = self.u(out, r);
+                        out.push(r);
                         continue;
                     }
                 }
@@ -88,7 +88,7 @@ impl Interp<'_> {
                     if STUBS.contains(full) {
                         let callee = self.one(Token::Builtin { name: full, bound, bound_kw });
                         let r = self.apply(callee, &[slc], None, &Kws::default(), None, site);
-                        out = self.u(out, r);
+                        out.push(r);
                         continue;
                     }
                 }
@@ -99,7 +99,8 @@ impl Interp<'_> {
         self.weak_depth -= 1;
         let rest = self.state.values.of(rest);
         let d = self.state.deref(rest);
-        self.u(out, d)
+        out.push(d);
+        out.finish(&mut self.state.values)
     }
 
     /// Evaluate `x[i]` when it is read: call `__getitem__` on instances that define it.
@@ -151,12 +152,12 @@ impl Interp<'_> {
                 } else {
                     dl
                 };
-                let mut in_heap = EMPTY;
+                let mut in_heap = ValBuilder::new();
                 for &(b, _) in &top_boxes {
-                    if let Some(&stored) = self.state.heap.get(b) {
-                        in_heap = self.u(in_heap, stored);
-                    }
+                    let stored = self.state.heap_val(b);
+                    in_heap.push(stored);
                 }
+                let in_heap = in_heap.finish(&mut self.state.values);
                 let strip: Vec<TokId> = top_boxes
                     .iter()
                     .map(|&(b, _)| b)

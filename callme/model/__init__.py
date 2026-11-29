@@ -73,9 +73,11 @@ from .values import (
     StaticMethod,
     Super,
     Token,
+    ValAcc,
     Vals,
     is_widen_box,
     is_widen_kind,
+    join_vals,
     keys_box,
     token_label,
 )
@@ -86,7 +88,7 @@ __all__ = [
     "IEdge",
     "ClassId", "FuncId", "module_name",
     "EMPTY", "Alloc", "BoundMethod", "Box", "Builtin", "ClassMethod", "ClassObj", "Closure",
-    "Instance", "Module", "ParamState", "Property", "StaticMethod", "Super", "Token", "Vals",
-    "is_widen_box", "is_widen_kind", "keys_box", "token_label",
+    "Instance", "Module", "ParamState", "Property", "StaticMethod", "Super", "Token", "ValAcc",
+    "Vals", "is_widen_box", "is_widen_kind", "join_vals", "keys_box", "token_label",
     "Ctx", "Edge", "Node", "Site",
 ]

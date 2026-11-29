@@ -368,10 +368,11 @@ pub fn call(it: &mut dyn Host, f: Vals, args: &[Vals], site: Site, star: Option<
 pub fn fold(it: &mut dyn Host, f: Vals, mut acc: Vals, elems: Vals, site: Site) -> Vals {
     loop {
         let r = call(it, f, &[acc, elems], site, None);
-        if it.values().subset(r, acc) {
+        let next = it.values().union(acc, r);
+        if next == acc {
             return acc;
         }
-        acc = it.values().union(acc, r);
+        acc = next;
     }
 }
 

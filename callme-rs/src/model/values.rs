@@ -12,8 +12,8 @@
 
 use std::sync::Arc;
 
-use indexmap::IndexSet;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use indexmap::{Equivalent, IndexSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use super::ids::{ClassId, FuncId, Site, Style, SymId};
 use crate::syntax::Name;
@@ -174,6 +174,118 @@ pub struct CtxData {
     pub parent: Option<NodeId>,
     /// True for the widened context
     pub merged: bool,
+}
+
+/// Borrowed lookup key matching `CtxData` without allocating an `Arc`.
+#[derive(Hash)]
+struct CtxKey<'a> {
+    /// sorted (parameter, value) pairs
+    params: &'a [(Name, Vals)],
+    /// the closure's parent node
+    parent: Option<NodeId>,
+    /// True for the widened context
+    merged: bool,
+}
+
+impl Equivalent<CtxData> for CtxKey<'_> {
+    fn equivalent(&self, key: &CtxData) -> bool {
+        self.merged == key.merged && self.parent == key.parent && self.params == key.params.as_ref()
+    }
+}
+
+/// Accumulates multiple `Vals` and interns their union once (`finish`).
+///
+/// Allocates nothing for 0, 1 or 2 distinct non-empty values; for 3 or more, deduplicates the
+/// handles before expanding and interning a single `Vals`, avoiding intermediate interned sets.
+#[derive(Clone, Debug)]
+pub struct ValBuilder {
+    /// first distinct non-empty value seen
+    first: Vals,
+    /// second distinct non-empty value seen
+    second: Vals,
+    /// most recent non-empty value pushed, to skip consecutive repeats in O(1)
+    last: Vals,
+    /// additional distinct values beyond the first two
+    rest: Vec<Vals>,
+}
+
+impl Default for ValBuilder {
+    #[inline]
+    fn default() -> ValBuilder {
+        ValBuilder { first: EMPTY, second: EMPTY, last: EMPTY, rest: Vec::new() }
+    }
+}
+
+impl ValBuilder {
+    /// Create an empty builder.
+    #[inline]
+    pub fn new() -> ValBuilder {
+        ValBuilder::default()
+    }
+
+    /// Add `v` to the accumulated union.
+    #[inline]
+    pub fn push(&mut self, v: Vals) {
+        if v == EMPTY || v == self.last || v == self.first || v == self.second {
+            return;
+        }
+        self.last = v;
+        if self.first == EMPTY {
+            self.first = v;
+        } else if self.second == EMPTY {
+            self.second = v;
+        } else {
+            self.rest.push(v);
+        }
+    }
+
+    /// Add a single token `t` to the accumulated union.
+    #[inline]
+    pub fn push_tok(&mut self, values: &mut Values, t: TokId) {
+        let s = values.single(t);
+        self.push(s);
+    }
+
+    /// Reset the builder to empty, keeping allocated capacity for reuse.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.first = EMPTY;
+        self.second = EMPTY;
+        self.last = EMPTY;
+        self.rest.clear();
+    }
+
+    /// Intern and return the union of all pushed values.
+    pub fn finish(mut self, values: &mut Values) -> Vals {
+        if self.rest.is_empty() {
+            if self.second == EMPTY {
+                return self.first;
+            }
+            return values.union(self.first, self.second);
+        }
+        self.rest.sort_unstable();
+        self.rest.dedup();
+        let mut cap = values.len(self.first) + values.len(self.second);
+        for &v in &self.rest {
+            cap += values.len(v);
+        }
+        if cap > 65_536 && cap > values.token_count() {
+            let mut seen = FxHashSet::default();
+            seen.extend(values.slice(self.first).iter().copied());
+            seen.extend(values.slice(self.second).iter().copied());
+            for &v in &self.rest {
+                seen.extend(values.slice(v).iter().copied());
+            }
+            return values.of(seen.into_iter().collect());
+        }
+        let mut toks = Vec::with_capacity(cap);
+        toks.extend_from_slice(values.slice(self.first));
+        toks.extend_from_slice(values.slice(self.second));
+        for &v in &self.rest {
+            toks.extend_from_slice(values.slice(v));
+        }
+        values.of(toks)
+    }
 }
 
 /// One analysed instance of a function: the function under a context.
@@ -371,6 +483,16 @@ impl Values {
         if xs.len() > ys.len() {
             return false;
         }
+        if xs.len() * 16 < ys.len() {
+            let mut lo = 0;
+            for x in xs {
+                match ys[lo..].binary_search(x) {
+                    Ok(pos) => lo += pos + 1,
+                    Err(_) => return false,
+                }
+            }
+            return true;
+        }
         let mut j = 0;
         for x in xs {
             while j < ys.len() && ys[j] < *x {
@@ -419,11 +541,11 @@ impl Values {
 
     /// Return the union of all `vs`.
     pub fn union_all(&mut self, vs: impl IntoIterator<Item = Vals>) -> Vals {
-        let mut out = EMPTY;
+        let mut b = ValBuilder::new();
         for v in vs {
-            out = self.union(out, v);
+            b.push(v);
         }
-        out
+        b.finish(self)
     }
 
     /// Return `v` plus token `t`.
@@ -453,8 +575,17 @@ impl Values {
 
     // ------------------------------------------------------------ contexts and nodes
 
+    /// Look up an already-interned context without allocating or inserting.
+    pub fn find_ctx(&self, params: &[(Name, Vals)], parent: Option<NodeId>, merged: bool) -> Option<CtxId> {
+        let key = CtxKey { params, parent, merged };
+        self.ctxs.get_index_of(&key).map(|i| CtxId(as_u32(i)))
+    }
+
     /// Intern the context with these sorted `params`, `parent` and `merged` flag.
     pub fn ctx(&mut self, params: &[(Name, Vals)], parent: Option<NodeId>, merged: bool) -> CtxId {
+        if let Some(id) = self.find_ctx(params, parent, merged) {
+            return id;
+        }
         let data = CtxData { params: Arc::from(params), parent, merged };
         let (i, _) = self.ctxs.insert_full(data);
         CtxId(as_u32(i))
@@ -468,6 +599,18 @@ impl Values {
     /// Return the data of context `c`.
     pub fn ctx_data(&self, c: CtxId) -> &CtxData {
         &self.ctxs[c.0 as usize]
+    }
+
+    /// Look up an already-interned node without allocating or inserting.
+    pub fn find_node(
+        &self,
+        func: FuncId,
+        params: &[(Name, Vals)],
+        parent: Option<NodeId>,
+        merged: bool,
+    ) -> Option<NodeId> {
+        let ctx = self.find_ctx(params, parent, merged)?;
+        self.nodes.get_index_of(&NodeData { func, ctx }).map(|i| NodeId(as_u32(i)))
     }
 
     /// Intern node `(func, ctx)`.
@@ -590,5 +733,58 @@ mod tests {
             bound_kw: Arc::from(vec![]),
         });
         assert_eq!((v.depth(f), v.depth(p), v.depth(pp)), (0, 1, 2));
+    }
+
+    #[test]
+    fn val_builder_interns_once() {
+        let mut v = Values::new();
+        let singles: Vec<Vals> = (0..20)
+            .map(|i| {
+                let t = v.tok(Token::Module(Name::new(&format!("m{i}"))));
+                v.single(t)
+            })
+            .collect();
+        let before = v.vals_count();
+        let mut b = ValBuilder::new();
+        for &s in &singles {
+            b.push(s);
+            b.push(s); // consecutive repeat
+        }
+        let merged = b.finish(&mut v);
+        assert_eq!(v.len(merged), 20);
+        // Only the final union is interned (no intermediate sets)
+        assert_eq!(v.vals_count(), before + 1);
+    }
+
+    #[test]
+    fn subset_binary_search_matches_linear() {
+        let mut v = Values::new();
+        let toks: Vec<TokId> = (0..200).map(|i| v.tok(Token::Module(Name::new(&format!("k{i}"))))).collect();
+        let big = v.of(toks.clone());
+        let first = v.single(toks[0]);
+        let mid = v.of(vec![toks[1], toks[100], toks[199]]);
+        let extra_tok = v.tok(Token::Module(Name::new("missing")));
+        let missing = v.of(vec![toks[50], extra_tok]);
+        assert!(v.subset(first, big));
+        assert!(v.subset(mid, big));
+        assert!(!v.subset(missing, big));
+        assert!(!v.subset(big, mid));
+    }
+
+    #[test]
+    fn find_ctx_and_find_node_do_not_intern() {
+        let mut v = Values::new();
+        let t = v.tok(Token::Module(Name::new("x")));
+        let sv = v.single(t);
+        let params = [(Name::new("a"), sv)];
+        assert_eq!(v.find_ctx(&params, None, false), None);
+        assert_eq!(v.find_node(FuncId(0), &params, None, false), None);
+        let c = v.ctx(&params, None, false);
+        assert_eq!(v.find_ctx(&params, None, false), Some(c));
+        assert_eq!(v.find_node(FuncId(0), &params, None, false), None);
+        let n = v.node(FuncId(0), c);
+        assert_eq!(v.find_node(FuncId(0), &params, None, false), Some(n));
+        // Re-interning hits the existing entry
+        assert_eq!(v.ctx(&params, None, false), c);
     }
 }

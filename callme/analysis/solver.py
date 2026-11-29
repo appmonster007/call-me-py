@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Literal, get_args
 
 from ..frontend import Program
-from ..model import EMPTY, Ctx, Edge, Node
+from ..model import Ctx, Edge, Node
 from .interp import analyze
 from .pipeline import Facts, PassState, run_passes
 from .state import State
@@ -98,18 +98,11 @@ def visit(prog: Program, state: State, node: Node, depth: int = 0) -> bool:
     if deps is not None:
         deps.current = outer
     changed = False
-    old_env = state.envs.get(node, {})
-    new_env = dict(old_env)
-    for k, v in env.items():
-        new_env[k] = new_env.get(k, EMPTY) | v
-    if new_env != old_env:
-        state.envs[node] = new_env
+    if state.join_env(node, env):
         state.grew(("env", node))
         state.grew(("func_env", node.func))
         changed = True
-    old_ret = state.ret.get(node, EMPTY)
-    if not ret <= old_ret:
-        state.ret[node] = old_ret | ret
+    if state.join_ret(node, ret):
         state.grew(("ret", node))
         changed = True
     for site, callee in calls:
@@ -154,6 +147,7 @@ def step(prog: Program, state: State) -> State:
     if not state.changed and confirm_decorators(state):
         state.changed = True
     state.pending_decos.clear()
+    state.flush()
     return state
 
 

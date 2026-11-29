@@ -1,6 +1,6 @@
 //! Stubs for the object model: classmethod, staticmethod, super, property, object and type.
 
-use crate::model::{Alloc, EMPTY, Site, TokId, Token, Vals, Values};
+use crate::model::{Alloc, EMPTY, Site, TokId, Token, ValBuilder, Vals, Values};
 use crate::name;
 use crate::syntax::Name;
 
@@ -183,14 +183,14 @@ fn nothing(_it: &mut dyn Host, _a: &Args, _site: Site) -> Vals {
 /// Model the default metaclass call `type.__call__(cls, ...)`: instantiate each class.
 fn type_call(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let classes = a.get(it.values(), 0, None);
-    let mut out = EMPTY;
+    let mut out = ValBuilder::new();
     for &tok in it.values().toks(classes).iter() {
         if matches!(it.values().get(tok), Token::ClassObj(_)) {
             let r = it.instantiate(tok, a.from(1), a.star, &a.kws, a.kwstar, site);
-            out = it.values().union(out, r);
+            out.push(r);
         }
     }
-    out
+    out.finish(it.values())
 }
 
 /// Model `object.__new__(cls)`: return a new instance of each class, allocated at this call.

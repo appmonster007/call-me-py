@@ -318,6 +318,65 @@ EMPTY: Vals = frozenset()
 ParamState = tuple[tuple[str, frozenset[Token]], ...]
 
 
+def join_vals(a: Vals, b: Vals) -> Vals:
+    """Return `a | b`, avoiding allocation when either operand is empty or both are the same."""
+    if not b or a is b:
+        return a
+    if not a:
+        return b
+    return a | b
+
+
+class ValAcc:
+    """Mutable accumulator that builds a `Vals` union without intermediate `frozenset` copies.
+
+    Zero or one distinct non-empty input allocates nothing and returns that `frozenset` directly.
+    Multiple distinct inputs accumulate into one mutable `set` and freeze once on `finish()`.
+    """
+
+    __slots__ = ("_first", "_last", "_acc")
+
+    def __init__(self, initial: Vals = EMPTY) -> None:
+        """Start accumulating from `initial` (empty by default)."""
+        self._first: Vals = initial
+        self._last: Vals = initial
+        self._acc: set[Token] | None = None
+
+    def add(self, vals: Vals) -> None:
+        """Join `vals` into the accumulated union."""
+        if not vals or vals is self._last:
+            return
+        self._last = vals
+        if self._acc is not None:
+            self._acc.update(vals)
+            return
+        if not self._first:
+            self._first = vals
+        elif vals is not self._first:
+            s = set(self._first)
+            s.update(vals)
+            self._acc = s
+
+    def add_tok(self, tok: Token) -> None:
+        """Add a single token `tok` into the accumulated union."""
+        if self._acc is not None:
+            self._acc.add(tok)
+            return
+        if not self._first:
+            self._first = frozenset((tok,))
+            self._last = self._first
+        elif tok not in self._first:
+            s = set(self._first)
+            s.add(tok)
+            self._acc = s
+
+    def finish(self) -> Vals:
+        """Return the accumulated tokens as an immutable `Vals`."""
+        if self._acc is not None:
+            return frozenset(self._acc)
+        return self._first
+
+
 @dataclass(frozen=True)
 class Ctx:
     """Context of a node: the abstract entry state a function is analysed under.

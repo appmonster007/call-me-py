@@ -18,6 +18,7 @@ from ...model import (
     Site,
     Super,
     Token,
+    ValAcc,
     Vals,
 )
 from ...stubs import (BUILTIN_NAMES, CONTAINER_DUNDERS, METHOD_KINDS, METHOD_STUBS, STUBS,
@@ -130,13 +131,12 @@ class AttributeLayer(CallLayer, ABC):
                                 else:
                                     out.update(self.bind_one(attr_tok, m, t))
                 elif isinstance(t, Instance):
-                    self.state.read(("inst", t))
-                    out.update(self.state.inst_attrs.get(t, {}).get(attr, EMPTY))
+                    out.update(self.state.inst_attr(t, attr))
                     cls_vals = self.state.lookup_class_attr(t.cls, attr)
-                    fgets = EMPTY
+                    fgets = ValAcc()
                     for attr_tok in cls_vals:
                         if isinstance(attr_tok, Property):
-                            fgets |= attr_tok.fget
+                            fgets.add(attr_tok.fget)
                         elif isinstance(attr_tok, Instance):
                             get_fn = self.state.lookup_class_attr(attr_tok.cls, "__get__")
                             if get_fn:
@@ -148,9 +148,9 @@ class AttributeLayer(CallLayer, ABC):
                                 out.add(attr_tok)
                         else:
                             out.update(self.bind_one(attr_tok, t.cls, t))
-                    fgets = self.state.deref(fgets)
-                    if fgets:
-                        out.update(self.apply(fgets, [frozenset([t])], None, {}, None, site))
+                    fgets_val = self.state.deref(fgets.finish())
+                    if fgets_val:
+                        out.update(self.apply(fgets_val, [frozenset([t])], None, {}, None, site))
                     if not self._has_instance_attr(t, attr):
                         getattr_fn = self.state.lookup_class_attr(t.cls, "__getattr__")
                         if getattr_fn:

@@ -130,6 +130,11 @@ impl State {
     /// The two states may number their values differently (each has its own table), so the
     /// tables are compared by their contents.
     pub fn same_result(&self, other: &State) -> bool {
+        if self.has_dirty() || other.has_dirty() {
+            let a = self.copy();
+            let b = other.copy();
+            return a.same_result(&b);
+        }
         let (a, b) = (Canon { v: &self.values }, Canon { v: &other.values });
         /// Return a sorted list of items.
         fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {

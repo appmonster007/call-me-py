@@ -25,16 +25,18 @@ from ..model import (
     Node,
     ParamState,
     Site,
+    Token,
+    ValAcc,
     Vals,
     keys_box,
 )
 from ..stubs import DEFAULTDICT_HOOK
 from .deps import DepKey, Deps
 from .mro import Mro, Slot, compute_mro
+from .staging import Env, EnvAcc, FlatAcc, Writes, WritesAcc
 
-Env = dict[str, Vals]
-Writes = dict[FuncId, Env]  # owner function -> {name: values written by a node / its callees}
 _NO_NAMES: frozenset[str] = frozenset()
+_EMPTY_ENV: Env = {}
 MAX_DEPTH = 3  # nesting of captured contexts before widening to "unknown parent"
 
 
@@ -72,6 +74,16 @@ class State:
     _mro_cache: dict[ClassId, Mro]
     _kinds_cache: dict[ClassId, frozenset[str]]
     _deref_cache: dict[Vals, tuple[Vals, tuple[Box, ...], bool]]  # result, boxes, hierarchy read
+    _merged: dict[FuncId, Node]  # cached widened `func[*]` node per widened function
+    _entry_acc: EnvAcc[Node]
+    _envs_acc: EnvAcc[Node]
+    _ret_acc: FlatAcc[Node]
+    _defaults_acc: EnvAcc[Closure]
+    _class_acc: EnvAcc[ClassId]
+    _inst_acc: EnvAcc[Instance]
+    _heap_acc: FlatAcc[Box]
+    _extern_acc: EnvAcc[FuncId]
+    _writes_acc: WritesAcc
     changed: bool
     deps: Deps | None  # dependency tracking, while the worklist solver runs
 
@@ -107,11 +119,37 @@ class State:
         self._mro_cache = {}
         self._kinds_cache = {}
         self._deref_cache = {}
+        self._merged = {}
+        self._entry_acc = EnvAcc(promote_at=0)  # widened entries grow across many calls
+        self._envs_acc = EnvAcc()
+        self._ret_acc = FlatAcc()
+        self._defaults_acc = EnvAcc()
+        self._class_acc = EnvAcc()
+        self._inst_acc = EnvAcc()
+        self._heap_acc = FlatAcc()
+        self._extern_acc = EnvAcc()
+        self._writes_acc = WritesAcc()
         self.changed = False
         self.deps = None
 
+    def flush(self, *, clear: bool = False) -> None:
+        """Materialise every staged mutable set back into the public `State` tables.
+
+        clear  when True, also drop the staging sets after flushing to release memory
+        """
+        self._entry_acc.flush_all(self.entry, clear=clear)
+        self._envs_acc.flush_all(self.envs, clear=clear)
+        self._ret_acc.flush_all(self.ret, clear=clear)
+        self._defaults_acc.flush_all(self.defaults, clear=clear)
+        self._class_acc.flush_all(self.class_attrs, clear=clear)
+        self._inst_acc.flush_all(self.inst_attrs, clear=clear)
+        self._heap_acc.flush_all(self.heap, clear=clear)
+        self._extern_acc.flush_all(self.extern, clear=clear)
+        self._writes_acc.flush_all(self.writes, clear=clear)
+
     def copy(self) -> State:
         """Return an independent copy: tables are copied, the immutable values are shared."""
+        self.flush()
         new = State(self.max_ctx, self.program, self.flow)
         new.order = list(self.order)
         new.by_func = {f: set(g) for f, g in self.by_func.items()}
@@ -135,6 +173,8 @@ class State:
 
     def same_result(self, other: State) -> bool:
         """Return True if both states hold the same results, ignoring node order and `changed`."""
+        self.flush()
+        other.flush()
         return (set(self.order) == set(other.order) and self.envs == other.envs
                 and self.ret == other.ret and self.edges == other.edges
                 and self.entry == other.entry and self.defaults == other.defaults
@@ -173,15 +213,18 @@ class State:
         leave the parameter open bind them (`Interp.bind_args`). Closures whose parent was
         widened away share one token, so their defaults are joined.
         """
-        own = self.defaults.setdefault(tok, {})
+        self.defaults.setdefault(tok, {})
         grown = False
         for name, vals in env.items():
-            old = own.get(name, EMPTY)
-            if not vals <= old:
-                own[name] = old | vals
+            if self._defaults_acc.join(self.defaults, tok, name, vals):
                 grown = True
         if grown:
             self.grew(("defaults", tok))
+
+    def defaults_of(self, tok: Closure) -> Env:
+        """Return the materialized default values of closure `tok`."""
+        self._defaults_acc.flush_key(self.defaults, tok)
+        return self.defaults.get(tok, _EMPTY_ENV)
 
     def add_class_attr(self, cls: ClassId, name: str, vals: Vals, must: bool = False) -> None:
         """Join `vals` into attribute `name` of class `cls`, setting `changed` if it grew.
@@ -189,14 +232,7 @@ class State:
         must  the class body binds `name` on every path through it, or a decorator always
               sets it, so it hides the attribute of the same name on the bases
         """
-        attrs = self.class_attrs.setdefault(cls, {})
-        grown = False
-        if name not in attrs:
-            attrs[name] = vals
-            grown = True
-        elif not vals <= attrs[name]:
-            attrs[name] = attrs[name] | vals
-            grown = True
+        grown = self._class_acc.join(self.class_attrs, cls, name, vals, allow_empty=True)
         if must:
             names = self.class_must.setdefault(cls, set())
             if name not in names:
@@ -207,26 +243,27 @@ class State:
 
     def add_inst_attr(self, inst: Instance, name: str, vals: Vals) -> None:
         """Join `vals` into attribute `name` of instance `inst`, setting `changed` if it grew."""
-        attrs = self.inst_attrs.setdefault(inst, {})
-        if name not in attrs:
-            attrs[name] = vals
-            self.grew(("inst", inst))
-        elif not vals <= attrs[name]:
-            attrs[name] = attrs[name] | vals
+        if self._inst_acc.join(self.inst_attrs, inst, name, vals, allow_empty=True):
             self.grew(("inst", inst))
 
     def inst_attr(self, inst: Instance, name: str) -> Vals:
         """Return what has been stored into attribute `name` of instance `inst` itself."""
         self.read(("inst", inst))
-        return self.inst_attrs.get(inst, {}).get(name, EMPTY)
+        if self._inst_acc.dirty:
+            self._inst_acc.flush_name(self.inst_attrs, inst, name)
+        return self.inst_attrs.get(inst, _EMPTY_ENV).get(name, EMPTY)
 
     def add_heap(self, box: Box, vals: Vals) -> None:
         """Join `vals` into what is stored in container `box`, setting `changed` if it grew."""
-        old = self.heap.get(box, EMPTY)
-        if not vals <= old:
-            self.heap[box] = old | vals
+        if self._heap_acc.join(self.heap, box, vals):
             self._deref_cache.clear()
             self.grew(("heap", box))
+
+    def heap_val(self, box: Box) -> Vals:
+        """Return what is stored in container `box`, materialising any staged updates."""
+        if self._heap_acc.dirty:
+            return self._heap_acc.get(self.heap, box)
+        return self.heap.get(box, EMPTY)
 
     def add_extern(self, func: FuncId, name: str, vals: Vals) -> None:
         """Join `vals` into the writes to variable `name` of `func` made from other scopes.
@@ -234,11 +271,19 @@ class State:
         These are `global` and `nonlocal` writes, and attribute writes to a module object,
         which `func`, a module body, then holds as a global.
         """
-        env = self.extern.setdefault(func, {})
-        old = env.get(name, EMPTY)
-        if not vals <= old:
-            env[name] = old | vals
+        self.extern.setdefault(func, {})
+        if self._extern_acc.join(self.extern, func, name, vals):
             self.grew(("extern", func))
+
+    def extern_of(self, func: FuncId) -> Env:
+        """Return the materialized cross-scope writes targeting `func`."""
+        self._extern_acc.flush_key(self.extern, func)
+        return self.extern.get(func, _EMPTY_ENV)
+
+    def extern_val(self, func: FuncId, name: str) -> Vals:
+        """Return the materialized cross-scope writes targeting `(func, name)`."""
+        self._extern_acc.flush_name(self.extern, func, name)
+        return self.extern.get(func, _EMPTY_ENV).get(name, EMPTY)
 
     def add_write(self, node: Node, func: FuncId, name: str, vals: Vals) -> None:
         """Join `vals` into the side-effect writes of `node` to `(func, name)`.
@@ -246,13 +291,51 @@ class State:
         Records `global`, `nonlocal` and module-attribute writes performed directly by `node`
         or transitively by its callees, so callers in flow mode can apply them at call sites.
         """
-        if not vals:
-            return
-        env = self.writes.setdefault(node, {}).setdefault(func, {})
-        old = env.get(name, EMPTY)
-        if not vals <= old:
-            env[name] = old | vals
+        if self._writes_acc.join(self.writes, node, func, name, vals):
             self.grew(("writes", node))
+
+    def writes_of(self, node: Node) -> Writes | None:
+        """Return the materialized side-effect writes recorded for `node`, or None."""
+        self._writes_acc.flush_node(self.writes, node)
+        return self.writes.get(node)
+
+    def entry_of(self, node: Node) -> Env:
+        """Return the materialized widened entry environment of `node`."""
+        self._entry_acc.flush_key(self.entry, node)
+        return self.entry.get(node, _EMPTY_ENV)
+
+    def env_of(self, node: Node) -> Env:
+        """Return the materialized summary environment of `node`."""
+        self._envs_acc.flush_key(self.envs, node)
+        return self.envs.get(node, _EMPTY_ENV)
+
+    def env_val(self, node: Node, name: str) -> Vals:
+        """Return the materialized value of local `name` in `node`'s summary."""
+        if self._envs_acc.dirty:
+            self._envs_acc.flush_name(self.envs, node, name)
+        return self.envs.get(node, _EMPTY_ENV).get(name, EMPTY)
+
+    def join_env_key(self, node: Node, name: str, vals: Vals) -> bool:
+        """Join `vals` into `envs[node][name]`; return True if it grew."""
+        return self._envs_acc.join(self.envs, node, name, vals)
+
+    def join_env(self, node: Node, env: Env) -> bool:
+        """Join every binding of `env` into `envs[node]`; return True if anything grew."""
+        grown = False
+        for k, v in env.items():
+            if self._envs_acc.join(self.envs, node, k, v):
+                grown = True
+        return grown
+
+    def ret_of(self, node: Node) -> Vals:
+        """Return the materialized return value of `node`."""
+        if self._ret_acc.dirty:
+            return self._ret_acc.get(self.ret, node)
+        return self.ret.get(node, EMPTY)
+
+    def join_ret(self, node: Node, ret: Vals) -> bool:
+        """Join `ret` into `ret[node]`; return True if it grew."""
+        return self._ret_acc.join(self.ret, node, ret)
 
     def deref(self, vals: Vals) -> Vals:
         """Return `vals` plus everything stored into the containers it holds, transitively.
@@ -297,7 +380,7 @@ class State:
             if box in seen:
                 continue
             seen.add(box)
-            stored = self.heap.get(box)
+            stored = self.heap_val(box) if self._heap_acc.dirty else self.heap.get(box)
             if not stored:
                 continue
             stored_has_widen = False
@@ -330,7 +413,7 @@ class State:
         element of the list, and iterating the list yields the dict itself. Each keys box looked
         at is recorded as read.
         """
-        out = EMPTY
+        out = ValAcc()
         subclasses = bool(self.builtin_bases) or self.deps is not None
         for t in vals:
             if isinstance(t, Box):
@@ -343,8 +426,8 @@ class State:
             else:
                 continue
             self.read(("heap", kb))
-            out |= self.heap.get(kb, EMPTY)
-        return out
+            out.add(self.heap_val(kb))
+        return out.finish()
 
     def elements(self, vals: Vals) -> Vals:
         """Return what iterating `vals` may yield: `deref(vals)` and its dicts' keys, dereferenced.
@@ -371,9 +454,7 @@ class State:
             for t in recv:
                 if isinstance(t, Box) and t.kind == "dict":
                     kb = keys_box(t)
-                    old = self.heap.get(kb, EMPTY)
-                    if not keys <= old:
-                        self.heap[kb] = old | keys
+                    if self._heap_acc.join(self.heap, kb, keys):
                         self.grew(("heap", kb))
 
     def backing_boxes(self, vals: Vals) -> list[Box]:
@@ -512,17 +593,26 @@ class State:
         if single is not None and after is None:  # the common case, inlined
             tracking = self.deps is not None
             found: Vals | None = None
+            acc: set[Token] | None = None
             for c in single:
                 if tracking:
                     self.read(("class", c))
                 attrs = self.class_attrs.get(c)
                 if attrs is not None and name in attrs:
+                    if self._class_acc.dirty:
+                        self._class_acc.flush_name(self.class_attrs, c, name)
                     v = attrs[name]
+                    if acc is not None:
+                        acc.update(v)
+                    elif found is None:
+                        found = v
+                    elif v and v is not found:
+                        acc = set(found)
+                        acc.update(v)
                     if name in self.class_must.get(c, _NO_NAMES):
-                        return v if found is None else found | v
-                    found = v if found is None else found | v
-            return EMPTY if found is None else found
-        out = EMPTY
+                        return frozenset(acc) if acc is not None else (EMPTY if found is None else found)
+            return frozenset(acc) if acc is not None else (EMPTY if found is None else found)
+        out = ValAcc()
         for order in m.orders:
             if after is not None:
                 if after not in order:
@@ -531,8 +621,8 @@ class State:
                     order = order[order.index(after) + 1:]
                 else:  # in the merged order, any other class but `cls` may come after it
                     order = tuple(c for c in order if c != after and c != cls)
-            out |= self._lookup_in(order, name, m.exact)
-        return out
+            out.add(self._lookup_in(order, name, m.exact))
+        return out.finish()
 
     def _lookup_in(self, order: tuple[ClassId, ...], name: str, hide: bool) -> Vals:
         """Return the values of `name` on the classes of `order`, up to one that surely binds it.
@@ -540,20 +630,18 @@ class State:
         hide  stop at a class that binds `name` on every path; False joins every class
         """
         tracking = self.deps is not None
-        out: Vals | None = None
+        out = ValAcc()
         for c in order:
             if tracking:
                 self.read(("class", c))
             attrs = self.class_attrs.get(c)
-            if attrs is None:
+            if attrs is None or name not in attrs:
                 continue
-            v = attrs.get(name)
-            if v is None:
-                continue
-            out = v if out is None else out | v
+            self._class_acc.flush_name(self.class_attrs, c, name)
+            out.add(attrs[name])
             if hide and name in self.class_must.get(c, _NO_NAMES):
                 break
-        return EMPTY if out is None else out
+        return out.finish()
 
     def surely_has_class_attr(self, cls: ClassId, name: str) -> bool:
         """Return True if every lookup of `name` on `cls` finds it on a class.
@@ -576,7 +664,8 @@ class State:
     def class_attr_items(self, cls: ClassId) -> list[tuple[str, Vals]]:
         """Return the attributes defined on class `cls` itself, in definition order."""
         self.read(("class", cls))
-        return list(self.class_attrs.get(cls, {}).items())
+        self._class_acc.flush_key(self.class_attrs, cls)
+        return list(self.class_attrs.get(cls, _EMPTY_ENV).items())
 
     def has_own_class_attr(self, cls: ClassId, name: str) -> bool:
         """Return True if class `cls` itself may define attribute `name`."""
@@ -617,14 +706,16 @@ class State:
         if len(group) < self.max_ctx:
             self.register(node)
             return node
-        merged = Node(func, Ctx((), None, True))  # too many contexts: widen
-        self.register(merged)
-        old = self.entry.get(merged, {})
-        new = dict(old)
+        merged = self._merged.get(func)
+        if merged is None:
+            merged = Node(func, Ctx((), None, True))  # too many contexts: widen
+            self._merged[func] = merged
+            self.register(merged)
+        grown = False
         for name, toks in params:
-            new[name] = new.get(name, EMPTY) | toks
-        if new != old:
-            self.entry[merged] = new
+            if self._entry_acc.join(self.entry, merged, name, toks):
+                grown = True
+        if grown:
             self.grew(("entry", merged))
         return merged
 
@@ -632,18 +723,34 @@ class State:
         """Return the union of local `name`'s summary over every context of `func`."""
         self.read(("contexts", func))
         self.read(("func_env", func))
-        out = EMPTY
+        out = ValAcc()
         for n in self.by_func.get(func, ()):
-            out |= self.envs.get(n, {}).get(name, EMPTY)
-        return out
+            out.add(self.env_val(n, name))
+        return out.finish()
 
 
 def join_envs(envs: Iterable[Env]) -> Env:
     """Return the pointwise union of environments, the join where control-flow paths meet."""
     out: Env = {}
+    acc: dict[str, set[Token]] | None = None
     for env in envs:
         for k, v in env.items():
-            out[k] = out.get(k, EMPTY) | v
+            if acc is not None and k in acc:
+                if v:
+                    acc[k].update(v)
+                continue
+            old = out.get(k)
+            if old is None:
+                out[k] = v
+            elif v and v is not old:
+                if acc is None:
+                    acc = {}
+                s = set(old)
+                s.update(v)
+                acc[k] = s
+    if acc is not None:
+        for k, s in acc.items():
+            out[k] = frozenset(s)
     return out
 
 
