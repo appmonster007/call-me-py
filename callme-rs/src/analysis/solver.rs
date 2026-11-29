@@ -35,7 +35,7 @@ pub enum Solver {
     /// analyse every node once per round
     #[default]
     Rounds,
-    /// re-analyse only nodes whose inputs changed, then confirm with one full round
+    /// re-analyse only nodes whose inputs changed
     Worklist,
 }
 
@@ -226,7 +226,12 @@ fn join_visit(prog: &Program, state: &mut State, node: crate::model::NodeId, dep
 /// After a round that changed nothing else, confirm the decorator sites that are still
 /// unresolved (`State.pending_decos`) as the identity; return True if any is new.
 pub fn confirm_decorators(state: &mut State) -> bool {
-    let new: Vec<_> = state.pending_decos.iter().filter(|d| !state.unknown_decos.contains(*d)).copied().collect();
+    let new: Vec<_> = state
+        .pending_decos
+        .iter()
+        .flat_map(|(&n, sites)| sites.iter().map(move |&s| (n, s)))
+        .filter(|d| !state.unknown_decos.contains(d))
+        .collect();
     state.pending_decos.clear();
     if new.is_empty() {
         return false;
@@ -328,6 +333,10 @@ impl Pass for CallGraphPass {
             Solver::Worklist => super::worklist::solve_worklist(prog, state),
         }
         Ok(state.changed)
+    }
+
+    fn self_fixpoint(&self) -> bool {
+        self.opts.solver == Solver::Worklist
     }
 }
 

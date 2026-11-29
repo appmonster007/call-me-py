@@ -7,7 +7,7 @@ so the order of `STUBS` is unchanged.
 """
 from __future__ import annotations
 
-from ..model import EMPTY, Alloc, Box, ClassObj, Instance, Site, Vals, is_widen_kind
+from ..model import EMPTY, Alloc, Box, ClassObj, Instance, Site, Vals
 from .registry import Args, Host, StubFn, boxes_of, stub, union, with_keys
 
 
@@ -197,7 +197,7 @@ def _deque_extend(it: Host, a: Args, site: Site) -> Vals:
 
 def _own_boxes(recv: Vals) -> list[Box]:
     """Return the container boxes in `recv`, leaving out the internal widening boxes."""
-    return [t for t in recv if isinstance(t, Box) and not is_widen_kind(t.kind)]
+    return [t for t in recv if isinstance(t, Box) and not t.widen]
 
 
 @stub("<container_init>")

@@ -2,9 +2,8 @@
 
 `record(prog, solver, tables)` runs `callme.analysis.solve` unchanged and watches the real
 solver while it works. During the call it wraps `solver.visit`, `solver.step`,
-`worklist.solve_worklist`, `worklist.step` and `State.grew`, and afterwards it puts them
-back. The solvers are not re-implemented here, so a trace shows exactly what `solve` does,
-including the last pipeline round, which only confirms the fixpoint.
+`worklist.solve_worklist` and `State.grew`, and afterwards it puts them back. The solvers are
+not re-implemented here, so a trace shows exactly what `solve` does.
 
 The worklist's queue is a local variable of `solve_worklist`. At each visit the tracer reads
 it from the solver's frame and works out which nodes the previous visit queued. It checks that
@@ -33,7 +32,7 @@ from callme.frontend import Program
 from callme.model import Box, Closure, Instance, Node, token_label
 from callme.output import node_label
 
-PhaseKind = Literal["round", "queue", "decorators", "confirm", "requeue"]
+PhaseKind = Literal["round", "queue", "decorators"]
 SOLVERS: tuple[SolverKind, ...] = ("rounds", "worklist")
 
 # the originals, captured before anything is wrapped
@@ -99,8 +98,7 @@ class Phase:
 
     kind    "round": one `step` of the round solver. "queue": one `solve_worklist` call
             draining its queue. "decorators": the queue ran empty and unresolved decorator
-            sites were confirmed. "confirm": the worklist's confirming round. "requeue": the
-            confirming round changed something, so every node is queued again.
+            sites were confirmed.
     run     the pipeline round (`run_passes`) the phase belongs to, from 1
     start   index of the phase's first visit
     queued  nodes appended to the worklist's queue when the phase starts
@@ -182,7 +180,6 @@ class _Recorder:
         self.queue: deque[Node] | None = None  # its queue
         self.rest: list[Node] = []  # the queue right after the last pop
         self.sink: list[int] = []  # where the nodes appended to the queue next are recorded
-        self.requeued = False  # the confirming round just changed something
 
     def _phase(self, kind: PhaseKind) -> Phase:
         """Start a phase of `kind` at the next visit and return it."""
@@ -261,7 +258,7 @@ class _Recorder:
         """Account for the queue as `solve_worklist` pops `node` from it.
 
         Whatever was appended since the last pop goes to `self.sink`, or, when the queue ran
-        empty in between, to a new "decorators" or "requeue" phase.
+        empty in between, to a new "decorators" phase.
         """
         if caller is not self.frame:
             self.frame = caller
@@ -272,10 +269,7 @@ class _Recorder:
             raise TraceError("the worklist queue changed other than by popping its front")
         added = full[len(self.rest):]
         decos = len(state.unknown_decos) - self.decos
-        if self.requeued:
-            self.sink = self._phase("requeue").queued
-            self.requeued = False
-        elif decos:
+        if decos:
             if self.rest:
                 raise TraceError("decorators were confirmed while the queue was not empty")
             p = self._phase("decorators")
@@ -293,26 +287,14 @@ class _Recorder:
         return out
 
     def solve_worklist(self, prog: Program, state: State) -> State:
-        """`worklist.solve_worklist`: one "queue" phase, plus the phases that follow it."""
+        """`worklist.solve_worklist`: one "queue" phase, plus any "decorators" phases that follow."""
         self._begin(state)
         self.sink = self._phase("queue").queued
-        self.frame, self.queue, self.rest, self.requeued = None, None, [], False
+        self.frame, self.queue, self.rest = None, None, []
         try:
             return _SOLVE_WORKLIST(prog, state)
         finally:
             self.frame = self.queue = None
-
-    def confirm(self, prog: Program, state: State) -> State:
-        """`step` as the worklist's confirming round: one "confirm" phase."""
-        if self.rest or self.queue:
-            raise TraceError("the confirming round started with nodes still queued")
-        p = self._phase("confirm")
-        before = len(state.unknown_decos)
-        out = _STEP(prog, state)
-        p.decos = len(state.unknown_decos) - before
-        self.decos = len(state.unknown_decos)
-        self.requeued = state.changed
-        return out
 
 
 @contextmanager
@@ -329,8 +311,7 @@ def _installed(rec: _Recorder) -> Iterator[None]:
     if rec.solver == "rounds":
         patches.append((solver_mod, "step", rec.round))
     else:
-        patches += [(worklist_mod, "step", rec.confirm),
-                    (worklist_mod, "solve_worklist", rec.solve_worklist)]
+        patches.append((worklist_mod, "solve_worklist", rec.solve_worklist))
     saved = [(obj, name, getattr(obj, name)) for obj, name, _ in patches]
     try:
         for obj, name, fn in patches:

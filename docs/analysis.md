@@ -89,10 +89,9 @@ reaches the same fixpoint without analysing every node in every round:
 2. A join that grows a key (`State.grew`) queues every node that read it. A newly registered
    node is queued too, unless it was already analysed nested in the visit that registered it.
 3. When the queue is empty, the pending decorator sites are confirmed as unresolved (as after a
-   quiet round), and their nodes are queued.
-4. Last, one full round (`solver.step`) confirms the fixpoint. If it still changes something,
-   a read was not recorded. A `RuntimeWarning` reports it, and solving goes on with every node
-   queued. So the worklist stops on the same condition as the round solver.
+   quiet round), and their nodes are queued. Solving stops once the queue is empty with no new
+   unresolved decorator sites. `CallGraphPass(solver="worklist")` reports `self_fixpoint = True`,
+   so `pipeline.run_passes` does not step it again unless another pass changes after it.
 
 The results equal the round solver's, except where a function uses up its context budget.
 There, the visiting order decides which contexts are created before the widened node `f[*]`

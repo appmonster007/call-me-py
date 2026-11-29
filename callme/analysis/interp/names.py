@@ -6,7 +6,6 @@ from abc import ABC
 from collections.abc import Mapping, Sequence
 from typing import Final
 
-from ...frontend import make_site
 from ...model import (
     EMPTY,
     Alloc,
@@ -334,12 +333,11 @@ class NameLayer(BaseLayer, ABC):
         if isinstance(t, ast.Name):
             self.bind(t.id, vals)
         elif isinstance(t, ast.Attribute):
-            self.set_attr(self.eval(t.value), t.attr, vals, make_site(self.info.id, t, "attr"))
+            self.set_attr(self.eval(t.value), t.attr, vals, self.site(t, "attr"))
         elif isinstance(t, ast.Subscript):
             slc = self.eval(t.slice)
             obj = self.eval(t.value)
-            found, _ = self.invoke_dunder(obj, "__setitem__", [slc, vals],
-                                          make_site(self.info.id, t, "op"))
+            found, _ = self.invoke_dunder(obj, "__setitem__", [slc, vals], self.site(t, "op"))
             boxes = obj | self.container_boxes(obj, "__setitem__")
             self.store(t.value, boxes, vals, fallback=not found)
             self.state.add_dict_keys(boxes, slc)
@@ -474,7 +472,7 @@ class NameLayer(BaseLayer, ABC):
         v = self.eval(expr)
         if isinstance(expr, _LITERAL_CONTAINERS):
             return self.state.elements(v)
-        return self.iterate(v, make_site(self.info.id, expr, "iter"), is_async=is_async)
+        return self.iterate(v, self.site(expr, "iter"), is_async=is_async)
 
     def _must_kills(self, tok: Closure) -> frozenset[str]:
         """Return the locals of `self.info.id` that calling closure `tok` definitely overwrites.

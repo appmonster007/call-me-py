@@ -4,7 +4,7 @@ from __future__ import annotations
 import ast
 from typing import Final
 
-from ...frontend import def_annotations, make_site
+from ...frontend import def_annotations
 from ...model import EMPTY, Builtin, ClassId, ClassObj, Site, Vals, token_label
 from ...stubs import CONTAINER_BASES
 from .names import inexact_key
@@ -24,7 +24,7 @@ class DefLayer(StmtLayer):
         `EMPTY` is returned so that decorator factories whose return value has not converged yet
         do not leak spurious identity bindings on early rounds.
         """
-        site = make_site(self.info.id, dec, "decorator")
+        site = self.site(dec, "decorator")
         if callee:
             self.empty_decos.discard(site)
             return self.apply(callee, [vals], None, {}, None, site)

@@ -88,9 +88,10 @@ read side by side. Packages only use the packages before them:
     summaries, a function's contexts, class and instance attributes, the heap, the class
     hierarchy.
   - A join that grows a key queues the nodes that read it.
-  - When the queue is empty, unresolved decorators are confirmed as the identity, and one full
-    round confirms the fixpoint. So the solver stops on the same condition as the round
-    solver.
+  - When the queue is empty, unresolved decorators are confirmed as the identity and their
+    nodes are queued; solving stops once the queue is empty with no new unresolved decorators.
+    `CallGraphPass` reports `self_fixpoint() == true` for `Solver::Worklist`, so `run_passes`
+    does not step it again unless another pass changes after it.
   - It gives the round solver's results on every input checked. They can differ only where a
     function runs out of contexts, because the visiting order then decides which contexts are
     created first.

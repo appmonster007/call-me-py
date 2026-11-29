@@ -5,7 +5,7 @@ import ast
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Final, override
 
-from ...frontend import CompNode, make_site
+from ...frontend import CompNode
 from ...model import EMPTY, Closure, FuncId, Vals
 from ...stubs import MUTATOR_KINDS, boxes_of, holds_box
 from ..state import Env, join_envs, mk_closure
@@ -105,7 +105,7 @@ class ExprLayer(AttributeLayer):
                 kwstar = (kwstar or EMPTY) | self.state.deref(v)
             else:
                 kws[k.arg] = kws.get(k.arg, EMPTY) | v
-        out = self.apply(callee, pos, star, kws, kwstar, make_site(self.info.id, e), exact=exact)
+        out = self.apply(callee, pos, star, kws, kwstar, self.site(e), exact=exact)
         if recv is not None and isinstance(e.func, ast.Attribute):
             kinds = MUTATOR_KINDS.get(e.func.attr, ())
             if kinds:  # an instance of a container subclass stands for its boxes
@@ -228,7 +228,7 @@ class ExprLayer(AttributeLayer):
     def e_Await(self, e: ast.Await) -> Vals:
         """Evaluate `await x`: call `__await__` if defined, otherwise return `x` itself."""
         v = self.eval(e.value)
-        found, out = self.invoke_dunder(v, "__await__", [], make_site(self.info.id, e, "op"))
+        found, out = self.invoke_dunder(v, "__await__", [], self.site(e, "op"))
         return out if found else v
 
     def e_Yield(self, e: ast.Yield | ast.YieldFrom) -> Vals:

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ast
 
-from ...frontend import make_site
 from ...model import EMPTY, Alloc, Box, Builtin, Instance, Token, Vals
 from ...stubs import STUBS
 from .expressions import ExprLayer
@@ -59,7 +58,7 @@ class OperatorLayer(ExprLayer):
 
     def _subscript_load(self, val: Vals, slc: Vals, e: ast.Subscript) -> Vals:
         """Read `val[slc]` at `e`: call `__getitem__` on instances/stubs and deref containers."""
-        site = make_site(self.info.id, e, "op")
+        site = self.site(e, "op")
         out = EMPTY
         rest: set[Token] = set()
         self._weak_depth += 1
@@ -104,7 +103,7 @@ class OperatorLayer(ExprLayer):
         spec = BINOP_DUNDERS.get(type(e.op))
         if spec is None:
             return EMPTY
-        site = make_site(self.info.id, e, "op")
+        site = self.site(e, "op")
         found, out = self.invoke_dunder(left, spec[0], [right], site)
         if not found:
             found, out = self.invoke_dunder(right, spec[1], [left], site)
@@ -131,7 +130,7 @@ class OperatorLayer(ExprLayer):
         `not a` calls `__bool__`, or `__len__` when no class defines it, and returns `EMPTY`.
         """
         v = self.eval(e.operand)
-        site = make_site(self.info.id, e, "op")
+        site = self.site(e, "op")
         if isinstance(e.op, ast.Not):
             found, _ = self.invoke_dunder(v, "__bool__", [], site)
             if not found:
@@ -150,7 +149,7 @@ class OperatorLayer(ExprLayer):
         the first; `in` and `not in` call `b.__contains__(a)`.
         """
         left = self.eval(e.left)
-        site = make_site(self.info.id, e, "op")
+        site = self.site(e, "op")
         for i, (op, comp) in enumerate(zip(e.ops, e.comparators)):
             if i > 0:
                 self._weak_depth += 1
@@ -178,7 +177,7 @@ class OperatorLayer(ExprLayer):
         """
         v = self.eval(e.value)
         self.eval(e.format_spec)
-        site = make_site(self.info.id, e, "op")
+        site = self.site(e, "op")
         if e.conversion == ord("r"):
             self.invoke_dunder(v, "__repr__", [], site)
         elif e.conversion == ord("s"):
@@ -220,7 +219,7 @@ class OperatorLayer(ExprLayer):
         spec = BINOP_DUNDERS.get(type(s.op))
         res = EMPTY
         if spec is not None:
-            site = make_site(self.info.id, s.value, "op")
+            site = self.site(s.value, "op")
             found, res = self.invoke_dunder(lhs, spec[2], [rhs], site)
             if not found:
                 found, res = self.invoke_dunder(lhs, spec[0], [rhs], site)
@@ -237,10 +236,10 @@ class OperatorLayer(ExprLayer):
         if isinstance(s.target, ast.Name):
             self.bind(s.target.id, new_val)
         elif isinstance(s.target, ast.Attribute):
-            self.set_attr(obj, s.target.attr, new_val, make_site(self.info.id, s.target, "attr"))
+            self.set_attr(obj, s.target.attr, new_val, self.site(s.target, "attr"))
         elif isinstance(s.target, ast.Subscript):
             found, _ = self.invoke_dunder(obj, "__setitem__", [slc, new_val],
-                                          make_site(self.info.id, s.target, "op"))
+                                          self.site(s.target, "op"))
             boxes = obj | self.container_boxes(obj, "__setitem__")
             self.store(s.target.value, boxes, new_val, fallback=not found)
             self.state.add_dict_keys(boxes, slc)

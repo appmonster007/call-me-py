@@ -4,9 +4,7 @@ from __future__ import annotations
 import ast
 from typing import Final
 
-from ...frontend import make_site
-from ...model import (EMPTY, Box, Builtin, ClassId, ClassObj, Instance, Site, Token, Vals,
-                      is_widen_kind)
+from ...model import EMPTY, Box, Builtin, ClassId, ClassObj, Instance, Site, Token, Vals
 from ...stubs import dataclass_match_args
 from .definitions import DefLayer
 
@@ -38,7 +36,7 @@ class PatternLayer(DefLayer):
             self.eval(p.value)
             return vals
         if isinstance(p, ast.MatchSequence):
-            elems = self.iterate(vals, make_site(self.info.id, p, "iter"))
+            elems = self.iterate(vals, self.site(p, "iter"))
             for sub in p.patterns:
                 if isinstance(sub, ast.MatchStar):
                     if sub.name is not None:
@@ -79,7 +77,7 @@ class PatternLayer(DefLayer):
         """
         classes = self.eval(p.cls)
         objs = self._instances_of(vals, classes)
-        site = make_site(self.info.id, p, "attr")
+        site = self.site(p, "attr")
         for i, sub in enumerate(p.patterns):
             self.match_pattern(sub, self._positional(classes, objs, i, site), binds)
         for name, sub in zip(p.kwd_attrs, p.kwd_patterns):
@@ -105,7 +103,7 @@ class PatternLayer(DefLayer):
                 keep = any(not wanted.isdisjoint(self.state.mro(m))
                            for m in self.state.get_metaclasses(t.cls))
             else:
-                keep = isinstance(t, Box) and is_widen_kind(t.kind)
+                keep = isinstance(t, Box) and t.widen
             if keep:
                 out.append(t)
         return frozenset(out)

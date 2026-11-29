@@ -64,8 +64,8 @@ pub struct Deps {
     pub current: Option<NodeId>,
     /// the nodes that read each key
     pub readers: FxHashMap<DepKey, FxHashSet<NodeId>>,
-    /// keys that grew since the solver last looked
-    pub dirty: Vec<DepKey>,
+    /// readers of keys that grew since the solver last looked, snapshotted when the key grew
+    pub stale: FxHashSet<NodeId>,
     /// nodes registered since the solver last looked
     pub registered: Vec<NodeId>,
 }

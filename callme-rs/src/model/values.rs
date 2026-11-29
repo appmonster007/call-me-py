@@ -139,11 +139,13 @@ pub enum Token {
 }
 
 /// Return True if `Box.kind` marks an internal heap box created to widen deep tokens.
+#[inline]
 pub fn is_widen_kind(kind: &str) -> bool {
     kind == "widen" || kind.starts_with("widen:")
 }
 
 /// Return True if token `t` is an internal heap `Box` created to widen deep tokens.
+#[inline]
 pub fn is_widen_box(v: &Values, t: TokId) -> bool {
     matches!(v.get(t), Token::Box { kind, .. } if is_widen_kind(kind))
 }

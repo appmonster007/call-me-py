@@ -211,7 +211,7 @@ contexts.
 | `bases`, `metaclasses` | `ClassId -> ...` | per base expression, the user classes it may be (`None`: no user class), and the direct user metaclasses (`State.mros` computes and caches one MRO per choice of bases, `analysis/mro.py`) |
 | `builtin_bases` | `ClassId -> set[str]` | the `Box` kinds of a class's builtin container bases (`class L(list)`: `list`); an instance of it or of a subclass stands for a box of each kind allocated with it (`State.container_kinds`, `State.backing_boxes`) |
 | `unknown_decos` | `set[tuple[Node, Site]]` | decorator sites confirmed unresolved after fixpoint convergence, treated as identity |
-| `pending_decos` | `set[tuple[Node, Site]]` | transient: decorator sites that evaluated to `EMPTY` in the current round, confirmed into `unknown_decos` once the solver is quiet |
+| `pending_decos` | `dict[Node, set[Site]]` | transient: decorator sites per node that evaluated to `EMPTY` in the current run, confirmed into `unknown_decos` once the solver is quiet |
 | `fresh` | `set[Node]` | registered nodes not analysed yet, which `solver.visit` analyses nested when a call reaches them; copied, not saved (a loaded state has none) or compared |
 | `changed` | `bool` | set by any write that grew something during the current round |
 | `deps` | `Deps \| None` | transient: while the worklist solver runs, who read which `DepKey` and which keys grew; not copied, saved or compared |

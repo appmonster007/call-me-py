@@ -10,7 +10,7 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from pathlib import PurePath
 
-from ..model import ClassId, FuncId, module_name
+from ..model import ClassId, FuncId, Site, module_name
 from .cfg import build_cfg
 from .program import COMP_NODES, FUNC_NODES, MODULE_NAME, ClassInfo, FuncInfo, ModuleInfo, Program, Sig
 from .scopes import (
@@ -312,7 +312,17 @@ class ProgramBuilder:
     def finish(self, entries: Sequence[ModuleInfo]) -> Program:
         """Link star imports, build every CFG, and return the `Program` rooted at `entries`."""
         self.link_star_imports()
-        cfgs = {fid: build_cfg(fid, info.node, info.body, make_site,
+        site_cache: dict[tuple[int, str], Site] = {}
+
+        def cached_site(caller: FuncId, node: ast.expr | ast.pattern, kind: str = "call") -> Site:
+            """Return `make_site(caller, node, kind)`, populating `site_cache` for reuse."""
+            key = (id(node), kind)
+            cached = site_cache.get(key)
+            if cached is None:
+                cached = site_cache[key] = make_site(caller, node, kind)
+            return cached
+
+        cfgs = {fid: build_cfg(fid, info.node, info.body, cached_site,
                                not self.modules[fid.module].future_annotations)
                 for fid, info in self.funcs.items()}
         first = entries[0]
@@ -321,7 +331,7 @@ class ProgramBuilder:
         assert tree is not None
         return Program(first.file, tree, first.func, self.funcs, self.by_node, self.classes,
                        self.class_by_node, cfgs, fingerprint(self.sources), self.modules,
-                       tuple(e.func for e in entries if e.func is not None))
+                       tuple(e.func for e in entries if e.func is not None), site_cache)
 
 
 def build_program(source: str, filename: str = "<string>") -> Program:

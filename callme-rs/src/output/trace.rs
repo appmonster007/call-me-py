@@ -354,6 +354,9 @@ mod tests {
                     assert!(!t.phases.is_empty() && t.phases[0].start == 0);
                     assert!(t.visits.iter().all(|v| v.phase < t.phases.len()));
                     assert!(t.visits.iter().all(|v| v.changed == (!v.grew.is_empty() || v.edges > 0)));
+                    if solver == crate::analysis::Solver::Worklist {
+                        assert_eq!(t.run, 1);
+                    }
                 }
             }
         }

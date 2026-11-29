@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import ast
+from typing import TYPE_CHECKING
 
 from ..model import FuncId, Site
-from .program import Program
+
+if TYPE_CHECKING:
+    from .program import Program
 
 
 def make_site(caller: FuncId, node: ast.expr | ast.pattern, kind: str = "call") -> Site:

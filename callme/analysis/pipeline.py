@@ -96,13 +96,20 @@ class Facts:
                 and all(v.same_result(other.states[k]) for k, v in self.states.items()))
 
 
+def _self_fixpoint(p: Pass) -> bool:
+    """Return True if a single `p.step` already runs pass `p` to its own fixpoint."""
+    return bool(getattr(p, "self_fixpoint", False))
+
+
 def run_passes(prog: Program, passes: Iterable[Pass], facts: Facts | None = None, *,
                max_rounds: int = 10_000, inplace: bool = False,
                on_round: Callable[[int, Facts], None] | None = None) -> Facts:
-    """Step all `passes` in rounds until none of them changes, and return the facts.
+    """Step all `passes` in rounds until none needs another step, and return the facts.
 
-    Each pass is initialised first (`Pass.init`), then every round steps each pass once, in
-    order. States of passes that are not listed are kept as they are.
+    Each pass is initialised first (`Pass.init`), then every round steps each pass that still
+    needs to run, in order. A pass whose `self_fixpoint` attribute is True already converges in
+    one `step`, so it is not stepped again unless another pass changes after it; other passes
+    run again after any change. States of passes that are not listed are kept as they are.
 
     facts       earlier results for the same program to resume from; raises `ValueError` if
                 they were produced for another program or version of it
@@ -120,12 +127,18 @@ def run_passes(prog: Program, passes: Iterable[Pass], facts: Facts | None = None
             facts = facts.copy()
     for p in passes:
         facts.states[p.name] = p.init(prog, facts, facts.states.get(p.name))
+    dirty = [True] * len(passes)
     for rnd in range(max_rounds):
-        changed = False
-        for p in passes:
-            changed = p.step(prog, facts) or changed
+        for i, p in enumerate(passes):
+            if not dirty[i]:
+                continue
+            dirty[i] = False
+            if p.step(prog, facts):
+                for j in range(len(passes)):
+                    if j != i or not _self_fixpoint(p):
+                        dirty[j] = True
         if on_round is not None:
             on_round(rnd, facts)
-        if not changed:
+        if not any(dirty):
             return facts
     raise RuntimeError(f"passes did not converge: {[p.name for p in passes]}")

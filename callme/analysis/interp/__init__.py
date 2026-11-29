@@ -77,17 +77,20 @@ def analyze(node: Node, state: State, prog: Program, env: Env | None = None,
     """
     it = Interp(prog, state, node)
     it.nest = nest
-    state.read(("entry", node))
-    state.read(("env", node))
+    if node.ctx.merged:
+        state.read(("entry", node))
+    if not state.flow:
+        state.read(("env", node))
     state.read(("extern", node.func))
     it.env = dict(state.entry.get(node, {})) if node.ctx.merged else dict(node.ctx.params)
     known = state.envs.get(node, {}) if env is None else env
     if state.flow:  # callee writes are applied at call sites; `known` only joins the summary
         it.summary = join_envs([it.env, state.extern.get(node.func, {}), known])
         it.run()
-        for site in it.empty_decos:
-            if (node, site) not in state.unknown_decos:
-                state.pending_decos.add((node, site))
+        if it.empty_decos:
+            pending = {site for site in it.empty_decos if (node, site) not in state.unknown_decos}
+            if pending:
+                state.pending_decos.setdefault(node, set()).update(pending)
         return it.summary, it.ret, it.calls
     for name, vals in state.extern.get(node.func, {}).items():  # global / nonlocal writes
         it.env[name] = it.env.get(name, EMPTY) | vals
@@ -98,9 +101,10 @@ def analyze(node: Node, state: State, prog: Program, env: Env | None = None,
         it.ret, it.calls, it.empty_decos = EMPTY, [], set()
         it.run()
         if it.env == snapshot:
-            for site in it.empty_decos:
-                if (node, site) not in state.unknown_decos:
-                    state.pending_decos.add((node, site))
+            if it.empty_decos:
+                pending = {site for site in it.empty_decos if (node, site) not in state.unknown_decos}
+                if pending:
+                    state.pending_decos.setdefault(node, set()).update(pending)
             for tok, defaults in it.pending_defaults.items():
                 state.add_defaults(tok, defaults)
             return it.env, it.ret, it.calls

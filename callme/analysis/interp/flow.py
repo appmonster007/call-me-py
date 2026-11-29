@@ -5,7 +5,7 @@ import ast
 from collections.abc import Callable, Iterable, Sequence
 from typing import Final
 
-from ...frontend import make_site, pattern_names
+from ...frontend import pattern_names
 from ...model import EMPTY, Site, Vals
 from ..state import Env, join_envs
 from .base import End, LoopFrame
@@ -189,7 +189,7 @@ class FlowLayer(PatternLayer):
         exits: list[tuple[Vals, Site]] = []
         for it in s.items:
             v = self.eval(it.context_expr)
-            site = make_site(self.info.id, it.context_expr, "with")
+            site = self.site(it.context_expr, "with")
             found, entered = self.invoke_dunder(v, enter_name, [], site)
             exits.append((v, site))
             if it.optional_vars is not None:

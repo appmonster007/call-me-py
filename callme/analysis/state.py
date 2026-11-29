@@ -26,7 +26,6 @@ from ..model import (
     ParamState,
     Site,
     Vals,
-    is_widen_kind,
     keys_box,
 )
 from ..stubs import DEFAULTDICT_HOOK
@@ -68,7 +67,7 @@ class State:
     metaclasses: dict[ClassId, set[ClassId]]  # direct user metaclass(es) per class
     builtin_bases: dict[ClassId, set[str]]  # box kinds of the builtin container bases per class
     unknown_decos: set[tuple[Node, Site]]  # decorator sites confirmed unresolved -> identity
-    pending_decos: set[tuple[Node, Site]]  # transient: empty decorator sites seen in current round
+    pending_decos: dict[Node, set[Site]]  # transient: empty decorator sites seen per node
     fresh: set[Node]  # registered nodes not analysed yet (`solver.visit` analyses them nested)
     _mro_cache: dict[ClassId, Mro]
     _kinds_cache: dict[ClassId, frozenset[str]]
@@ -103,7 +102,7 @@ class State:
         self.metaclasses = {}
         self.builtin_bases = {}
         self.unknown_decos = set()
-        self.pending_decos = set()
+        self.pending_decos = {}
         self.fresh = set()
         self._mro_cache = {}
         self._kinds_cache = {}
@@ -149,14 +148,23 @@ class State:
     def read(self, key: DepKey) -> None:
         """Record that the node being analysed reads `key` (only while the worklist solver runs)."""
         d = self.deps
-        if d is not None and d.current is not None:
-            d.readers.setdefault(key, {})[d.current] = None
+        if d is not None:
+            cur = d.current
+            if cur is not None:
+                readers = d.readers.get(key)
+                if readers is None:
+                    d.readers[key] = {cur: None}
+                else:
+                    readers[cur] = None
 
     def grew(self, key: DepKey) -> None:
-        """Record that `key` grew: set `changed`, and tell the worklist solver."""
+        """Record that `key` grew: set `changed`, and mark its current readers stale."""
         self.changed = True
-        if self.deps is not None:
-            self.deps.dirty.append(key)
+        d = self.deps
+        if d is not None:
+            readers = d.readers.get(key)
+            if readers:
+                d.stale.update(readers)
 
     def add_defaults(self, tok: Closure, env: Env) -> None:
         """Join `env`, default values by parameter name, into those of closure `tok`.
@@ -277,10 +285,10 @@ class State:
                 todo += backing
         if not todo:
             return vals
-        has_widen = any(is_widen_kind(t.kind) for t in todo)
+        has_widen = any(t.widen for t in todo)
         if not self.heap and self.deps is None and not has_widen and not backing:
             return vals
-        out = ({t for t in vals if not (isinstance(t, Box) and is_widen_kind(t.kind))}
+        out = ({t for t in vals if not (isinstance(t, Box) and t.widen)}
                if has_widen else set(vals))
         out.update(backing)
         seen: set[Box] = set()
@@ -297,10 +305,10 @@ class State:
                 if isinstance(t, Box):
                     if t not in seen:
                         todo.append(t)
-                    if is_widen_kind(t.kind):
+                    if t.widen:
                         stored_has_widen = True
             if stored_has_widen:
-                out.update(t for t in stored if not (isinstance(t, Box) and is_widen_kind(t.kind)))
+                out.update(t for t in stored if not (isinstance(t, Box) and t.widen))
             else:
                 out.update(stored)
         res = frozenset(out)
@@ -308,6 +316,9 @@ class State:
         if self.deps is not None:
             for b in boxes:
                 self.read(("heap", b))
+        elif not hier and not self.builtin_bases:
+            # keep the cache sound if the worklist solver runs later on this state
+            hier = any(isinstance(t, Instance) for t in vals)
         self._deref_cache[vals] = (res, boxes, hier)
         return res
 
@@ -495,7 +506,7 @@ class State:
         m = self._mro_cache.get(cls)
         if m is None:
             m = self._mro(cls)
-        else:
+        elif self.deps is not None:
             self.read(("hierarchy", None))
         single = m.single
         if single is not None and after is None:  # the common case, inlined

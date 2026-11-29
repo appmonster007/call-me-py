@@ -52,6 +52,13 @@ pub trait Pass {
     /// A step may read the states of other passes in `facts`, and it only joins, so results
     /// never shrink.
     fn step(&self, prog: &Program, facts: &mut Facts) -> Result<bool>;
+
+    /// Return True if a single `step` already runs this pass to its own fixpoint.
+    ///
+    /// `run_passes` then skips running it again unless another pass changes after it.
+    fn self_fixpoint(&self) -> bool {
+        false
+    }
 }
 
 /// The states of all passes for one program version, keyed by pass name.
@@ -118,10 +125,12 @@ pub fn short_type<T>() -> &'static str {
     full.rsplit("::").next().unwrap_or(full)
 }
 
-/// Step all `passes` in rounds until none of them changes, and return the facts.
+/// Step all `passes` in rounds until none needs another step, and return the facts.
 ///
-/// Each pass is initialised first (`Pass::init`), then every round steps each pass once, in
-/// order. States of passes that are not listed are kept as they are.
+/// Each pass is initialised first (`Pass::init`), then every round steps each pass that still
+/// needs to run, in order. A pass whose `self_fixpoint` is true already converges in one
+/// `step`, so it is not stepped again unless another pass changes after it; other passes run
+/// again after any change. States of passes that are not listed are kept as they are.
 ///
 /// ```text
 /// facts       earlier results for the same program to resume from (taken by value; pass a
@@ -162,15 +171,26 @@ pub fn run_passes(
             }
         }
     }
+    let mut dirty = vec![true; passes.len()];
     for rnd in 0..max_rounds {
-        let mut changed = false;
-        for p in passes {
-            changed = p.step(prog, &mut facts)? || changed;
+        for (i, p) in passes.iter().enumerate() {
+            if !dirty[i] {
+                continue;
+            }
+            dirty[i] = false;
+            if p.step(prog, &mut facts)? {
+                let sf = p.self_fixpoint();
+                for (j, d) in dirty.iter_mut().enumerate() {
+                    if j != i || !sf {
+                        *d = true;
+                    }
+                }
+            }
         }
         if let Some(f) = on_round.as_mut() {
             f(rnd, &facts);
         }
-        if !changed {
+        if !dirty.iter().any(|&d| d) {
             return Ok(facts);
         }
     }

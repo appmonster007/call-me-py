@@ -74,10 +74,10 @@ Rules:
 - **Reads.** Read state through a `State` method that records the read (`lookup_class_attr`,
   `surely_has_class_attr`, `class_attr_items`, `inst_attr`, `mro`, `deref`, `dict_keys`,
   `union_env`), or call `State.read(key)` before reading a table directly (`envs`, `ret`,
-  `inst_attrs`, ...). The worklist solver re-analyses a node only when something it read grows. A
-  read it was not told about makes it fall back to a full re-run with a `RuntimeWarning`, which
-  fails `tests/test_worklist.py`. Stubs use only the `HostState` methods, which already record
-  their reads.
+  `inst_attrs`, ...). The worklist solver re-analyses a node only when something it read grows;
+  a missed read leaves the state short of a fixpoint, which `tests/test_worklist.py` catches
+  with a post-solve `solver.step` check and comparison against the round solver. Stubs use only
+  the `HostState` methods, which already record their reads.
 - **Tests.** `tests/test_cfg.py` checks every case for well-formed CFGs and for edge sites
   that match the listed sites.
 

@@ -41,11 +41,12 @@ class Deps:
 
     current     the node being analysed, whose reads are recorded (set by `solver.visit`)
     readers     the nodes that read each key
-    dirty       keys that grew since the solver last looked
+    stale       readers of keys that grew since the solver last looked, snapshotted when the
+                key grew so a caller that reads a fresh callee's result afterwards is not queued
     registered  nodes registered since the solver last looked
     """
 
     current: Node | None = None
     readers: dict[DepKey, dict[Node, None]] = field(default_factory=dict[DepKey, dict[Node, None]])
-    dirty: list[DepKey] = field(default_factory=list[DepKey])
+    stale: dict[Node, None] = field(default_factory=dict[Node, None])
     registered: list[Node] = field(default_factory=list[Node])

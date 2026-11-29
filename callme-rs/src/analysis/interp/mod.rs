@@ -80,8 +80,12 @@ pub fn analyze(
 ) -> (Env, Vals, Calls) {
     let ctx = state.ctx_of(node).clone();
     let func = state.values.node_func(node);
-    state.read(DepKey::Entry(node));
-    state.read(DepKey::Env(node));
+    if ctx.merged {
+        state.read(DepKey::Entry(node));
+    }
+    if !state.flow {
+        state.read(DepKey::Env(node));
+    }
     state.read(DepKey::Extern(func));
     let start: Env = if ctx.merged {
         state.entry.get(node).cloned().unwrap_or_default()
@@ -105,7 +109,7 @@ pub fn analyze(
         let (summary, ret, calls) = (std::mem::take(&mut it.summary), it.ret, std::mem::take(&mut it.calls));
         for site in pending {
             if !state.unknown_decos.contains(&(node, site)) {
-                state.pending_decos.insert((node, site));
+                state.pending_decos.entry(node).or_default().insert(site);
             }
         }
         return (summary, ret, calls);
@@ -129,7 +133,7 @@ pub fn analyze(
             let (env, ret, calls) = (std::mem::take(&mut it.env), it.ret, std::mem::take(&mut it.calls));
             for site in pending {
                 if !state.unknown_decos.contains(&(node, site)) {
-                    state.pending_decos.insert((node, site));
+                    state.pending_decos.entry(node).or_default().insert(site);
                 }
             }
             for (tok, env) in &defaults {

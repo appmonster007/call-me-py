@@ -1,13 +1,12 @@
 """The worklist solver reaches the round solver's fixpoint, and tracks every dependency it needs.
 
-Every test runs with `RuntimeWarning` as an error, so a node read that `State` does not record
-(which `solve_worklist` reports with a warning before falling back to a full re-run) fails it.
+Every `test_worklist_matches_rounds` run checks `not step(prog, worklist.copy()).changed`
+afterwards, so any `State` read that is not recorded fails the test.
 """
 from __future__ import annotations
 
+import ast
 import json
-import warnings
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +14,7 @@ import pytest
 
 from callme import CallGraphPass, run_passes
 from callme.__main__ import main as cli
-from callme.analysis import Facts, PassState, State, init_state, solve, solve_worklist
+from callme.analysis import Facts, PassState, State, init_state, solve, solve_worklist, step
 from callme.frontend import Program, build_program, parse_file
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
@@ -29,20 +28,13 @@ def _id(p: Path) -> str:
     return str(p.relative_to(EXAMPLES).with_suffix(""))
 
 
-@pytest.fixture(autouse=True)
-def _missed_dependencies_fail() -> Iterator[None]:
-    """Turn the worklist's missed-dependency warning into an error for every test."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", RuntimeWarning)
-        yield
-
-
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("path", ENTRIES, ids=_id)
 def test_worklist_matches_rounds(path: Path, mode: str) -> None:
     prog = parse_file(path)
     rounds = solve(prog, **MODES[mode])
     worklist = solve(prog, solver="worklist", **MODES[mode])
+    assert not step(prog, worklist.copy()).changed, "worklist missed a dependency"
     assert worklist.same_result(rounds)
     assert worklist.deps is None and not worklist.pending_decos
 
@@ -56,10 +48,72 @@ def test_worklist_fixpoint_is_stable(path: Path) -> None:
     assert again.same_result(s)
 
 
+def test_worklist_converges_in_one_pipeline_round() -> None:
+    prog = parse_file(EXAMPLES / "project-1" / "main.py")
+    seen: list[int] = []
+    s = solve(prog, solver="worklist", max_rounds=1, on_round=lambda r, _st: seen.append(r))
+    assert seen == [0]
+    assert not step(prog, s.copy()).changed
+    assert s.same_result(solve(prog))
+
+
+def test_flow_worklist_does_not_self_requeue_on_own_env() -> None:
+    """In flow mode, growing a node's own summary does not re-queue that node itself."""
+    prog = build_program("def f(x):\n    y = x\n    return y\ndef g(): pass\nf(g)\n", "t.py")
+    from visualize import Tables, record
+    tr = record(prog, "worklist", Tables())
+    assert len(tr.visits) == len(tr.state.order)
+    assert not step(prog, tr.state.copy()).changed
+    assert tr.state.same_result(solve(prog))
+
+
+def test_program_site_cache_reuses_sites() -> None:
+    """`Program.site` returns the same `Site` object for repeated lookups of an AST node."""
+    prog = build_program("def f(): pass\nf()\n", "t.py")
+    call_stmt = prog.tree.body[1]
+    assert isinstance(call_stmt, ast.Expr)
+    a = prog.site(prog.module, call_stmt.value)
+    b = prog.site(prog.module, call_stmt.value)
+    assert a is b
+
+
 def test_worklist_resumes_a_round_solver_state() -> None:
     prog = build_program("def f(): pass\ndef dead(): f()\nf()\n", "t.py")
     chained = solve(prog, solve(prog), include_unreachable=True, solver="worklist")
+    assert not step(prog, chained.copy()).changed
     assert chained.same_result(solve(prog, include_unreachable=True))
+
+
+def test_worklist_resumes_rounds_state_inplace_with_cached_deref() -> None:
+    """A `_deref_cache` entry populated during a rounds run still records hierarchy reads."""
+    src = """
+def f(): pass
+def sink(a=None): pass
+
+other = []
+other.append(f)
+
+Base = None
+class C(Base):
+    pass
+
+def use(x, s):
+    s(**x)
+
+c = C()
+use([c], sink)
+
+def dead():
+    global Base
+    Base = list
+    c.append(f)
+"""
+    prog = build_program(src, "t.py")
+    s1 = solve(prog, solver="rounds", flow_sensitive=False)
+    expected = solve(prog, s1.copy(), include_unreachable=True, solver="rounds")
+    s2 = solve(prog, s1, include_unreachable=True, solver="worklist", inplace=True)
+    assert not step(prog, s2.copy()).changed
+    assert s2.same_result(expected)
 
 
 def test_a_new_edge_alone_counts_as_a_change() -> None:

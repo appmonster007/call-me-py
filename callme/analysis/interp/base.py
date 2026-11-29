@@ -167,6 +167,10 @@ class BaseLayer(ABC):
             out.update(self.bind_one(t, owner_cls, receiver))
         return frozenset(out)
 
+    def site(self, node: ast.expr | ast.pattern, kind: str = "call") -> Site:
+        """Return the cached `Site` of `node` as made by `make_site`, for the current function."""
+        return self.prog.site(self.info.id, node, kind)
+
     @abstractmethod
     def eval(self, e: ast.expr | None) -> Vals:
         """Evaluate expression `e` to the values it may have (defined by `ExprLayer.eval`)."""

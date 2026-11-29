@@ -29,7 +29,7 @@ ENTRIES = sorted([*EXAMPLES.glob("*.py"), EXAMPLES / "project-1" / "main.py",
                   *(EXAMPLES / "cases").glob("*/*.py"), *(EXAMPLES / "cases").glob("*/*/main.py")])
 MODES: dict[str, dict[str, Any]] = {
     "flow": {}, "fi-unreachable": {"flow_sensitive": False, "include_unreachable": True}}
-FROM_QUEUE = {"queue", "decorators", "requeue"}
+FROM_QUEUE = {"queue", "decorators"}
 UNRESOLVED_DECORATOR = """
 import nowhere
 def g(): pass
@@ -64,8 +64,10 @@ def _check_run(run: dict[str, Any]) -> None:
     queue: list[int] = []
     head = 0
     ends = [p["start"] for p in phases[1:]] + [len(visits)]
+    if run["name"] == "worklist":
+        assert all(p["run"] == 1 and p["kind"] in FROM_QUEUE for p in phases)
     for k, (p, end) in enumerate(zip(phases, ends)):
-        if p["kind"] in ("round", "confirm"):  # a full round visits every node known at its start
+        if p["kind"] == "round":  # a full round visits every node known at its start
             assert sum(not visits[i][7] for i in range(p["start"], end)) == known, (k, p)
         for i in range(p["start"], end):
             v = visits[i]
@@ -113,14 +115,14 @@ def test_the_rust_trace_is_consistent(path: Path, mode: str, rust_bin: Path) -> 
 
 
 def test_the_solver_functions_are_put_back() -> None:
-    before = (solver_mod.visit, solver_mod.step, worklist_mod.visit, worklist_mod.step,
+    before = (solver_mod.visit, solver_mod.step, worklist_mod.visit,
               worklist_mod.solve_worklist, State.grew)
     prog = build_program("def f(): pass\nf()\n", "t.py")
     record(prog, "rounds", Tables())
     record(prog, "worklist", Tables())
     with pytest.raises(ValueError, match="unknown solver"):  # raised inside the traced solve
         record(prog, "bogus", Tables())  # pyright: ignore[reportArgumentType]
-    after =(solver_mod.visit, solver_mod.step, worklist_mod.visit, worklist_mod.step,
+    after = (solver_mod.visit, solver_mod.step, worklist_mod.visit,
              worklist_mod.solve_worklist, State.grew)
     assert before == after
 

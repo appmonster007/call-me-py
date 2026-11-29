@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 from abc import ABC
 
-from ...frontend import make_site
 from ...model import (
     EMPTY,
     Alloc,
@@ -58,7 +57,7 @@ class AttributeLayer(CallLayer, ABC):
 
         The implicit calls are made at `e`'s "attr" site (`attr_value`).
         """
-        return self.attr_value(v, e.attr, make_site(self.info.id, e, "attr"))
+        return self.attr_value(v, e.attr, self.site(e, "attr"))
 
     def attr_value(self, v: Vals, attr: str, site: Site) -> Vals:
         """Return the value of attribute `attr` of the already evaluated receiver values `v`.

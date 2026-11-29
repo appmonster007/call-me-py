@@ -39,15 +39,12 @@ The phases of a run:
 | `round k` | rounds | one `step`: every node known at the start of the round, in discovery order |
 | `worklist` | worklist | `solve_worklist`: the queue starts with every known node and is drained |
 | `decorators confirmed` | worklist | the queue ran empty and unresolved decorator sites were confirmed as the identity, queuing their nodes |
-| `confirming round` | worklist | one full `step` that checks the fixpoint |
-| `every node requeued` | worklist | the confirming round changed something (a missed dependency), so every node is queued again |
-| `... (pipeline round 2)` | worklist | `run_passes` steps the pass until it reports no change, so `solve_worklist` runs a second time from a full queue |
 
 ## How the trace is recorded
 
 `trace.record` does not re-implement either solver. It calls `callme.analysis.solve` as
 usual, and for the duration of the call it wraps `solver.visit`, `solver.step`,
-`worklist.solve_worklist`, `worklist.step` and `State.grew`, putting them back afterwards.
+`worklist.solve_worklist` and `State.grew`, putting them back afterwards.
 So the trace is exactly what `solve` does, and the state it returns is the normal result.
 
 The worklist's queue is a local variable of `solve_worklist`. At each visit the tracer reads

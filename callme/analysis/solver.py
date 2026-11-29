@@ -129,7 +129,7 @@ def confirm_decorators(state: State) -> bool:
     and clears `pending_decos`. Call it after a round that changed nothing else. Returns True
     if any site is new.
     """
-    new_unknown = state.pending_decos - state.unknown_decos
+    new_unknown = {(n, s) for n, sites in state.pending_decos.items() for s in sites} - state.unknown_decos
     state.pending_decos.clear()
     if not new_unknown:
         return False
@@ -187,6 +187,11 @@ class CallGraphPass:
         return init_state(prog, state, include_unreachable=self.include_unreachable,
                           max_contexts=self.max_contexts, flow_sensitive=self.flow_sensitive)
 
+    @property
+    def self_fixpoint(self) -> bool:
+        """Return True when one `step` already runs this pass to its own fixpoint."""
+        return self.solver == "worklist"
+
     def step(self, prog: Program, facts: Facts) -> bool:
         """Run one solver round (or, with the worklist, the whole fixpoint); return True if it changed."""
         state = facts.get(self.name, State)
@@ -210,8 +215,8 @@ def solve(prog: Program, state: State | None = None, *, include_unreachable: boo
                     cheaper but less precise (see `analysis.interp`)
     max_rounds      maximum number of rounds before raising `RuntimeError`
     solver          "rounds" (default) analyses every node in every round; "worklist"
-                    re-analyses only the nodes whose inputs changed, then confirms the
-                    fixpoint with one full round (see `worklist.solve_worklist`)
+                    re-analyses only the nodes whose inputs changed (see
+                    `worklist.solve_worklist`)
     on_round        called as `on_round(round, state)` after each round, e.g. to record a trace
     """
     p = CallGraphPass(include_unreachable, max_contexts, flow_sensitive, solver)

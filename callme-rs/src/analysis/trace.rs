@@ -35,10 +35,6 @@ pub enum PhaseKind {
     Queue,
     /// the queue ran empty and unresolved decorator sites were confirmed
     Decorators,
-    /// the worklist's confirming round
-    Confirm,
-    /// the confirming round changed something, so every node is queued again
-    Requeue,
 }
 
 impl PhaseKind {
@@ -48,8 +44,6 @@ impl PhaseKind {
             PhaseKind::Round => "round",
             PhaseKind::Queue => "queue",
             PhaseKind::Decorators => "decorators",
-            PhaseKind::Confirm => "confirm",
-            PhaseKind::Requeue => "requeue",
         }
     }
 }

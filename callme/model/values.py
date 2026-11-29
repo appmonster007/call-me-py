@@ -223,9 +223,11 @@ class Box:
     kind: str
     alloc: Alloc
     depth: int = field(default=0, compare=False)
+    widen: bool = field(init=False, repr=False, compare=False)
     _h: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "widen", is_widen_kind(self.kind))
         object.__setattr__(self, "_h", hash(("box", self.kind, self.alloc)))
 
     @override
@@ -264,7 +266,7 @@ def is_widen_kind(kind: str) -> bool:
 
 def is_widen_box(tok: Token) -> bool:
     """Return True if `tok` is an internal heap `Box` created to widen deep tokens."""
-    return isinstance(tok, Box) and is_widen_kind(tok.kind)
+    return isinstance(tok, Box) and tok.widen
 
 
 def keys_box(box: Box) -> Box:

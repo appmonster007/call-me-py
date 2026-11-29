@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 from collections.abc import Callable, Iterable
 
-from ...frontend import make_site
 from ...model import EMPTY, Alloc, ClassObj, Instance, Property, Vals
 from .names import INEXACT, inexact_key
 from .operators import OperatorLayer
@@ -120,7 +119,7 @@ class StmtLayer(OperatorLayer):
         """
         for t in s.targets:
             if isinstance(t, ast.Attribute):
-                site = make_site(self.info.id, t, "attr")
+                site = self.site(t, "attr")
                 self._weak_depth += 1
                 try:
                     for obj in self.eval(t.value):
@@ -143,7 +142,7 @@ class StmtLayer(OperatorLayer):
             elif isinstance(t, ast.Subscript):
                 slc = self.eval(t.slice)
                 obj = self.eval(t.value)
-                self.invoke_dunder(obj, "__delitem__", [slc], make_site(self.info.id, t, "op"))
+                self.invoke_dunder(obj, "__delitem__", [slc], self.site(t, "op"))
             elif (self.flow and isinstance(t, ast.Name) and not self.class_stack
                   and t.id in self.info.locals):
                 self.env.pop(t.id, None)  # `del x`: x holds nothing until rebound

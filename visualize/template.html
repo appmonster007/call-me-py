@@ -143,9 +143,9 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; margin-
     <h2 id="h-work">Work done</h2>
     <p class="note">A <em>visit</em> is one call of <code>solver.visit</code>, which analyses one node: one
       function in one context. A callee that has never been analysed is visited at once, nested in the
-      visit that calls it, so its return value is known at the call. Both solvers stop after a full round
-      that changes nothing. The worklist solver also runs again in the pipeline's last round, which
-      starts with every node queued.</p>
+      visit that calls it, so its return value is known at the call. The round solver stops after a full
+      round that changes nothing; the worklist solver stops once its queue is empty and no unresolved
+      decorators remain.</p>
     <table class="stats" id="stats"></table>
   </section>
 
@@ -211,8 +211,8 @@ const KIND = {
   defaults: 'default values of',
   class: 'attributes of class', hierarchy: 'class hierarchy', inst: 'attributes of', heap: 'contents of',
 };
-const FROM_QUEUE = new Set(['queue', 'decorators', 'requeue']);
-const SWEEP = new Set(['round', 'confirm']);
+const FROM_QUEUE = new Set(['queue', 'decorators']);
+const SWEEP = new Set(['round']);
 const N = T.nodes.length;
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const el = (tag, cls, text) => {
@@ -263,14 +263,12 @@ function phaseLabel(p) {
     case 'round': return `round ${p.run}`;
     case 'queue': return p.run === 1 ? 'worklist' : `worklist again (pipeline round ${p.run})`;
     case 'decorators': return 'decorators confirmed';
-    case 'confirm': return `confirming round${p.run > 1 ? ` (pipeline round ${p.run})` : ''}`;
-    case 'requeue': return 'every node requeued';
   }
   return p.kind;
 }
 function phaseShort(p) {
-  return {round: `r${p.run}`, queue: p.run === 1 ? 'queue' : `queue ${p.run}`, decorators: 'deco',
-          confirm: 'confirm', requeue: 'requeue'}[p.kind] || p.kind;
+  return {round: `r${p.run}`, queue: p.run === 1 ? 'queue' : `queue ${p.run}`,
+          decorators: 'deco'}[p.kind] || p.kind;
 }
 function phaseText(r, p) {
   const sites = plural(p.decos, 'decorator site');
@@ -283,15 +281,9 @@ function phaseText(r, p) {
     case 'queue':
       return p.run === 1
         ? 'solve_worklist starts with every known node queued. Each visit queues the nodes that read a part of the state it changed.'
-        : `Pipeline round ${p.run}: run_passes steps the pass until it reports no change, so solve_worklist starts over with every node queued.`;
+        : `Pipeline round ${p.run}: solve_worklist runs again with every node queued.`;
     case 'decorators':
       return `The queue ran empty with ${sites} still unresolved. They are confirmed as the identity, and their nodes are queued.`;
-    case 'confirm':
-      return p.useful
-        ? 'The queue is empty. One full round checks the fixpoint, and it changed something: a dependency was missed.'
-        : 'The queue is empty. One full round checks the fixpoint; nothing changes.';
-    case 'requeue':
-      return 'The confirming round changed something, so every node is queued again.';
   }
   return '';
 }
@@ -636,7 +628,7 @@ function renderPanel(P) {
     : pos > r.n ? `finished after ${fmt(r.n)} visits` : `visit ${fmt(k)} of ${fmt(r.n)} · ${phaseLabel(p)}`;
   P.phase.textContent = pos === 0
     ? (r.name === 'worklist' ? 'Not started. The queue holds the roots.' : 'Not started. Only the roots are known.')
-    : pos > r.n ? `Done: a full round changed nothing. ${fmt(r.useful)} of the ${fmt(r.n)} visits changed something.`
+    : pos > r.n ? `Done: ${r.name === 'worklist' ? 'the queue is empty.' : 'a full round changed nothing.'} ${fmt(r.useful)} of the ${fmt(r.n)} visits changed something.`
     : phaseText(r, p);
   P.ev.replaceChildren();
   if (cur) {

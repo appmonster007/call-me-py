@@ -175,8 +175,8 @@ pub struct State {
     pub builtin_bases: Table<ClassId, NameSet>,
     /// decorator sites confirmed unresolved after convergence, treated as the identity
     pub unknown_decos: FxHashSet<(NodeId, Site)>,
-    /// transient: empty decorator sites seen in the current round
-    pub pending_decos: FxHashSet<(NodeId, Site)>,
+    /// transient: empty decorator sites seen per node in the current round
+    pub pending_decos: FxHashMap<NodeId, FxHashSet<Site>>,
     /// registered nodes not analysed yet (`solver::visit_at` analyses them nested); copied,
     /// but neither saved nor compared
     pub fresh: FxHashSet<NodeId>,
@@ -221,7 +221,7 @@ impl State {
             metaclasses: Table::default(),
             builtin_bases: Table::default(),
             unknown_decos: FxHashSet::default(),
-            pending_decos: FxHashSet::default(),
+            pending_decos: FxHashMap::default(),
             fresh: FxHashSet::default(),
             mro_cache: FxHashMap::default(),
             kinds_cache: FxHashMap::default(),
@@ -252,12 +252,14 @@ impl State {
         }
     }
 
-    /// Record that `key` grew: set `changed`, and tell the worklist solver and the trace.
+    /// Record that `key` grew: set `changed`, and mark its current readers stale.
     #[inline]
     pub fn grew(&mut self, key: DepKey) {
         self.changed = true;
-        if let Some(d) = self.deps.as_deref_mut() {
-            d.dirty.push(key);
+        if let Some(d) = self.deps.as_deref_mut()
+            && let Some(readers) = d.readers.get(&key)
+        {
+            d.stale.extend(readers.iter().copied());
         }
         if let Some(t) = self.trace.as_deref_mut() {
             t.grew(key);
@@ -453,6 +455,10 @@ impl State {
         }
         for &b in &seen {
             self.read(DepKey::Heap(b));
+        }
+        if !hier && self.deps.is_none() && self.builtin_bases.is_empty() {
+            // keep the cache sound if the worklist solver runs later on this state
+            hier = self.values.slice(vals).iter().any(|&t| matches!(self.values.get(t), Token::Instance { .. }));
         }
         self.deref_cache.insert(vals, (out, Arc::from(seen), hier));
         out

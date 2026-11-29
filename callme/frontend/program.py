@@ -8,7 +8,8 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 
-from ..model import CFG, ClassId, FuncId
+from ..model import CFG, ClassId, FuncId, Site
+from .sites import make_site
 
 FUNC_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPE_NODES = FUNC_NODES + (ast.Lambda, ast.ClassDef)
@@ -183,6 +184,19 @@ class Program:
     fingerprint: str = ""  # hash of file names + sources; identifies this program version
     modules: dict[str, ModuleInfo] = field(default_factory=dict)
     entries: tuple[FuncId, ...] = ()
+    _site_cache: dict[tuple[int, str], Site] = field(default_factory=dict, repr=False)
+
+    def site(self, caller: FuncId, node: ast.expr | ast.pattern, kind: str = "call") -> Site:
+        """Return `make_site(caller, node, kind)`, computed once per AST node and kind.
+
+        The interpreter builds the same sites (calls, attribute reads, operators, ...) on
+        every visit of a function, and unparsing the AST is the costly part of a site.
+        """
+        key = (id(node), kind)
+        cached = self._site_cache.get(key)
+        if cached is None:
+            cached = self._site_cache[key] = make_site(caller, node, kind)
+        return cached
 
     def nesting_edges(self) -> list[tuple[FuncId, FuncId]]:
         """Return the function-identifier graph as (lexical parent, child) pairs."""

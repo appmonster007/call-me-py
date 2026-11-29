@@ -9,24 +9,20 @@ and newly registered nodes are queued too, unless `solver.visit` already analyse
 nested (their reads are recorded like any other's).
 
 When the queue is empty, the decorator sites that are still unresolved are confirmed as the
-identity (as `solver.step` does after a quiet round), which queues their nodes. Last, one
-full round (`solver.step`) confirms the fixpoint. If it still changes something, a read was
-not tracked: a `RuntimeWarning` reports it, and solving continues with every node queued. The
-solver therefore stops on the same condition as the round solver: a full round that changes
-nothing.
+identity (as `solver.step` does after a quiet round), which queues their nodes. Solving stops
+once the queue is empty with no new unresolved decorator sites.
 
 Results equal the round solver's whenever no function runs out of contexts: the visiting
 order only matters for which contexts are created before a function's budget is used up.
 """
 from __future__ import annotations
 
-import warnings
 from collections import deque
 
 from ..frontend import Program
 from ..model import Node
 from .deps import Deps
-from .solver import step, visit
+from .solver import visit
 from .state import State
 
 
@@ -39,6 +35,7 @@ def solve_worklist(prog: Program, state: State) -> State:
     """
     any_change = False
     deps = state.deps = Deps()
+    state.pending_decos.clear()
     queue: deque[Node] = deque()
     queued: set[Node] = set()
 
@@ -55,39 +52,28 @@ def solve_worklist(prog: Program, state: State) -> State:
             n = queue.popleft()
             queued.discard(n)
             # only the decorator sites of the node's latest run are pending
-            state.pending_decos = {d for d in state.pending_decos if d[0] != n}
+            state.pending_decos.pop(n, None)
             state.changed = False
             grew = visit(prog, state, n)
             any_change = any_change or grew or state.changed
-            for key in deps.dirty:
-                for r in deps.readers.get(key, ()):
-                    enqueue(r)
-            deps.dirty.clear()
+            for r in deps.stale:
+                enqueue(r)
+            deps.stale.clear()
             for r in deps.registered:
                 if r in state.fresh:  # not analysed nested yet
                     enqueue(r)
             deps.registered.clear()
         # the queue is empty: confirm the decorator sites that are still unresolved
-        new = state.pending_decos - state.unknown_decos
-        if new:
-            nodes = {m for m, _ in new}
-            for m in state.order:
-                if m in nodes:
-                    enqueue(m)
-            state.unknown_decos |= new
-            any_change = True
-            continue
-        # one full round confirms the fixpoint
-        step(prog, state)
-        deps.dirty.clear()
-        deps.registered.clear()
-        if not state.changed:
+        new = {(m, s) for m, sites in state.pending_decos.items() for s in sites
+               if (m, s) not in state.unknown_decos}
+        if not new:
             break
-        any_change = True
-        warnings.warn("callme: worklist missed a dependency; continuing with every node queued",
-                      RuntimeWarning, stacklevel=2)
+        nodes = {m for m, _ in new}
         for m in state.order:
-            enqueue(m)
+            if m in nodes:
+                enqueue(m)
+        state.unknown_decos |= new
+        any_change = True
     state.deps = None
     state.pending_decos.clear()
     state.changed = any_change
