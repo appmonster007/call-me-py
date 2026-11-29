@@ -326,7 +326,7 @@ impl Interp<'_> {
                         let set_fn = it.state.lookup_class_attr(cls, name!("__set__"), None);
                         if set_fn != EMPTY {
                             let bound = it.bind_all(set_fn, cls, tok);
-                            it.apply(bound, &[objv, vals], None, &Kws::default(), None, site);
+                            it.apply_discard(bound, &[objv, vals], None, &Kws::default(), None, site);
                             handled = true;
                         }
                     }
@@ -336,7 +336,7 @@ impl Interp<'_> {
             let fsets = fsets.finish(&mut it.state.values);
             let fsets = it.state.deref(fsets);
             if fsets != EMPTY {
-                it.apply(fsets, &[objv, vals], None, &Kws::default(), None, site);
+                it.apply_discard(fsets, &[objv, vals], None, &Kws::default(), None, site);
                 handled = true;
             }
             handled
@@ -356,7 +356,7 @@ impl Interp<'_> {
                     let setattr_fn = self.state.lookup_class_attr(cls, name!("__setattr__"), None);
                     if setattr_fn != EMPTY {
                         let bound = self.bind_all(setattr_fn, cls, t);
-                        self.weakly(|it| it.apply(bound, &[EMPTY, vals], None, &Kws::default(), None, site));
+                        self.weakly(|it| it.apply_discard(bound, &[EMPTY, vals], None, &Kws::default(), None, site));
                         continue;
                     }
                     let cls_vals = self.state.lookup_class_attr(cls, attr, None);
@@ -397,7 +397,7 @@ impl Interp<'_> {
                 let slc = self.eval(&s.slice);
                 let obj = self.eval(&s.value);
                 let site = self.site(t, SiteKind::Op);
-                let (found, _) = self.invoke_dunder(obj, name!("__setitem__"), &[slc, vals], site);
+                let found = self.invoke_dunder_discard(obj, name!("__setitem__"), &[slc, vals], site);
                 let backing = self.container_boxes(obj, name!("__setitem__"));
                 let recv = self.u(obj, backing);
                 self.store(&s.value, recv, vals, !found);
@@ -495,7 +495,12 @@ impl Interp<'_> {
     /// Return whether any token defined it, and the union of the results. A `Builtin` token
     /// matches when `<tok.name>.<name>` is registered in `STUBS`.
     pub fn invoke_dunder(&mut self, recv: Vals, name: Name, pos: &[Vals], site: Site) -> (bool, Vals) {
-        self.invoke_dunder_hits(recv, name, pos, site, None)
+        self.invoke_dunder_inner(recv, name, pos, site, None, true)
+    }
+
+    /// Call special method `name` for side effects, discarding return values; return whether found.
+    pub fn invoke_dunder_discard(&mut self, recv: Vals, name: Name, pos: &[Vals], site: Site) -> bool {
+        self.invoke_dunder_inner(recv, name, pos, site, None, false).0
     }
 
     /// Do what `invoke_dunder` does, and append the tokens that defined `name` to `hits`.
@@ -505,7 +510,20 @@ impl Interp<'_> {
         name: Name,
         pos: &[Vals],
         site: Site,
+        hits: Option<&mut Vec<TokId>>,
+    ) -> (bool, Vals) {
+        self.invoke_dunder_inner(recv, name, pos, site, hits, true)
+    }
+
+    /// Core implementation for `invoke_dunder*`, skipping return reads when `need_value` is false.
+    fn invoke_dunder_inner(
+        &mut self,
+        recv: Vals,
+        name: Name,
+        pos: &[Vals],
+        site: Site,
         mut hits: Option<&mut Vec<TokId>>,
+        need_value: bool,
     ) -> (bool, Vals) {
         self.weakly(|it| {
             let mut found = false;
@@ -520,8 +538,10 @@ impl Interp<'_> {
                                 h.push(t);
                             }
                             let bound = it.bind_all(f, cls, t);
-                            let r = it.apply(bound, pos, None, &Kws::default(), None, site);
-                            out.push(r);
+                            let r = it.apply_with(bound, pos, None, &Kws::default(), None, site, false, need_value);
+                            if need_value {
+                                out.push(r);
+                            }
                         }
                     }
                     Token::Builtin { name: bname, bound, bound_kw } => {
@@ -532,14 +552,16 @@ impl Interp<'_> {
                                 h.push(t);
                             }
                             let callee = it.one(Token::Builtin { name: full, bound, bound_kw });
-                            let r = it.apply(callee, pos, None, &Kws::default(), None, site);
-                            out.push(r);
+                            let r = it.apply_with(callee, pos, None, &Kws::default(), None, site, false, need_value);
+                            if need_value {
+                                out.push(r);
+                            }
                         }
                     }
                     _ => {}
                 }
             }
-            (found, out.finish(&mut it.state.values))
+            (found, if need_value { out.finish(&mut it.state.values) } else { EMPTY })
         })
     }
 

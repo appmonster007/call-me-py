@@ -50,7 +50,7 @@ impl Interp<'_> {
         let mut vals = self.single(c);
         if self.runs_annotations() {
             for ann in def_annotations(s) {
-                self.eval(ann);
+                self.eval_discard(ann);
             }
         }
         for (dec, callee) in s.decorator_list.iter().zip(decs).rev() {
@@ -158,7 +158,7 @@ impl Interp<'_> {
         let init_sub = self.state.lookup_class_attr(cid, name!("__init_subclass__"), Some(cid));
         if init_sub != EMPTY {
             let bound_sub = self.bind_all(init_sub, cid, cls_obj);
-            self.apply(bound_sub, &[], None, &extra_kws, extra_kwstar, cls_site);
+            self.apply_discard(bound_sub, &[], None, &extra_kws, extra_kwstar, cls_site);
         }
         let mut metas = self.state.get_metaclasses(cid);
         let prog = self.prog;
@@ -170,11 +170,25 @@ impl Interp<'_> {
                 let meta_obj = self.state.values.tok(Token::ClassObj(meta_cid));
                 let bound_new = self.bind_all(meta_new, meta_cid, meta_obj);
                 let mv = self.single(meta_obj);
-                self.apply(bound_new, &[mv, EMPTY, bases_val, ns_val], None, &extra_kws, extra_kwstar, cls_site);
+                self.apply_discard(
+                    bound_new,
+                    &[mv, EMPTY, bases_val, ns_val],
+                    None,
+                    &extra_kws,
+                    extra_kwstar,
+                    cls_site,
+                );
             }
             let meta_init = self.state.lookup_class_attr(meta_cid, name!("__init__"), None);
             if meta_init != EMPTY {
-                self.apply(meta_init, &[cls_val, EMPTY, bases_val, ns_val], None, &extra_kws, extra_kwstar, cls_site);
+                self.apply_discard(
+                    meta_init,
+                    &[cls_val, EMPTY, bases_val, ns_val],
+                    None,
+                    &extra_kws,
+                    extra_kwstar,
+                    cls_site,
+                );
             }
         }
 

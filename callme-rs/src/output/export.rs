@@ -27,12 +27,12 @@ fn ctx_json(cg: &CallGraph, node: NodeId) -> Json {
     if c.merged {
         return Json::Obj(vec![("*".into(), Json::List(Vec::new()))]);
     }
-    let mut out: IndexMap<String, Json> = IndexMap::new();
+    let mut out: Vec<(String, Json)> = Vec::with_capacity(c.params.len());
     for &(n, toks) in c.params.iter() {
         let labels = cg.state.values.sorted_labels(&cg.prog, toks, cg.style);
-        out.insert(n.to_string(), Json::List(labels.into_iter().map(Json::Str).collect()));
+        out.push((n.to_string(), Json::List(labels.into_iter().map(Json::Str).collect())));
     }
-    Json::Obj(out.into_iter().collect())
+    Json::Obj(out)
 }
 
 /// Return the call graph as a JSON value, laid out as documented in `docs/output.md`.
@@ -70,11 +70,20 @@ pub fn to_dict(cg: &CallGraph, icfg: bool) -> Json {
         .map(|s| {
             let mut items = vec![("caller".to_owned(), Json::from(cg.name(s.caller)))];
             items.extend(site_json(s));
-            items.push(("targets".into(), Json::List(cg.targets(s).into_iter().map(Json::Str).collect())));
+            let targets = cg
+                .targets_ref(s)
+                .map(|ts| ts.iter().map(|t| Json::Str(t.clone())).collect())
+                .unwrap_or_default();
+            items.push(("targets".into(), Json::List(targets)));
             Json::Obj(items)
         })
         .collect();
-    let edges = cg.function_edges().into_iter().map(|(c, d)| obj! {"caller" => c, "callee" => d}).collect();
+    let fn_edges: BTreeSet<(&str, &str)> = cg
+        .edges
+        .iter()
+        .map(|e| (cg.name(cg.state.values.node_func(e.caller)), cg.name(cg.state.values.node_func(e.callee))))
+        .collect();
+    let edges = fn_edges.into_iter().map(|(c, d)| obj! {"caller" => c, "callee" => d}).collect();
     let contexts = cg
         .nodes
         .iter()

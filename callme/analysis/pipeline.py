@@ -15,6 +15,7 @@ facts, and any pass's output can be fed back as its input.
 """
 from __future__ import annotations
 
+import gc
 from collections.abc import Callable, Iterable, Mapping
 from typing import Protocol, Self
 
@@ -128,17 +129,24 @@ def run_passes(prog: Program, passes: Iterable[Pass], facts: Facts | None = None
     for p in passes:
         facts.states[p.name] = p.init(prog, facts, facts.states.get(p.name))
     dirty = [True] * len(passes)
-    for rnd in range(max_rounds):
-        for i, p in enumerate(passes):
-            if not dirty[i]:
-                continue
-            dirty[i] = False
-            if p.step(prog, facts):
-                for j in range(len(passes)):
-                    if j != i or not _self_fixpoint(p):
-                        dirty[j] = True
-        if on_round is not None:
-            on_round(rnd, facts)
-        if not any(dirty):
-            return facts
+    gc_was_on = gc.isenabled()
+    if gc_was_on:
+        gc.disable()
+    try:
+        for rnd in range(max_rounds):
+            for i, p in enumerate(passes):
+                if not dirty[i]:
+                    continue
+                dirty[i] = False
+                if p.step(prog, facts):
+                    for j in range(len(passes)):
+                        if j != i or not _self_fixpoint(p):
+                            dirty[j] = True
+            if on_round is not None:
+                on_round(rnd, facts)
+            if not any(dirty):
+                return facts
+    finally:
+        if gc_was_on:
+            gc.enable()
     raise RuntimeError(f"passes did not converge: {[p.name for p in passes]}")

@@ -41,8 +41,66 @@ impl Interp<'_> {
         kws: &Kws,
         kwstar: Option<Vals>,
     ) -> Option<Vec<(Name, Vals)>> {
-        let prog = self.prog;
-        let sig = &prog.func(func).sig;
+        let mut out = Vec::new();
+        self.bind_args_into(tok, func, pos, star, kws, kwstar, &mut out).then_some(out)
+    }
+
+    /// Bind call arguments into `out` (cleared first); return `false` when the signature rejects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_args_into(
+        &mut self,
+        tok: TokId,
+        func: FuncId,
+        pos: &[Vals],
+        star: Option<Vals>,
+        kws: &Kws,
+        kwstar: Option<Vals>,
+        out: &mut Vec<(Name, Vals)>,
+    ) -> bool {
+        out.clear();
+        let sig = &self.prog.func(func).sig;
+        if star.is_none() && kws.is_empty() && kwstar.is_none() {
+            if sig.req_kwonly {
+                return false;
+            }
+            let n_pos = pos.len();
+            let n_sig = sig.pos.len();
+            if n_pos < sig.min_pos || (n_pos > n_sig && sig.vararg.is_none()) {
+                return false;
+            }
+            if n_pos >= n_sig && !sig.has_kw_defaults {
+                if n_pos == n_sig {
+                    for &(name, idx) in &sig.pos_order {
+                        let v = pos[idx];
+                        if v != EMPTY {
+                            out.push((name, v));
+                        }
+                    }
+                    return true;
+                }
+                let var_val = if n_pos == n_sig + 1 {
+                    pos[n_sig]
+                } else {
+                    self.state.values.union_all(pos[n_sig..].iter().copied())
+                };
+                if var_val != EMPTY {
+                    for &(name, idx) in &sig.pos_var_order {
+                        let v = if idx == usize::MAX { var_val } else { pos[idx] };
+                        if v != EMPTY {
+                            out.push((name, v));
+                        }
+                    }
+                } else {
+                    for &(name, idx) in &sig.pos_order {
+                        let v = pos[idx];
+                        if v != EMPTY {
+                            out.push((name, v));
+                        }
+                    }
+                }
+                return true;
+            }
+        }
         let mut vals: IndexMap<Name, ValBuilder, FxBuildHasher> = IndexMap::default();
         let mut assigned = NameSet::default();
         for (i, &v) in pos.iter().enumerate() {
@@ -52,7 +110,9 @@ impl Interp<'_> {
                 }
                 assigned.insert(p);
             } else {
-                let va = sig.vararg?; // without `*args`: too many positional arguments
+                let Some(va) = sig.vararg else {
+                    return false; // without `*args`: too many positional arguments
+                };
                 if v != EMPTY {
                     vals.entry(va).or_default().push(v);
                 }
@@ -69,19 +129,19 @@ impl Interp<'_> {
             }
         }
         if !kws.is_empty() || kwstar.is_some() {
-            let kw_pos = &sig.pos[sig.posonly..];
-            let is_param = |n: &Name| kw_pos.contains(n) || sig.kwonly.contains(n);
             for (&k, &v) in kws {
-                if is_param(&k) {
+                if sig.kw_names.contains(&k) {
                     if assigned.contains(&k) {
-                        return None;
+                        return false;
                     }
                     if v != EMPTY {
                         vals.entry(k).or_default().push(v);
                     }
                     assigned.insert(k);
                 } else {
-                    let kw = sig.kwarg?; // without `**kwargs`: an unknown keyword
+                    let Some(kw) = sig.kwarg else {
+                        return false; // without `**kwargs`: an unknown keyword
+                    };
                     if v != EMPTY {
                         vals.entry(kw).or_default().push(v);
                     }
@@ -90,7 +150,7 @@ impl Interp<'_> {
             if let Some(ks) = kwstar
                 && ks != EMPTY
             {
-                for &n in kw_pos.iter().chain(&sig.kwonly) {
+                for &n in &sig.kw_names {
                     if !assigned.contains(&n) {
                         vals.entry(n).or_default().push(ks);
                     }
@@ -105,7 +165,7 @@ impl Interp<'_> {
         if (missing_posonly && star.is_none())
             || (sig.required.iter().any(|n| !assigned.contains(n)) && star.is_none() && kwstar.is_none())
         {
-            return None; // missing required argument
+            return false; // missing required argument
         }
         if !sig.defaults.is_empty() {
             self.state.read(DepKey::Defaults(tok));
@@ -118,15 +178,14 @@ impl Interp<'_> {
             }
         }
         let values = &mut self.state.values;
-        let mut out: Vec<(Name, Vals)> = vals
-            .into_iter()
-            .filter_map(|(n, b)| {
-                let v = b.finish(values);
-                (v != EMPTY).then_some((n, v))
-            })
-            .collect();
+        for (n, b) in vals {
+            let v = b.finish(values);
+            if v != EMPTY {
+                out.push((n, v));
+            }
+        }
         out.sort_by_key(|p| p.0);
-        Some(out)
+        true
     }
 
     /// Create instances of class token `tok` as `type.__call__` does, and return them.
@@ -165,7 +224,7 @@ impl Interp<'_> {
                     let init = it.state.lookup_class_attr(ocls, name!("__init__"), None);
                     if init != EMPTY {
                         let bound_init = it.bind_all(init, ocls, obj);
-                        it.apply(bound_init, pos, star, kws, kwstar, site);
+                        it.apply_discard(bound_init, pos, star, kws, kwstar, site);
                     }
                     if !it.state.builtin_bases.is_empty() {
                         it.fill_container(obj, pos, star, kws, kwstar, site);
@@ -239,6 +298,7 @@ impl Interp<'_> {
     /// `classmethod` or `partial(staticmethod(...))` wrapping). The first time an active
     /// wrapper token is re-entered, its positional arguments are widened into `*args` for one
     /// sound pass; a subsequent re-entry stops.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_wrapper(
         &mut self,
         tok: TokId,
@@ -247,6 +307,7 @@ impl Interp<'_> {
         kws: &Kws,
         kwstar: Option<Vals>,
         site: Site,
+        need_value: bool,
     ) -> Vals {
         let data = self.tok(tok);
         let guard = needs_cycle_guard(&data);
@@ -302,7 +363,7 @@ impl Interp<'_> {
                 let f = self.unwrap_widen(func);
                 let mut args = vec![self.single(receiver)];
                 args.extend_from_slice(call_pos);
-                self.apply(f, &args, call_star, kws, kwstar, site)
+                self.apply_with(f, &args, call_star, kws, kwstar, site, false, need_value)
             }
             Token::ClassObj(cls) => {
                 let metas = self.state.get_metaclasses(cls);
@@ -322,12 +383,12 @@ impl Interp<'_> {
                 if meta_calls == EMPTY {
                     self.instantiate(tok, call_pos, call_star, kws, kwstar, site)
                 } else {
-                    self.apply(meta_calls, call_pos, call_star, kws, kwstar, site)
+                    self.apply_with(meta_calls, call_pos, call_star, kws, kwstar, site, false, need_value)
                 }
             }
             Token::StaticMethod(f) => {
                 let fv = self.unwrap_widen(f);
-                self.apply(fv, call_pos, call_star, kws, kwstar, site)
+                self.apply_with(fv, call_pos, call_star, kws, kwstar, site, false, need_value)
             }
             Token::Instance { cls, .. } => {
                 let call_fn = self.state.lookup_class_attr(cls, name!("__call__"), None);
@@ -335,7 +396,7 @@ impl Interp<'_> {
                     let others: Vec<TokId> = self.toks(call_fn).iter().copied().filter(|&t| t != tok).collect();
                     let ov = self.state.values.of(others);
                     let bv = self.bind_all(ov, cls, tok);
-                    self.apply(bv, call_pos, call_star, kws, kwstar, site)
+                    self.apply_with(bv, call_pos, call_star, kws, kwstar, site, false, need_value)
                 } else {
                     EMPTY
                 }
@@ -387,7 +448,20 @@ impl Interp<'_> {
         kwstar: Option<Vals>,
         site: Site,
     ) -> Vals {
-        self.apply_exact(callee, pos, star, kws, kwstar, site, false)
+        self.apply_with(callee, pos, star, kws, kwstar, site, false, true)
+    }
+
+    /// Call `callee` for its edges and side effects, discarding the return value.
+    pub fn apply_discard(
+        &mut self,
+        callee: Vals,
+        pos: &[Vals],
+        star: Option<Vals>,
+        kws: &Kws,
+        kwstar: Option<Vals>,
+        site: Site,
+    ) {
+        self.apply_with(callee, pos, star, kws, kwstar, site, false, false);
     }
 
     /// Call `callee` as `apply` does, killing what the callee must write when `exact` is set.
@@ -400,7 +474,7 @@ impl Interp<'_> {
     /// exact  `callee` is every value the callee can have, each made by a def of this
     ///        activation (`holds_its_def`); without it nothing is killed
     /// ```
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_exact(
         &mut self,
         callee: Vals,
@@ -410,6 +484,22 @@ impl Interp<'_> {
         kwstar: Option<Vals>,
         site: Site,
         exact: bool,
+    ) -> Vals {
+        self.apply_with(callee, pos, star, kws, kwstar, site, exact, true)
+    }
+
+    /// Call `callee` with control over both strong-kill `exact`ness and return-value `need_value`.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn apply_with(
+        &mut self,
+        callee: Vals,
+        pos: &[Vals],
+        star: Option<Vals>,
+        kws: &Kws,
+        kwstar: Option<Vals>,
+        site: Site,
+        exact: bool,
+        need_value: bool,
     ) -> Vals {
         let mut out = ValBuilder::new();
         let toks = self.toks(callee);
@@ -422,6 +512,7 @@ impl Interp<'_> {
         if guard_poly {
             self.weak_depth += 1;
         }
+        let mut params_buf: Vec<(Name, Vals)> = Vec::new();
         for &tok in toks.iter() {
             match self.tok(tok) {
                 Token::Builtin { .. }
@@ -429,8 +520,10 @@ impl Interp<'_> {
                 | Token::ClassObj(_)
                 | Token::StaticMethod(_)
                 | Token::Instance { .. } => {
-                    let r = self.dispatch_wrapper(tok, pos, star, kws, kwstar, site);
-                    out.push(r);
+                    let r = self.dispatch_wrapper(tok, pos, star, kws, kwstar, site, need_value);
+                    if need_value {
+                        out.push(r);
+                    }
                 }
                 Token::ClassMethod(_)
                 | Token::Super { .. }
@@ -438,10 +531,10 @@ impl Interp<'_> {
                 | Token::Box { .. }
                 | Token::Module(_) => {}
                 Token::Closure { func, parent } => {
-                    let Some(params) = self.bind_args(tok, func, pos, star, kws, kwstar) else {
+                    if !self.bind_args_into(tok, func, pos, star, kws, kwstar, &mut params_buf) {
                         continue;
-                    };
-                    let target = self.state.resolve(func, &params, parent);
+                    }
+                    let target = self.state.resolve(func, &params_buf, parent);
                     self.visit_fresh(target);
                     self.calls.push((site, target));
                     if self.flow {
@@ -462,9 +555,11 @@ impl Interp<'_> {
                             });
                         }
                     }
-                    self.state.read(DepKey::Ret(target));
-                    let r = self.state.ret_of(target);
-                    out.push(r);
+                    if need_value {
+                        self.state.read(DepKey::Ret(target));
+                        let r = self.state.ret_of(target);
+                        out.push(r);
+                    }
                 }
             }
         }
@@ -477,6 +572,6 @@ impl Interp<'_> {
                 collected_writes.into_iter().map(|(owner, acc)| (owner, acc.finish(&mut self.state.values))).collect();
             self.apply_writes(&finished, &kills);
         }
-        out.finish(&mut self.state.values)
+        if need_value { out.finish(&mut self.state.values) } else { EMPTY }
     }
 }

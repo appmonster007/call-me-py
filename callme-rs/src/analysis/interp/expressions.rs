@@ -24,9 +24,9 @@ impl<'a> Interp<'a> {
                 }
             }
             Expr::Lambda(l) => self.e_lambda(l),
-            Expr::Call(c) => self.e_call(e, c),
+            Expr::Call(c) => self.e_call_with(e, c, true),
             Expr::IfExp(x) => {
-                self.eval(&x.test);
+                self.eval_discard(&x.test);
                 self.weakly(|it| {
                     let b = it.eval(&x.body);
                     let o = it.eval(&x.orelse);
@@ -146,13 +146,77 @@ impl<'a> Interp<'a> {
             Expr::UnaryOp(u) => self.e_unaryop(e, u),
             Expr::Compare(c) => self.e_compare(e, c),
             Expr::FormattedValue(f) => self.e_formatted_value(e, f),
-            Expr::JoinedStr(_) | Expr::Constant(_) | Expr::Slice(_) => self.generic(e),
+            Expr::Constant(_) => EMPTY,
+            Expr::JoinedStr(j) => {
+                for v in &j.values {
+                    self.eval_discard(v);
+                }
+                EMPTY
+            }
+            Expr::Slice(s) => {
+                self.eval_discard_opt(s.lower.as_deref());
+                self.eval_discard_opt(s.upper.as_deref());
+                self.eval_discard_opt(s.step.as_deref());
+                EMPTY
+            }
         }
     }
 
     /// Evaluate `e` if it is present; `None` gives `EMPTY`.
     pub fn eval_opt(&mut self, e: Option<&Expr>) -> Vals {
         e.map_or(EMPTY, |e| self.eval(e))
+    }
+
+    /// Evaluate expression `e` for its calls and side effects, discarding its result.
+    ///
+    /// For a call, skips reading closure return values (`need_value = false`); for bare constants
+    /// and variable names, does nothing (avoiding spurious read dependencies).
+    pub fn eval_discard(&mut self, e: &Expr) {
+        match e {
+            Expr::Constant(_) | Expr::Name(_) => {}
+            Expr::Call(c) => {
+                self.e_call_with(e, c, false);
+            }
+            Expr::BoolOp(x) => {
+                if let Some(first) = x.values.first() {
+                    self.eval_discard(first);
+                }
+                if x.values.len() > 1 {
+                    self.weakly(|it| {
+                        for v in &x.values[1..] {
+                            it.eval_discard(v);
+                        }
+                    });
+                }
+            }
+            Expr::IfExp(x) => {
+                self.eval_discard(&x.test);
+                self.weakly(|it| {
+                    it.eval_discard(&x.body);
+                    it.eval_discard(&x.orelse);
+                });
+            }
+            Expr::JoinedStr(j) => {
+                for v in &j.values {
+                    self.eval_discard(v);
+                }
+            }
+            Expr::Slice(s) => {
+                self.eval_discard_opt(s.lower.as_deref());
+                self.eval_discard_opt(s.upper.as_deref());
+                self.eval_discard_opt(s.step.as_deref());
+            }
+            other => {
+                self.eval(other);
+            }
+        }
+    }
+
+    /// Evaluate `e` for side effects if present, discarding its result.
+    pub fn eval_discard_opt(&mut self, e: Option<&Expr>) {
+        if let Some(e) = e {
+            self.eval_discard(e);
+        }
     }
 
     /// Evaluate the subexpressions of `e` for their calls, and return `EMPTY`.
@@ -208,8 +272,9 @@ impl<'a> Interp<'a> {
     /// container of a kind that has `m` (`MUTATOR_KINDS`), or `m` resolves to nothing, the call
     /// may be a container method such as `xs.append(f)`, and `mutate_container` records what
     /// it stores. An instance of a container subclass counts as its boxes, unless a user class
-    /// defines `m` (`container_boxes`).
-    fn e_call(&mut self, e: &Expr, c: &Call) -> Vals {
+    /// defines `m` (`container_boxes`). When `need_value` is false, closure return values are
+    /// not read.
+    fn e_call_with(&mut self, e: &Expr, c: &Call, need_value: bool) -> Vals {
         let mut recv: Option<Vals> = None; // receiver of a method call, evaluated once
         let mut exact = false;
         let callee = match &*c.func {
@@ -256,7 +321,7 @@ impl<'a> Interp<'a> {
         let star = star_acc.map(|b| b.finish(&mut self.state.values));
         let kwstar = kwstar_acc.map(|b| b.finish(&mut self.state.values));
         let site = self.site(e, SiteKind::Call);
-        let mut out = self.apply_exact(callee, &pos, star, &kws, kwstar, site, exact);
+        let mut out = self.apply_with(callee, &pos, star, &kws, kwstar, site, exact, need_value);
         if let (Some(mut recv), Expr::Attribute(a)) = (recv, &*c.func) {
             let kinds = MUTATOR_KINDS.get(&a.attr);
             if kinds.is_some() {
@@ -265,11 +330,13 @@ impl<'a> Interp<'a> {
                 recv = self.u(recv, boxes);
             }
             if callee == EMPTY || kinds.is_some_and(|k| holds_box(&self.state.values, recv, k)) {
-                let m = self.mutate_container(&a.value, recv, a.attr, &pos, star, &kws, kwstar);
-                out = self.u(out, m);
+                let m = self.mutate_container(&a.value, recv, a.attr, &pos, star, &kws, kwstar, need_value);
+                if need_value {
+                    out = self.u(out, m);
+                }
             }
         }
-        out
+        if need_value { out } else { EMPTY }
     }
 
     /// Record the values a container method stores into `recv`, and return the call's result.
@@ -277,8 +344,8 @@ impl<'a> Interp<'a> {
     /// Handles `append`, `add`, `extend`, `insert`, `setdefault` and `update`; the stored values
     /// are joined into the containers with `store`, and a dict's new keys into its keys
     /// (`State::add_dict_keys`): those of a mapping, or the items of pairs, which `update` may
-    /// take. Only `setdefault` returns something: the container's elements plus the default.
-    /// Any other method returns `EMPTY`.
+    /// take. Only `setdefault` returns something: the container's elements plus the default
+    /// (skipped when `need_value` is false). Any other method returns `EMPTY`.
     ///
     /// target  the receiver expression, widened when the container has no `Box`
     #[allow(clippy::too_many_arguments)]
@@ -291,6 +358,7 @@ impl<'a> Interp<'a> {
         star: Option<Vals>,
         kws: &Kws,
         kwstar: Option<Vals>,
+        need_value: bool,
     ) -> Vals {
         let p = |i: usize| pos.get(i).copied().unwrap_or(EMPTY);
         let star = star.unwrap_or(EMPTY);
@@ -310,6 +378,9 @@ impl<'a> Interp<'a> {
                 self.store(target, recv, added, true);
                 let key = self.u(p(0), star);
                 self.state.add_dict_keys(recv, key);
+                if !need_value {
+                    return EMPTY;
+                }
                 let elems = self.state.deref(recv);
                 return self.u(elems, added);
             }
@@ -381,13 +452,13 @@ impl<'a> Interp<'a> {
                 let r = self.weakly(|it| {
                     it.assign(&gens[0].target, first_elems);
                     for c in &gens[0].ifs {
-                        it.eval(c);
+                        it.eval_discard(c);
                     }
                     for g in &gens[1..] {
                         let elems = it.iter_expr(&g.iter, g.is_async);
                         it.assign(&g.target, elems);
                         for c in &g.ifs {
-                            it.eval(c);
+                            it.eval_discard(c);
                         }
                     }
                     body(it)
@@ -405,13 +476,13 @@ impl<'a> Interp<'a> {
         } else {
             self.assign(&gens[0].target, first_elems);
             for c in &gens[0].ifs {
-                self.eval(c);
+                self.eval_discard(c);
             }
             for g in &gens[1..] {
                 let elems = self.iter_expr(&g.iter, g.is_async);
                 self.assign(&g.target, elems);
                 for c in &g.ifs {
-                    self.eval(c);
+                    self.eval_discard(c);
                 }
             }
             let out = body(self);

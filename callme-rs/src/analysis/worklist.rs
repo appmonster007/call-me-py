@@ -733,4 +733,145 @@ def dead():
             .collect();
         assert_eq!(wl_edges, rd_edges);
     }
+
+    #[test]
+    fn need_value_elision_skips_ret_revisits_and_preserves_side_effects() {
+        use super::super::solver::init_state;
+        use super::super::trace::SolveTrace;
+
+        let src = r#"
+def f1(): pass
+def f2(): pass
+def f3(): pass
+def f4(): pass
+
+G = f1
+SIDE = None
+D = {}
+
+def producer():
+    global SIDE
+    SIDE = f3
+    return G
+
+class C:
+    def __init__(self, x):
+        self.x = x
+        return G
+
+def bare_caller():
+    producer()
+    if producer():
+        pass
+    C(f4)
+    D.setdefault("k", f4)
+
+bare_caller()
+SIDE()
+
+def grow_g():
+    global G
+    G = f2
+
+grow_g()
+D["k"]()
+"#;
+        let prog = build_program(src, "discard.py").unwrap();
+        let opts = SolveOptions { solver: Solver::Worklist, ..SolveOptions::default() };
+        let mut wl = init_state(&prog, None, &opts).unwrap();
+        let mut tr = SolveTrace::default();
+        tr.begin_run(&wl.order);
+        wl.trace = Some(Box::new(tr));
+        super::solve_worklist(&prog, &mut wl);
+        let visits = wl.trace.take().unwrap().visits;
+        let rd = solve(&prog, None, &SolveOptions::default(), None).unwrap();
+        let mut check = wl.copy();
+        step(&prog, &mut check);
+        assert!(!check.changed);
+        assert!(wl.same_result(&rd));
+        let prod_visits =
+            visits.iter().filter(|v| prog.func(wl.values.node_func(v.node)).sym.name() == "producer").count();
+        assert!(prod_visits >= 2, "producer should revisit when G grows (got {prod_visits})");
+        let bare_visits =
+            visits.iter().filter(|v| prog.func(wl.values.node_func(v.node)).sym.name() == "bare_caller").count();
+        assert_eq!(bare_visits, 1, "bare_caller should not be revisited when only callee return values grow");
+        let edges: std::collections::BTreeSet<_> = wl
+            .edges
+            .iter()
+            .map(|e| {
+                (
+                    prog.func(wl.values.node_func(e.caller)).sym.name(),
+                    prog.func(wl.values.node_func(e.callee)).sym.name(),
+                )
+            })
+            .collect();
+        for pair in [("bare_caller", "producer"), ("bare_caller", "__init__"), ("<module>", "f3"), ("<module>", "f4")]
+        {
+            assert!(edges.contains(&pair), "missing edge {pair:?}");
+        }
+    }
+
+    #[test]
+    fn bind_args_fast_path_matches_rounds() {
+        let src = r#"
+def f1(): pass
+def f2(): pass
+def f3(): pass
+
+def p0(): return f1()
+def p1(z): return z()
+def p2(z, a): return z(), a()
+def p3(z, m, a): return z(), m(), a()
+def pv(z, a, *m):
+    for g in m:
+        g()
+    return z(), a()
+def pdef(z, a=f1): return z(), a()
+def pkw(z, *, k=f3): return z(), k()
+
+p0()
+p1(f1)
+p2(f1, f2)
+p3(f1, f2, f3)
+pv(f1, f2, f3)
+pv(f1, f2, f1, f3)
+pv(f1, f2)
+pdef(f2, f3)
+pkw(f1)
+"#;
+        let prog = build_program(src, "fast_bind.py").unwrap();
+        let wl =
+            solve(&prog, None, &SolveOptions { solver: Solver::Worklist, ..SolveOptions::default() }, None).unwrap();
+        let rd = solve(&prog, None, &SolveOptions::default(), None).unwrap();
+        assert!(wl.same_result(&rd));
+        let edges: std::collections::BTreeSet<_> = wl
+            .edges
+            .iter()
+            .map(|e| {
+                (
+                    prog.func(wl.values.node_func(e.caller)).sym.name(),
+                    prog.func(wl.values.node_func(e.callee)).sym.name(),
+                )
+            })
+            .collect();
+        for pair in [
+            ("p0", "f1"),
+            ("p1", "f1"),
+            ("p2", "f1"),
+            ("p2", "f2"),
+            ("p3", "f1"),
+            ("p3", "f2"),
+            ("p3", "f3"),
+            ("pv", "f1"),
+            ("pv", "f2"),
+            ("pv", "f3"),
+            ("pdef", "f2"),
+            ("pdef", "f3"),
+            ("pkw", "f1"),
+            ("pkw", "f3"),
+        ] {
+            assert!(edges.contains(&pair), "missing edge {pair:?}");
+        }
+        assert!(!edges.contains(&("pdef", "f1")));
+    }
 }

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Final, override
+from typing import ClassVar, Final, override
 
 from ...frontend import CompNode
 from ...model import EMPTY, Closure, FuncId, ValAcc, Vals, join_vals
@@ -20,14 +20,90 @@ class ExprLayer(AttributeLayer):
 
     # fields of BaseLayer that this layer assigns
     _weak_depth: int
+    _expr_dispatch: ClassVar[dict[type[ast.AST], Callable[..., Vals]]] = {}
+    _discard_dispatch: ClassVar[dict[type[ast.AST], Callable[..., None]]] = {}
 
     @override
     def eval(self, e: ast.expr | None) -> Vals:
         """Evaluate expression `e` by dispatching to `e_<ExprType>`; `None` gives `EMPTY`."""
         if e is None:
             return EMPTY
-        m: Callable[[ast.expr], Vals] | None = getattr(self, "e_" + type(e).__name__, None)
-        return m(e) if m else self.generic(e)
+        fn = self._expr_dispatch.get(type(e))
+        return fn(self, e) if fn is not None else self.generic(e)
+
+    def eval_discard(self, e: ast.expr | None) -> None:
+        """Evaluate expression `e` for its calls and side effects, discarding its result.
+
+        Dispatches through `d_<ExprType>` when a discard-specific handler exists (skipping
+        closure return reads on calls and skipping bare constants/names), and falls back to
+        `eval` otherwise.
+        """
+        if e is None:
+            return
+        fn = self._discard_dispatch.get(type(e))
+        if fn is not None:
+            fn(self, e)
+        else:
+            self.eval(e)
+
+    def d_Constant(self, _e: ast.Constant | ast.Name) -> None:
+        """Discard a literal constant or bare variable name without registering read deps."""
+
+    d_Name: Final = d_Constant
+
+    def d_Call(self, e: ast.Call) -> None:
+        """Evaluate call `e` for side effects and edges, discarding its return value."""
+        self._eval_call(e, need_value=False)
+
+    def d_BoolOp(self, e: ast.BoolOp) -> None:
+        """Evaluate boolean operation `e` for side effects, discarding every operand's value."""
+        if e.values:
+            self.eval_discard(e.values[0])
+            if len(e.values) > 1:
+                self._weak_depth += 1
+                try:
+                    for v in e.values[1:]:
+                        self.eval_discard(v)
+                finally:
+                    self._weak_depth -= 1
+
+    def d_IfExp(self, e: ast.IfExp) -> None:
+        """Evaluate conditional expression `e` for side effects, discarding both branches."""
+        self.eval_discard(e.test)
+        self._weak_depth += 1
+        try:
+            self.eval_discard(e.body)
+            self.eval_discard(e.orelse)
+        finally:
+            self._weak_depth -= 1
+
+    def d_JoinedStr(self, e: ast.JoinedStr) -> None:
+        """Evaluate an f-string for its formatting calls, discarding the result."""
+        for v in e.values:
+            self.eval_discard(v)
+
+    def d_Slice(self, e: ast.Slice) -> None:
+        """Evaluate a slice's bounds and step for side effects, discarding the result."""
+        self.eval_discard(e.lower)
+        self.eval_discard(e.upper)
+        self.eval_discard(e.step)
+
+    def e_Constant(self, _e: ast.Constant) -> Vals:
+        """Return `EMPTY` for a literal constant without walking its fields."""
+        return EMPTY
+
+    def e_JoinedStr(self, e: ast.JoinedStr) -> Vals:
+        """Evaluate the parts of an f-string for their formatting calls, returning `EMPTY`."""
+        for v in e.values:
+            self.eval_discard(v)
+        return EMPTY
+
+    def e_Slice(self, e: ast.Slice) -> Vals:
+        """Evaluate the bounds and step of a slice for their calls, returning `EMPTY`."""
+        self.eval_discard(e.lower)
+        self.eval_discard(e.upper)
+        self.eval_discard(e.step)
+        return EMPTY
 
     def generic(self, e: ast.expr) -> Vals:
         """Evaluate the subexpressions of `e` for their calls, and return `EMPTY`."""
@@ -71,7 +147,11 @@ class ExprLayer(AttributeLayer):
         return frozenset([self.closure_with_defaults(self.prog.by_node[id(e)])])
 
     def e_Call(self, e: ast.Call) -> Vals:
-        """Evaluate a call: the callee, then the arguments, then the call itself through `apply`.
+        """Evaluate a call: the callee, then the arguments, then the call itself through `apply`."""
+        return self._eval_call(e, need_value=True)
+
+    def _eval_call(self, e: ast.Call, *, need_value: bool) -> Vals:
+        """Evaluate call `e`, optionally discarding its return value (`need_value=False`).
 
         For a method call `recv.m(...)` the receiver is evaluated once. If the receiver holds a
         container of a kind that has `m` (`MUTATOR_KINDS`), or `m` resolves to nothing, the call
@@ -112,26 +192,30 @@ class ExprLayer(AttributeLayer):
                 kws[k.arg] = v if old is None else join_vals(old, v)
         star = None if star_acc is None else star_acc.finish()
         kwstar = None if kwstar_acc is None else kwstar_acc.finish()
-        out = self.apply(callee, pos, star, kws, kwstar, self.site(e), exact=exact)
+        out = self.apply(callee, pos, star, kws, kwstar, self.site(e),
+                         exact=exact, need_value=need_value)
         if recv is not None and isinstance(e.func, ast.Attribute):
             kinds = MUTATOR_KINDS.get(e.func.attr, ())
             if kinds:  # an instance of a container subclass stands for its boxes
                 recv = join_vals(recv, self.container_boxes(recv, e.func.attr))
             if not callee or holds_box(recv, kinds):
-                out = join_vals(out, self._mutate_container(
-                    e.func.value, recv, e.func.attr, pos, star, kws, kwstar))
-        return out
+                mut = self._mutate_container(
+                    e.func.value, recv, e.func.attr, pos, star, kws, kwstar,
+                    need_value=need_value)
+                if need_value:
+                    out = join_vals(out, mut)
+        return out if need_value else EMPTY
 
     def _mutate_container(self, target: ast.expr, recv: Vals, method: str, pos: Sequence[Vals],
                           star: Vals | None, kws: Mapping[str, Vals],
-                          kwstar: Vals | None) -> Vals:
+                          kwstar: Vals | None, *, need_value: bool = True) -> Vals:
         """Record the values a container method stores into `recv`, and return the call's result.
 
         Handles `append`, `add`, `extend`, `insert`, `setdefault` and `update`; the stored
         values are joined into the containers with `store`, and a dict's new keys into its keys
         (`State.add_dict_keys`): those of a mapping, or the items of pairs, which `update` may
-        take. Only `setdefault` returns something: the container's elements plus the default.
-        Any other method returns `EMPTY`.
+        take. Only `setdefault` returns something: the container's elements plus the default
+        (skipped when `need_value` is False). Any other method returns `EMPTY`.
 
         target  the receiver expression, widened when the container has no `Box`
         """
@@ -148,7 +232,7 @@ class ExprLayer(AttributeLayer):
                      | kws.get("default", EMPTY) | (star or EMPTY) | (kwstar or EMPTY))
             self.store(target, recv, added)
             self.state.add_dict_keys(recv, (pos[0] if pos else EMPTY) | (star or EMPTY))
-            return d(recv) | added
+            return (d(recv) | added) if need_value else EMPTY
         elif method in ("update", "symmetric_difference_update"):
             src = (pos[0] if pos else EMPTY) | (star or EMPTY) | (kwstar or EMPTY)
             added_acc = ValAcc(d(src))
@@ -166,7 +250,7 @@ class ExprLayer(AttributeLayer):
 
     def e_IfExp(self, e: ast.IfExp) -> Vals:
         """Evaluate `a if c else b`: the test for its calls, then the union of both branches."""
-        self.eval(e.test)
+        self.eval_discard(e.test)
         self._weak_depth += 1
         try:
             return join_vals(self.eval(e.body), self.eval(e.orelse))
@@ -278,11 +362,11 @@ class ExprLayer(AttributeLayer):
             if not self.flow:
                 self.assign(gens[0].target, first_elems)
                 for c in gens[0].ifs:
-                    self.eval(c)
+                    self.eval_discard(c)
                 for g in gens[1:]:
                     self.assign(g.target, self._iter_expr(g.iter, is_async=bool(g.is_async)))
                     for c in g.ifs:
-                        self.eval(c)
+                        self.eval_discard(c)
                 out = body()
                 self._end_comp(frame)
                 return out
@@ -294,11 +378,11 @@ class ExprLayer(AttributeLayer):
                 try:
                     self.assign(gens[0].target, first_elems)
                     for c in gens[0].ifs:
-                        self.eval(c)
+                        self.eval_discard(c)
                     for g in gens[1:]:
                         self.assign(g.target, self._iter_expr(g.iter, is_async=bool(g.is_async)))
                         for c in g.ifs:
-                            self.eval(c)
+                            self.eval_discard(c)
                     out.add(body())
                 finally:
                     self._weak_depth -= 1

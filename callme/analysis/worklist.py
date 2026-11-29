@@ -23,6 +23,7 @@ contexts are created or widened.
 """
 from __future__ import annotations
 
+import gc
 import heapq
 
 from ..frontend import Program
@@ -131,55 +132,62 @@ def solve_worklist(prog: Program, state: State) -> State:
 
     for n in state.order:
         enqueue(n, in_wave=False)
-    while True:
-        while current or next_wave:
-            if current and next_wave:
-                edges_len = len(state.edges)
-                if edges_len > edge_mark and (edge_mark == 0 or edges_len >= edge_mark * 2):
-                    scc_ceil = _scc_ceilings(state, post)
-                    edge_mark = edges_len
-                ceil = scc_ceil.get(next_wave[0][2])
-                if ceil is not None and ceil < current[0][0]:
-                    # Stabilize this inner SCC before visiting outer callers (WTO)
-                    while next_wave and next_wave[0][0] <= ceil:
-                        heapq.heappush(current, heapq.heappop(next_wave))
+    gc_was_on = gc.isenabled()
+    if gc_was_on:
+        gc.disable()
+    try:
+        while True:
+            while current or next_wave:
+                if current and next_wave:
+                    edges_len = len(state.edges)
+                    if edges_len > edge_mark and (edge_mark == 0 or edges_len >= edge_mark * 2):
+                        scc_ceil = _scc_ceilings(state, post)
+                        edge_mark = edges_len
+                    ceil = scc_ceil.get(next_wave[0][2])
+                    if ceil is not None and ceil < current[0][0]:
+                        # Stabilize this inner SCC before visiting outer callers (WTO)
+                        while next_wave and next_wave[0][0] <= ceil:
+                            heapq.heappush(current, heapq.heappop(next_wave))
+                        cur_rank = -1
+                if not current:
+                    current = [(post.get(m, _UNSEEN), s, m) for _, s, m in next_wave]
+                    next_wave.clear()
+                    heapq.heapify(current)
                     cur_rank = -1
-            if not current:
-                current = [(post.get(m, _UNSEEN), s, m) for _, s, m in next_wave]
-                next_wave.clear()
-                heapq.heapify(current)
-                cur_rank = -1
-            rk, _, n = heapq.heappop(current)
-            queued.pop(n, None)
-            cur_rank = rk
-            # only the decorator sites of the node's latest run are pending
-            state.pending_decos.pop(n, None)
-            state.changed = False
-            grew = visit(prog, state, n)
-            any_change = any_change or grew or state.changed
-            if deps.stale:
-                for r in deps.stale:
-                    enqueue(r)
-                deps.stale.clear()
-            if deps.registered:
-                for r in deps.registered:
-                    if r in state.fresh:  # not analysed nested yet
+                rk, _, n = heapq.heappop(current)
+                queued.pop(n, None)
+                cur_rank = rk
+                # only the decorator sites of the node's latest run are pending
+                state.pending_decos.pop(n, None)
+                state.changed = False
+                grew = visit(prog, state, n)
+                any_change = any_change or grew or state.changed
+                if deps.stale:
+                    for r in deps.stale:
                         enqueue(r)
-                deps.registered.clear()
-        # the worklist is empty: confirm the decorator sites that are still unresolved
-        new = {(m, s) for m, sites in state.pending_decos.items() for s in sites
-               if (m, s) not in state.unknown_decos}
-        if not new:
-            break
-        nodes = {m for m, _ in new}
-        cur_rank = -1
-        for m in state.order:
-            if m in nodes:
-                enqueue(m, in_wave=False)
-        state.unknown_decos |= new
-        any_change = True
-    state.deps = None
-    state.pending_decos.clear()
+                    deps.stale.clear()
+                if deps.registered:
+                    for r in deps.registered:
+                        if r in state.fresh:  # not analysed nested yet
+                            enqueue(r)
+                    deps.registered.clear()
+            # the worklist is empty: confirm the decorator sites that are still unresolved
+            new = {(m, s) for m, sites in state.pending_decos.items() for s in sites
+                   if (m, s) not in state.unknown_decos}
+            if not new:
+                break
+            nodes = {m for m, _ in new}
+            cur_rank = -1
+            for m in state.order:
+                if m in nodes:
+                    enqueue(m, in_wave=False)
+            state.unknown_decos |= new
+            any_change = True
+    finally:
+        if gc_was_on:
+            gc.enable()
+        state.deps = None
+        state.pending_decos.clear()
     state.flush(clear=True)
     state.changed = any_change
     return state

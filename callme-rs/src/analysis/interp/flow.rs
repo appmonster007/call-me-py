@@ -42,7 +42,7 @@ impl Interp<'_> {
         if !self.flow {
             return self.generic_stmt(s);
         }
-        self.eval(&x.test);
+        self.eval_discard(&x.test);
         let start = std::mem::take(&mut self.env);
         let a = self.path(&start, &x.body);
         let b = self.path(&start, &x.orelse);
@@ -80,7 +80,7 @@ impl Interp<'_> {
         self.env = head;
         self.live = true;
         if let Some(t) = while_test {
-            self.eval(t);
+            self.eval_discard(t);
         }
         self.block(orelse);
         let mut ends = vec![(std::mem::take(&mut self.env), self.live)];
@@ -94,7 +94,7 @@ impl Interp<'_> {
             return self.generic_stmt(s);
         }
         self.run_loop(&x.body, &x.orelse, Some(&x.test), &|it: &mut Self| {
-            it.eval(&x.test);
+            it.eval_discard(&x.test);
         });
     }
 
@@ -198,7 +198,7 @@ impl Interp<'_> {
                 let v = binds.get(&name).copied().unwrap_or(EMPTY);
                 self.bind(name, v, false);
             }
-            self.eval_opt(case.guard.as_ref());
+            self.eval_discard_opt(case.guard.as_ref());
             if self.flow {
                 tried = join_envs(&mut self.state.values, [&tried, &self.env]);
             }
@@ -241,10 +241,13 @@ impl Interp<'_> {
         for item in &x.items {
             let v = self.eval(&item.context_expr);
             let site = self.site(&item.context_expr, SiteKind::With);
-            let (found, entered) = self.invoke_dunder(v, enter_name, &[], site);
-            exits.push((v, site));
             if let Some(target) = &item.optional_vars {
+                let (found, entered) = self.invoke_dunder(v, enter_name, &[], site);
+                exits.push((v, site));
                 self.assign(target, if found { entered } else { v });
+            } else {
+                self.invoke_dunder_discard(v, enter_name, &[], site);
+                exits.push((v, site));
             }
         }
         if self.flow {
@@ -253,7 +256,7 @@ impl Interp<'_> {
         self.block(&x.body);
         let suppressed = if self.flow { self.tries.pop().map(|acc| acc.finish(&mut self.state.values)) } else { None };
         for &(v, site) in exits.iter().rev() {
-            self.invoke_dunder(v, exit_name, &[EMPTY, EMPTY, EMPTY], site);
+            self.invoke_dunder_discard(v, exit_name, &[EMPTY, EMPTY, EMPTY], site);
         }
         if let Some(suppressed) = suppressed {
             // __exit__ may swallow an exception from anywhere in the body

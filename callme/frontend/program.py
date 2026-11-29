@@ -41,6 +41,32 @@ class Sig:
     defaults: tuple[tuple[str, ast.expr], ...]
     required: tuple[str, ...]
     posonly: int = 0
+    pos_order: tuple[int, ...] = field(init=False, compare=False, repr=False)
+    pos_var_order: tuple[int, ...] = field(init=False, compare=False, repr=False)
+    kw_names: frozenset[str] = field(init=False, compare=False, repr=False)
+    min_pos: int = field(init=False, compare=False, repr=False)
+    req_kwonly: bool = field(init=False, compare=False, repr=False)
+    has_kw_defaults: bool = field(init=False, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        """Precompute sorted parameter orders and arity bounds for fast argument binding."""
+        pos = self.pos
+        order = tuple(sorted(range(len(pos)), key=pos.__getitem__))
+        object.__setattr__(self, "pos_order", order)
+        if self.vararg is not None:
+            va = self.vararg
+            var_order = tuple(sorted((*range(len(pos)), -1),
+                                     key=lambda i: va if i < 0 else pos[i]))
+        else:
+            var_order = order
+        object.__setattr__(self, "pos_var_order", var_order)
+        object.__setattr__(self, "kw_names", frozenset(pos[self.posonly:]) | frozenset(self.kwonly))
+        req = frozenset(self.required)
+        min_pos = max((i + 1 for i, n in enumerate(pos) if n in req), default=0)
+        object.__setattr__(self, "min_pos", min_pos)
+        kwonly_set = frozenset(self.kwonly)
+        object.__setattr__(self, "req_kwonly", any(n in req for n in self.kwonly))
+        object.__setattr__(self, "has_kw_defaults", any(n in kwonly_set for n, _ in self.defaults))
 
 
 @dataclass(eq=False)

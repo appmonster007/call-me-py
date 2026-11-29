@@ -204,5 +204,5 @@ class BaseLayer(ABC):
     @abstractmethod
     def apply(self, callee: Vals, pos: Sequence[Vals], star: Vals | None,
               kws: Mapping[str, Vals], kwstar: Vals | None, site: Site, *,
-              exact: bool = False) -> Vals:
+              exact: bool = False, need_value: bool = True) -> Vals:
         """Call every callable in `callee` at `site`; return the results (`CallLayer.apply`)."""

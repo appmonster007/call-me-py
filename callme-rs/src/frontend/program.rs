@@ -58,6 +58,18 @@ pub struct Sig {
     pub defaults: Vec<(Name, DefaultRef)>,
     pub required: Vec<Name>,
     pub posonly: usize,
+    /// `(param_name, index_in_pos)` sorted by parameter name for fast positional binding
+    pub pos_order: Vec<(Name, usize)>,
+    /// `pos_order` merged with `(vararg, usize::MAX)` when `vararg` is present
+    pub pos_var_order: Vec<(Name, usize)>,
+    /// keyword-addressable parameter names (`pos[posonly..]` and `kwonly`)
+    pub kw_names: NameSet,
+    /// minimum positional arguments needed when no `*`/`**`/keywords are passed
+    pub min_pos: usize,
+    /// whether any keyword-only parameter is required
+    pub req_kwonly: bool,
+    /// whether any keyword-only parameter has a default
+    pub has_kw_defaults: bool,
 }
 
 /// What a function is: a module body, a def or a lambda.

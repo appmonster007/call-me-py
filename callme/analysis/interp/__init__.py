@@ -31,6 +31,7 @@ the last.
 """
 from __future__ import annotations
 
+import ast
 from collections.abc import Callable
 from typing import final
 
@@ -51,6 +52,23 @@ class Interp(FlowLayer):
     the environment at the current point, `summary` collects every value each local takes,
     and `live` is False once the current path has ended.
     """
+
+
+def _build_dispatch(cls: type[Interp], prefix: str) -> dict[type[ast.AST], Callable[..., object]]:
+    """Build an AST-class dispatch table for every `<prefix><NodeName>` method on `cls`."""
+    table: dict[type[ast.AST], Callable[..., object]] = {}
+    for base in reversed(cls.__mro__):
+        for name, val in base.__dict__.items():
+            if name.startswith(prefix) and callable(val):
+                ast_cls = ast.__dict__.get(name[len(prefix):])
+                if isinstance(ast_cls, type) and issubclass(ast_cls, ast.AST):
+                    table[ast_cls] = val
+    return table
+
+
+Interp._expr_dispatch = _build_dispatch(Interp, "e_")  # type: ignore[assignment]
+Interp._discard_dispatch = _build_dispatch(Interp, "d_")  # type: ignore[assignment]
+Interp._stmt_dispatch = _build_dispatch(Interp, "s_")  # type: ignore[assignment]
 
 
 def analyze(node: Node, state: State, prog: Program, env: Env | None = None,

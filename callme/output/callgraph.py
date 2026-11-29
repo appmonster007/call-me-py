@@ -68,7 +68,24 @@ class CallGraph:
 
     def targets(self, site: Site) -> frozenset[str]:
         """Return the ids of the functions that the call at `site` may call."""
-        return frozenset(self.name(e.callee.func) for e in self.edges if e.site == site)
+        by_site: dict[Site, frozenset[str]] | None = self.__dict__.get("_targets")
+        if by_site is None:
+            acc: dict[Site, set[str]] = {}
+            names: dict[FuncId, str] = {}
+            for e in self.edges:
+                fn = e.callee.func
+                name = names.get(fn)
+                if name is None:
+                    name = self.name(fn)
+                    names[fn] = name
+                s = acc.get(e.site)
+                if s is None:
+                    acc[e.site] = {name}
+                else:
+                    s.add(name)
+            by_site = {s: frozenset(ts) for s, ts in acc.items()}
+            object.__setattr__(self, "_targets", by_site)
+        return by_site.get(site, frozenset())
 
 
 def build_callgraph(prog: Program, state: State, style: str = "full") -> CallGraph:
@@ -79,17 +96,20 @@ def build_callgraph(prog: Program, state: State, style: str = "full") -> CallGra
     are listed only when they got an edge.
     """
     nodes = tuple(state.order)
+    full_labels: dict[Node, str] = {n: node_label(n) for n in nodes}
     edges = tuple(sorted(state.edges, key=lambda e: (
-        e.caller.func.uid, e.site.line, e.site.col, e.site.kind, node_label(e.callee))))
+        e.caller.func.uid, e.site.line, e.site.col, e.site.kind,
+        full_labels.get(e.callee) or node_label(e.callee))))
     reach = {n.func for n in nodes}
     syntactic = [s for f in prog.funcs if f in reach for s in call_sites(prog, f)]
     syn_set = set(syntactic)
     implicit = sorted({e.site for e in edges if e.site not in syn_set},
                       key=lambda s: (s.caller.uid, s.line, s.col, s.kind))
     sites = tuple(syntactic) + tuple(implicit)
+    raw_labels = full_labels if style == "full" else {n: node_label(n, style) for n in nodes}
     by_label: dict[str, list[Node]] = {}
     for n in nodes:
-        by_label.setdefault(node_label(n, style), []).append(n)
+        by_label.setdefault(raw_labels[n], []).append(n)
     labels: dict[Node, str] = {}
     for label, group in by_label.items():
         for i, n in enumerate(group):

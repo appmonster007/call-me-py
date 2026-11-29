@@ -58,6 +58,55 @@ class CallLayer(ModuleLayer, ABC):
         keyword, or a missing required argument.
         """
         sig = self.prog.funcs[tok.func].sig
+        if star is None and not kws and kwstar is None:
+            if sig.req_kwonly:
+                return None
+            n_pos = len(pos)
+            sig_pos = sig.pos
+            n_sig = len(sig_pos)
+            if n_pos < sig.min_pos or (n_pos > n_sig and sig.vararg is None):
+                return None
+            if n_pos >= n_sig and not sig.has_kw_defaults:
+                if n_pos == n_sig:
+                    if n_pos == 0:
+                        return ()
+                    if n_pos == 1:
+                        v0 = pos[0]
+                        return ((sig_pos[0], v0),) if v0 else ()
+                    if n_pos == 2:
+                        i0, i1 = sig.pos_order
+                        v0, v1 = pos[i0], pos[i1]
+                        if v0 and v1:
+                            return ((sig_pos[i0], v0), (sig_pos[i1], v1))
+                        if v0:
+                            return ((sig_pos[i0], v0),)
+                        if v1:
+                            return ((sig_pos[i1], v1),)
+                        return ()
+                    out_pos: list[tuple[str, Vals]] = []
+                    for i in sig.pos_order:
+                        v = pos[i]
+                        if v:
+                            out_pos.append((sig_pos[i], v))
+                    return tuple(out_pos)
+                va = sig.vararg
+                assert va is not None
+                var_val = pos[n_sig] if n_pos == n_sig + 1 else union(pos[n_sig:])
+                out_var: list[tuple[str, Vals]] = []
+                if var_val:
+                    for i in sig.pos_var_order:
+                        if i < 0:
+                            out_var.append((va, var_val))
+                        else:
+                            v = pos[i]
+                            if v:
+                                out_var.append((sig_pos[i], v))
+                else:
+                    for i in sig.pos_order:
+                        v = pos[i]
+                        if v:
+                            out_var.append((sig_pos[i], v))
+                return tuple(out_var)
         vals: dict[str, Vals] = {}
         multi: dict[str, set[Token]] | None = None
         assigned: set[str] = set()
@@ -97,7 +146,7 @@ class CallLayer(ModuleLayer, ABC):
             if sig.vararg:
                 put(sig.vararg, star)
         if kws or kwstar is not None:
-            names = set(sig.pos[sig.posonly:]) | set(sig.kwonly)
+            names = sig.kw_names
             for k, v in kws.items():
                 if k in names:
                     if k in assigned:
@@ -153,7 +202,7 @@ class CallLayer(ModuleLayer, ABC):
                     init = self.state.lookup_class_attr(obj.cls, "__init__")
                     if init:
                         bound_init = self.bind_all(init, obj.cls, obj)
-                        self.apply(bound_init, pos, star, kws, kwstar, site)
+                        self.apply(bound_init, pos, star, kws, kwstar, site, need_value=False)
                     if self.state.builtin_bases:
                         self._fill_container(obj, pos, star, kws, kwstar, site)
             return created
@@ -189,7 +238,8 @@ class CallLayer(ModuleLayer, ABC):
                 self.state.add_heap(box, added)
 
     def _dispatch_wrapper(self, tok: Token, pos: Sequence[Vals], star: Vals | None,
-                          kws: Mapping[str, Vals], kwstar: Vals | None, site: Site) -> Vals:
+                          kws: Mapping[str, Vals], kwstar: Vals | None, site: Site, *,
+                          need_value: bool = True) -> Vals:
         """Dispatch a non-`Closure` callable token `tok`, guarding against recursive cycles.
 
         Widening deep nested wrappers into a heap `Box` can introduce cycles (such as recursive
@@ -228,7 +278,7 @@ class CallLayer(ModuleLayer, ABC):
                     self._weak_depth -= 1
             if isinstance(tok, BoundMethod):
                 return self.apply(self.unwrap_widen(tok.func), [frozenset([tok.receiver]), *pos],
-                                  star, kws, kwstar, site)
+                                  star, kws, kwstar, site, need_value=need_value)
             if isinstance(tok, ClassObj):
                 metas = self.state.get_metaclasses(tok.cls)
                 meta_calls: set[Token] = set()
@@ -239,15 +289,18 @@ class CallLayer(ModuleLayer, ABC):
                         else:
                             meta_calls.update(self.bind_one(fn, m, tok))
                 if meta_calls:
-                    return self.apply(frozenset(meta_calls), pos, star, kws, kwstar, site)
+                    return self.apply(frozenset(meta_calls), pos, star, kws, kwstar, site,
+                                      need_value=need_value)
                 return self.instantiate(tok, pos, star, kws, kwstar, site)
             if isinstance(tok, StaticMethod):
-                return self.apply(self.unwrap_widen(tok.func), pos, star, kws, kwstar, site)
+                return self.apply(self.unwrap_widen(tok.func), pos, star, kws, kwstar, site,
+                                  need_value=need_value)
             if isinstance(tok, Instance):
                 call_fn = self.state.lookup_class_attr(tok.cls, "__call__")
                 if call_fn:
                     bound_call = self.bind_all(frozenset(t for t in call_fn if t != tok), tok.cls, tok)
-                    return self.apply(bound_call, pos, star, kws, kwstar, site)
+                    return self.apply(bound_call, pos, star, kws, kwstar, site,
+                                      need_value=need_value)
             return EMPTY
         finally:
             if entered_active:
@@ -260,7 +313,7 @@ class CallLayer(ModuleLayer, ABC):
     @override
     def apply(self, callee: Vals, pos: Sequence[Vals], star: Vals | None,
               kws: Mapping[str, Vals], kwstar: Vals | None, site: Site, *,
-              exact: bool = False) -> Vals:
+              exact: bool = False, need_value: bool = True) -> Vals:
         """Call every callable in `callee` with these arguments at `site`, and return the results.
 
         What happens depends on the token:
@@ -280,10 +333,12 @@ class CallLayer(ModuleLayer, ABC):
         variable that every matching closure must write, when `exact` is set and the call is
         unconditional and its caller not widened.
 
-        star    values passed through `*args`, or None when the call has no `*` argument
-        kwstar  values passed through `**kwargs`, or None when the call has no `**` argument
-        exact   `callee` is every value the callee can have, each made by a def of this
-                activation (`NameLayer.holds_its_def`); without it nothing is killed
+        star        values passed through `*args`, or None when the call has no `*` argument
+        kwstar      values passed through `**kwargs`, or None when the call has no `**` argument
+        exact       `callee` is every value the callee can have, each made by a def of this
+                    activation (`NameLayer.holds_its_def`); without it nothing is killed
+        need_value  when False, the return value is discarded so `Closure` targets skip reading
+                    `State.ret` and recording a `ret` dependency
         """
         out: Vals = EMPTY
         out_last: Vals = EMPTY
@@ -298,7 +353,8 @@ class CallLayer(ModuleLayer, ABC):
         try:
             for tok in callee:
                 if isinstance(tok, (Builtin, BoundMethod, ClassObj, StaticMethod, Instance)):
-                    r = self._dispatch_wrapper(tok, pos, star, kws, kwstar, site)
+                    r = self._dispatch_wrapper(tok, pos, star, kws, kwstar, site,
+                                               need_value=need_value)
                 elif isinstance(tok, (ClassMethod, Super, Property, Box, Module)):
                     continue
                 else:
@@ -324,10 +380,12 @@ class CallLayer(ModuleLayer, ABC):
                         if can_kill and all_closures:
                             tk = self._must_kills(tok)
                             kills = set(tk) if kills is None else (kills & tk)
+                    if not need_value:
+                        continue
                     if d is not None:
                         d.read_ret(target)
                     r = self.state.ret_of(target)
-                if r and r is not out_last:
+                if need_value and r and r is not out_last:
                     out_last = r
                     if out_acc is not None:
                         out_acc.update(r)
@@ -342,4 +400,6 @@ class CallLayer(ModuleLayer, ABC):
         if collected_writes or kills:
             finished: Writes = {owner: acc.finish() for owner, acc in collected_writes.items()}
             self._apply_writes(finished, frozenset(kills) if kills else frozenset())
+        if not need_value:
+            return EMPTY
         return frozenset(out_acc) if out_acc is not None else out

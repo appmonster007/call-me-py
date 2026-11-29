@@ -311,11 +311,13 @@ class NameLayer(BaseLayer, ABC):
                     set_fn = self.state.lookup_class_attr(tok.cls, "__set__")
                     if set_fn:
                         bound = self.bind_all(set_fn, tok.cls, tok)
-                        self.apply(bound, [frozenset([obj]), vals], None, {}, None, site)
+                        self.apply(bound, [frozenset([obj]), vals], None, {}, None, site,
+                                   need_value=False)
                         handled = True
             fsets_val = self.state.deref(fsets.finish())
             if fsets_val:
-                self.apply(fsets_val, [frozenset([obj]), vals], None, {}, None, site)
+                self.apply(fsets_val, [frozenset([obj]), vals], None, {}, None, site,
+                           need_value=False)
                 handled = True
         finally:
             self._weak_depth -= 1
@@ -336,7 +338,7 @@ class NameLayer(BaseLayer, ABC):
                     bound = self.bind_all(setattr_fn, t.cls, t)
                     self._weak_depth += 1
                     try:
-                        self.apply(bound, [EMPTY, vals], None, {}, None, site)
+                        self.apply(bound, [EMPTY, vals], None, {}, None, site, need_value=False)
                     finally:
                         self._weak_depth -= 1
                     continue
@@ -367,7 +369,8 @@ class NameLayer(BaseLayer, ABC):
         elif isinstance(t, ast.Subscript):
             slc = self.eval(t.slice)
             obj = self.eval(t.value)
-            found, _ = self.invoke_dunder(obj, "__setitem__", [slc, vals], self.site(t, "op"))
+            found, _ = self.invoke_dunder(obj, "__setitem__", [slc, vals], self.site(t, "op"),
+                                          need_value=False)
             boxes = obj | self.container_boxes(obj, "__setitem__")
             self.store(t.value, boxes, vals, fallback=not found)
             self.state.add_dict_keys(boxes, slc)
@@ -428,16 +431,19 @@ class NameLayer(BaseLayer, ABC):
         return frozenset(out)
 
     def invoke_dunder(self, recv: Vals, name: str, pos: Sequence[Vals], site: Site,
-                      hits: list[Token] | None = None) -> tuple[bool, Vals]:
+                      hits: list[Token] | None = None, *,
+                      need_value: bool = True) -> tuple[bool, Vals]:
         """Call special method `name` on every instance or stub object in `recv` that defines it.
 
-        Return whether any token defined it, and the union of the results. A `Builtin` token
-        matches when `<tok.name>.<name>` is registered in `STUBS`.
+        Return whether any token defined it, and the union of the results (or `EMPTY` when
+        `need_value` is False). A `Builtin` token matches when `<tok.name>.<name>` is
+        registered in `STUBS`.
 
-        hits  if given, the tokens that defined it are appended to it
+        hits        if given, the tokens that defined it are appended to it
+        need_value  when False, skip reading callees' return values and building the union
         """
         found = False
-        out = ValAcc()
+        out = ValAcc() if need_value else None
         self._weak_depth += 1
         try:
             for t in recv:
@@ -448,16 +454,20 @@ class NameLayer(BaseLayer, ABC):
                         if hits is not None:
                             hits.append(t)
                         bound = self.bind_all(fn, t.cls, t)
-                        out.add(self.apply(bound, pos, None, {}, None, site))
+                        res = self.apply(bound, pos, None, {}, None, site, need_value=need_value)
+                        if out is not None:
+                            out.add(res)
                 elif isinstance(t, Builtin) and f"{t.name}.{name}" in STUBS:
                     found = True
                     if hits is not None:
                         hits.append(t)
-                    out.add(self.apply(frozenset([Builtin(f"{t.name}.{name}", t.bound, t.bound_kw)]),
-                                       pos, None, {}, None, site))
+                    res = self.apply(frozenset([Builtin(f"{t.name}.{name}", t.bound, t.bound_kw)]),
+                                     pos, None, {}, None, site, need_value=need_value)
+                    if out is not None:
+                        out.add(res)
         finally:
             self._weak_depth -= 1
-        return found, out.finish()
+        return found, (out.finish() if out is not None else EMPTY)
 
     def iterate(self, iterable: Vals, site: Site, *, is_async: bool = False) -> Vals:
         """Return the elements produced by iterating over `iterable`, as a `for` loop does.

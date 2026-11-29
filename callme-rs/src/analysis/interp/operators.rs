@@ -195,9 +195,9 @@ impl Interp<'_> {
         let v = self.eval(&e.operand);
         let site = self.site(outer, SiteKind::Op);
         let Some(dunder) = unaryop_dunder(e.op) else {
-            let (found, _) = self.invoke_dunder(v, name!("__bool__"), &[], site);
+            let found = self.invoke_dunder_discard(v, name!("__bool__"), &[], site);
             if !found {
-                self.invoke_dunder(v, name!("__len__"), &[], site);
+                self.invoke_dunder_discard(v, name!("__len__"), &[], site);
             }
             return EMPTY;
         };
@@ -217,11 +217,11 @@ impl Interp<'_> {
             }
             let right = self.eval(comp);
             if matches!(op, CmpOp::In | CmpOp::NotIn) {
-                self.invoke_dunder(right, name!("__contains__"), &[left], site);
+                self.invoke_dunder_discard(right, name!("__contains__"), &[left], site);
             } else if let Some((a, b)) = cmp_dunders(*op) {
-                let (found, _) = self.invoke_dunder(left, a, &[right], site);
+                let found = self.invoke_dunder_discard(left, a, &[right], site);
                 if !found {
-                    self.invoke_dunder(right, b, &[left], site);
+                    self.invoke_dunder_discard(right, b, &[left], site);
                 }
             }
             left = right;
@@ -238,22 +238,22 @@ impl Interp<'_> {
     /// Each falls back to the next of `__str__` and `__repr__` when no class defines it.
     pub fn e_formatted_value(&mut self, outer: &Expr, e: &FormattedValue) -> Vals {
         let v = self.eval(&e.value);
-        self.eval_opt(e.format_spec.as_deref());
+        self.eval_discard_opt(e.format_spec.as_deref());
         let site = self.site(outer, SiteKind::Op);
         if e.conversion == i32::from(b'r') {
-            self.invoke_dunder(v, name!("__repr__"), &[], site);
+            self.invoke_dunder_discard(v, name!("__repr__"), &[], site);
         } else if e.conversion == i32::from(b's') {
-            let (found, _) = self.invoke_dunder(v, name!("__str__"), &[], site);
+            let found = self.invoke_dunder_discard(v, name!("__str__"), &[], site);
             if !found {
-                self.invoke_dunder(v, name!("__repr__"), &[], site);
+                self.invoke_dunder_discard(v, name!("__repr__"), &[], site);
             }
         } else {
-            let (mut found, _) = self.invoke_dunder(v, name!("__format__"), &[EMPTY], site);
+            let mut found = self.invoke_dunder_discard(v, name!("__format__"), &[EMPTY], site);
             if !found {
-                found = self.invoke_dunder(v, name!("__str__"), &[], site).0;
+                found = self.invoke_dunder_discard(v, name!("__str__"), &[], site);
             }
             if !found {
-                self.invoke_dunder(v, name!("__repr__"), &[], site);
+                self.invoke_dunder_discard(v, name!("__repr__"), &[], site);
             }
         }
         EMPTY

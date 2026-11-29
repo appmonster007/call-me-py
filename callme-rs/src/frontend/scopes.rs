@@ -112,15 +112,39 @@ pub fn make_sig(args: &Arguments) -> Sig {
             set(*name, DefaultRef::Kw(i));
         }
     }
-    let required = pos.iter().chain(&kwonly).filter(|n| !defaults.iter().any(|(d, _)| d == *n)).copied().collect();
+    let required: Vec<Name> =
+        pos.iter().chain(&kwonly).filter(|n| !defaults.iter().any(|(d, _)| d == *n)).copied().collect();
+    let vararg = args.vararg.as_ref().map(|a| a.arg);
+    let posonly = args.posonlyargs.len();
+    let mut pos_order: Vec<(Name, usize)> = pos.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+    pos_order.sort_by_key(|p| p.0);
+    let pos_var_order = if let Some(va) = vararg {
+        let mut v = pos_order.clone();
+        v.push((va, usize::MAX));
+        v.sort_by_key(|p| p.0);
+        v
+    } else {
+        pos_order.clone()
+    };
+    let kw_names: NameSet = pos[posonly..].iter().chain(&kwonly).copied().collect();
+    let min_pos =
+        pos.iter().enumerate().filter(|(_, n)| required.contains(n)).map(|(i, _)| i + 1).max().unwrap_or(0);
+    let req_kwonly = kwonly.iter().any(|n| required.contains(n));
+    let has_kw_defaults = defaults.iter().any(|(n, _)| kwonly.contains(n));
     Sig {
         pos,
         kwonly,
-        vararg: args.vararg.as_ref().map(|a| a.arg),
+        vararg,
         kwarg: args.kwarg.as_ref().map(|a| a.arg),
         defaults,
         required,
-        posonly: args.posonlyargs.len(),
+        posonly,
+        pos_order,
+        pos_var_order,
+        kw_names,
+        min_pos,
+        req_kwonly,
+        has_kw_defaults,
     }
 }
 

@@ -479,3 +479,123 @@ def test_wto_priority_converges_nested_scc_and_chain() -> None:
     }
     callees = {e.callee.func.name for e in wl.edges}
     assert {"f0", "f1", "f2"} <= callees
+
+
+def test_need_value_elision_skips_ret_revisits_and_preserves_side_effects() -> None:
+    """Discarded call sites do not revisit when callee returns grow, yet keep edges and writes."""
+    from visualize.trace import Tables, record
+
+    src = """
+def f1(): pass
+def f2(): pass
+def f3(): pass
+def f4(): pass
+
+G = f1
+SIDE = None
+D = {}
+
+def producer():
+    global SIDE
+    SIDE = f3
+    return G
+
+class C:
+    def __init__(self, x):
+        self.x = x
+        return G
+
+def bare_caller():
+    producer()
+    if producer():
+        pass
+    C(f4)
+    D.setdefault("k", f4)
+
+bare_caller()
+SIDE()
+
+def grow_g():
+    global G
+    G = f2
+
+grow_g()
+D["k"]()
+"""
+    prog = build_program(src, "discard.py")
+    tables = Tables()
+    tr = record(prog, "worklist", tables)
+    assert not step(prog, tr.state.copy()).changed
+    assert tr.state.same_result(solve(prog))
+    visits_by_func: dict[str, int] = {}
+    for v in tr.visits:
+        fn = tables.nodes[v.node].func.name
+        visits_by_func[fn] = visits_by_func.get(fn, 0) + 1
+    assert visits_by_func["producer"] >= 2, f"producer should revisit when G grows: {visits_by_func}"
+    assert visits_by_func["bare_caller"] == 1, f"bare_caller revisited: {visits_by_func}"
+    edges = {(e.caller.func.name, e.callee.func.name) for e in tr.state.edges}
+    assert {("bare_caller", "producer"), ("bare_caller", "__init__"),
+            ("<module>", "f3"), ("<module>", "f4")} <= edges
+
+
+def test_bind_args_fast_path_and_callgraph_caches_and_gc() -> None:
+    """Positional fast path, vararg overflow, CallGraph.targets cache and GC restoration."""
+    import gc
+    from callme.output import build_callgraph, to_dict
+
+    src = """
+def f1(): pass
+def f2(): pass
+def f3(): pass
+
+def p0(): return f1()
+def p1(z): return z()
+def p2(z, a): return z(), a()
+def p3(z, m, a): return z(), m(), a()
+def pv(z, a, *m):
+    for g in m:
+        g()
+    return z(), a()
+def pdef(z, a=f1): return z(), a()
+def pkw(z, *, k=f3): return z(), k()
+
+p0()
+p1(f1)
+p2(f1, f2)
+p3(f1, f2, f3)
+pv(f1, f2, f3)
+pv(f1, f2, f1, f3)
+pv(f1, f2)
+pdef(f2, f3)
+pkw(f1)
+"""
+    prog = build_program(src, "fast_bind.py")
+    assert gc.isenabled()
+    wl = solve(prog, solver="worklist")
+    assert gc.isenabled()
+    rd = solve(prog, solver="rounds")
+    assert gc.isenabled()
+    assert wl.same_result(rd)
+
+    # Respect pre-disabled GC
+    gc.disable()
+    try:
+        solve(prog, solver="worklist")
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+
+    cg = build_callgraph(prog, wl, style="short")
+    for s in cg.sites:
+        assert cg.targets(s) == cg.targets(s)
+    doc = to_dict(cg)
+    site_targets = {s["text"]: s["targets"] for s in doc["sites"]}  # type: ignore[index]
+    assert site_targets["p2(f1, f2)"] == ["p2"]
+    assert site_targets["pv(f1, f2, f1, f3)"] == ["pv"]
+    edges = cg.function_edges()
+    assert {("p0", "f1"), ("p1", "f1"), ("p2", "f1"), ("p2", "f2"),
+            ("p3", "f1"), ("p3", "f2"), ("p3", "f3"),
+            ("pv", "f1"), ("pv", "f2"), ("pv", "f3"),
+            ("pdef", "f2"), ("pdef", "f3"),
+            ("pkw", "f1"), ("pkw", "f3")} <= edges
+    assert ("pdef", "f1") not in edges

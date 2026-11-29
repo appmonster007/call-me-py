@@ -52,7 +52,7 @@ class DefLayer(StmtLayer):
         vals: Vals = frozenset([self.closure_with_defaults(fid)])
         if self.runs_annotations():
             for ann in def_annotations(s):
-                self.eval(ann)
+                self.eval_discard(ann)
         for dec, callee in reversed(list(zip(s.decorator_list, decs))):
             vals = self._apply_decorator(dec, callee, vals)
         self.bind(s.name, vals)
@@ -127,17 +127,17 @@ class DefLayer(StmtLayer):
         init_sub = self.state.lookup_class_attr(cid, "__init_subclass__", after=cid)
         if init_sub:
             bound_sub = self.bind_all(init_sub, cid, cls_obj)
-            self.apply(bound_sub, [], None, extra_kws, extra_kwstar, cls_site)
+            self.apply(bound_sub, [], None, extra_kws, extra_kwstar, cls_site, need_value=False)
         for meta_cid in sorted(self.state.get_metaclasses(cid), key=lambda c: c.uid):
             meta_new = self.state.lookup_class_attr(meta_cid, "__new__")
             if meta_new:
                 bound_new = self.bind_all(meta_new, meta_cid, ClassObj(meta_cid))
                 self.apply(bound_new, [frozenset([ClassObj(meta_cid)]), EMPTY, bases_val, ns_val],
-                           None, extra_kws, extra_kwstar, cls_site)
+                           None, extra_kws, extra_kwstar, cls_site, need_value=False)
             meta_init = self.state.lookup_class_attr(meta_cid, "__init__")
             if meta_init:
                 self.apply(meta_init, [frozenset([cls_obj]), EMPTY, bases_val, ns_val],
-                           None, extra_kws, extra_kwstar, cls_site)
+                           None, extra_kws, extra_kwstar, cls_site, need_value=False)
 
         vals: Vals = frozenset([cls_obj])
         for dec, callee in reversed(list(zip(s.decorator_list, decs))):

@@ -40,8 +40,8 @@ impl Interp<'_> {
             Stmt::AugAssign(x) => self.s_aug_assign(x),
             Stmt::Raise(x) => {
                 // handlers start from their try's accumulator, which already holds this state
-                self.eval_opt(x.exc.as_ref());
-                self.eval_opt(x.cause.as_ref());
+                self.eval_discard_opt(x.exc.as_ref());
+                self.eval_discard_opt(x.cause.as_ref());
                 if self.flow {
                     self.live = false;
                 }
@@ -62,25 +62,25 @@ impl Interp<'_> {
                         self.assign(t, v);
                     }
                     (None, Expr::Attribute(a)) => {
-                        self.eval(&a.value);
+                        self.eval_discard(&a.value);
                     }
                     (None, Expr::Subscript(i)) => {
-                        self.eval(&i.value);
-                        self.eval(&i.slice);
+                        self.eval_discard(&i.value);
+                        self.eval_discard(&i.slice);
                     }
                     (None, _) => {}
                 }
                 if (!self.class_stack.is_empty() || matches!(self.info.kind, FuncKind::Module))
                     && self.runs_annotations()
                 {
-                    self.eval(&x.annotation);
+                    self.eval_discard(&x.annotation);
                 }
             }
             Stmt::Assert(x) => {
                 // `msg` runs only on failure, so its effects stay weak
-                self.eval(&x.test);
+                self.eval_discard(&x.test);
                 if let Some(m) = &x.msg {
-                    self.weakly(|it| it.eval(m));
+                    self.weakly(|it| it.eval_discard(m));
                 }
             }
             Stmt::Delete(x) => self.s_delete(x),
@@ -101,9 +101,9 @@ impl Interp<'_> {
             Stmt::Match(x) => self.s_match(x),
             Stmt::For(x) => self.s_for(x),
             Stmt::With(x) => self.s_with(x),
-            Stmt::Expr(_) | Stmt::Pass(_) | Stmt::Global(_) | Stmt::Nonlocal(_) | Stmt::TypeAlias(_) => {
-                self.generic_stmt(s)
-            }
+            Stmt::Expr(x) => self.eval_discard(&x.value),
+            Stmt::Pass(_) | Stmt::Global(_) | Stmt::Nonlocal(_) => {}
+            Stmt::TypeAlias(_) => self.generic_stmt(s),
         }
     }
 
@@ -123,9 +123,7 @@ impl Interp<'_> {
     pub fn generic_stmt(&mut self, s: &Stmt) {
         for c in NodeRef::Stmt(s).children() {
             match c {
-                NodeRef::Expr(e) => {
-                    self.eval(e);
-                }
+                NodeRef::Expr(e) => self.eval_discard(e),
                 NodeRef::Stmt(x) => self.block(std::slice::from_ref(x)),
                 NodeRef::ExceptHandler(h) => self.handler(h),
                 _ => {}
@@ -135,8 +133,8 @@ impl Interp<'_> {
 
     /// Run an `except` clause, binding `as name` to an instance of each caught class.
     pub fn handler(&mut self, h: &ExceptHandler) {
-        let exc = self.eval_opt(h.type_.as_ref());
         if let Some(name) = h.name {
+            let exc = self.eval_opt(h.type_.as_ref());
             let at = Alloc { func: self.info.id, line: h.pos.line, col: h.pos.col };
             let mut insts = Vec::new();
             for &t in self.toks(exc).iter() {
@@ -146,6 +144,8 @@ impl Interp<'_> {
             }
             let v = self.state.values.of(insts);
             self.bind(name, v, false);
+        } else {
+            self.eval_discard_opt(h.type_.as_ref());
         }
         self.block(&h.body);
     }
@@ -175,7 +175,7 @@ impl Interp<'_> {
                                         let del_fn = it.state.lookup_class_attr(dcls, name!("__delete__"), None);
                                         if del_fn != EMPTY {
                                             let bound = it.bind_all(del_fn, dcls, tok);
-                                            it.apply(bound, &[objv], None, &Kws::default(), None, site);
+                                            it.apply_discard(bound, &[objv], None, &Kws::default(), None, site);
                                         }
                                     }
                                     _ => {}
@@ -184,7 +184,7 @@ impl Interp<'_> {
                             let fdels = fdels.finish(&mut it.state.values);
                             let fdels = it.state.deref(fdels);
                             if fdels != EMPTY {
-                                it.apply(fdels, &[objv], None, &Kws::default(), None, site);
+                                it.apply_discard(fdels, &[objv], None, &Kws::default(), None, site);
                             }
                         }
                     });
@@ -193,13 +193,13 @@ impl Interp<'_> {
                     let slc = self.eval(&x.slice);
                     let obj = self.eval(&x.value);
                     let site = self.site(t, SiteKind::Op);
-                    self.invoke_dunder(obj, name!("__delitem__"), &[slc], site);
+                    self.invoke_dunder_discard(obj, name!("__delitem__"), &[slc], site);
                 }
                 Expr::Name(n) if self.flow && self.class_stack.is_empty() && self.info.locals.contains(&n.id) => {
                     self.env.shift_remove(&n.id); // `del x`: x holds nothing until rebound
                 }
                 other => {
-                    self.eval(other);
+                    self.eval_discard(other);
                 }
             }
         }

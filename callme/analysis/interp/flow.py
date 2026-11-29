@@ -46,7 +46,7 @@ class FlowLayer(PatternLayer):
         """Run `if`: in flow mode both branches start from the same state, then meet."""
         if not self.flow:
             return self.generic_stmt(s)
-        self.eval(s.test)
+        self.eval_discard(s.test)
         start = self.env
         self._meet([self._path(start, s.body), self._path(start, s.orelse)])
 
@@ -71,7 +71,7 @@ class FlowLayer(PatternLayer):
         self.loops.pop()
         self.env, self.live = dict(head), True
         if isinstance(s, ast.While):
-            self.eval(s.test)
+            self.eval_discard(s.test)
         self.block(s.orelse)
         self._meet([(self.env, self.live), *((b, True) for b in frame.breaks)])
 
@@ -79,7 +79,7 @@ class FlowLayer(PatternLayer):
         """Run `while` as a loop whose head evaluates the test."""
         if not self.flow:
             return self.generic_stmt(s)
-        self._loop(s, lambda: self.eval(s.test))
+        self._loop(s, lambda: self.eval_discard(s.test))
 
     def s_Break(self, _s: ast.Break) -> None:
         """End the current path at `break`, saving its state for the end of the loop."""
@@ -157,7 +157,7 @@ class FlowLayer(PatternLayer):
             names = dict.fromkeys(x for n in ast.walk(case.pattern) for x in pattern_names(n))
             for name in names:
                 self.bind(name, binds.get(name, EMPTY))
-            self.eval(case.guard)
+            self.eval_discard(case.guard)
             if self.flow:
                 tried = join_envs([tried, self.env])
             self.block(case.body)
@@ -191,7 +191,8 @@ class FlowLayer(PatternLayer):
         for it in s.items:
             v = self.eval(it.context_expr)
             site = self.site(it.context_expr, "with")
-            found, entered = self.invoke_dunder(v, enter_name, [], site)
+            need_enter = it.optional_vars is not None
+            found, entered = self.invoke_dunder(v, enter_name, [], site, need_value=need_enter)
             exits.append((v, site))
             if it.optional_vars is not None:
                 self.assign(it.optional_vars, entered if found else v)
@@ -201,7 +202,7 @@ class FlowLayer(PatternLayer):
         self.block(s.body)
         suppressed = self.tries.pop().finish() if suppressed_acc is not None else None
         for v, site in reversed(exits):
-            self.invoke_dunder(v, exit_name, [EMPTY, EMPTY, EMPTY], site)
+            self.invoke_dunder(v, exit_name, [EMPTY, EMPTY, EMPTY], site, need_value=False)
         if suppressed is not None:  # __exit__ may swallow an exception from anywhere in the body
             self._meet([(self.env, self.live), (suppressed, True)])
 

@@ -134,9 +134,9 @@ class OperatorLayer(ExprLayer):
         v = self.eval(e.operand)
         site = self.site(e, "op")
         if isinstance(e.op, ast.Not):
-            found, _ = self.invoke_dunder(v, "__bool__", [], site)
+            found, _ = self.invoke_dunder(v, "__bool__", [], site, need_value=False)
             if not found:
-                self.invoke_dunder(v, "__len__", [], site)
+                self.invoke_dunder(v, "__len__", [], site, need_value=False)
             return EMPTY
         dunder = UNARYOP_DUNDERS.get(type(e.op))
         if dunder is None:
@@ -158,13 +158,14 @@ class OperatorLayer(ExprLayer):
             try:
                 right = self.eval(comp)
                 if isinstance(op, (ast.In, ast.NotIn)):
-                    self.invoke_dunder(right, "__contains__", [left], site)
+                    self.invoke_dunder(right, "__contains__", [left], site, need_value=False)
                 else:
                     spec = CMP_DUNDERS.get(type(op))
                     if spec is not None:
-                        found, _ = self.invoke_dunder(left, spec[0], [right], site)
+                        found, _ = self.invoke_dunder(left, spec[0], [right], site,
+                                                      need_value=False)
                         if not found:
-                            self.invoke_dunder(right, spec[1], [left], site)
+                            self.invoke_dunder(right, spec[1], [left], site, need_value=False)
                 left = right
             finally:
                 if i > 0:
@@ -178,20 +179,20 @@ class OperatorLayer(ExprLayer):
         Each falls back to the next of `__str__` and `__repr__` when no class defines it.
         """
         v = self.eval(e.value)
-        self.eval(e.format_spec)
+        self.eval_discard(e.format_spec)
         site = self.site(e, "op")
         if e.conversion == ord("r"):
-            self.invoke_dunder(v, "__repr__", [], site)
+            self.invoke_dunder(v, "__repr__", [], site, need_value=False)
         elif e.conversion == ord("s"):
-            found, _ = self.invoke_dunder(v, "__str__", [], site)
+            found, _ = self.invoke_dunder(v, "__str__", [], site, need_value=False)
             if not found:
-                self.invoke_dunder(v, "__repr__", [], site)
+                self.invoke_dunder(v, "__repr__", [], site, need_value=False)
         else:
-            found, _ = self.invoke_dunder(v, "__format__", [EMPTY], site)
+            found, _ = self.invoke_dunder(v, "__format__", [EMPTY], site, need_value=False)
             if not found:
-                found, _ = self.invoke_dunder(v, "__str__", [], site)
+                found, _ = self.invoke_dunder(v, "__str__", [], site, need_value=False)
             if not found:
-                self.invoke_dunder(v, "__repr__", [], site)
+                self.invoke_dunder(v, "__repr__", [], site, need_value=False)
         return EMPTY
 
     def s_AugAssign(self, s: ast.AugAssign) -> None:

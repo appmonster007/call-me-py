@@ -104,23 +104,28 @@ impl CallGraph {
         })
     }
 
-    /// Return the ids of the functions that the call at `site` may call, sorted.
-    pub fn targets(&self, site: &Site) -> BTreeSet<String> {
-        let by_site = self.targets.get_or_init(|| {
+    /// Return the cached map from call site to sorted callee function ids.
+    fn targets_map(&self) -> &FxHashMap<Site, BTreeSet<String>> {
+        self.targets.get_or_init(|| {
             let mut m: FxHashMap<Site, BTreeSet<String>> = FxHashMap::default();
             for e in &self.edges {
                 let callee = self.name(self.state.values.node_func(e.callee)).to_owned();
                 m.entry(e.site).or_default().insert(callee);
             }
             m
-        });
-        by_site.get(site).cloned().unwrap_or_default()
+        })
+    }
+
+    /// Borrow the sorted callee ids of `site`, if any edge leaves it.
+    pub(crate) fn targets_ref(&self, site: &Site) -> Option<&BTreeSet<String>> {
+        self.targets_map().get(site)
+    }
+
+    /// Return the ids of the functions that the call at `site` may call, sorted.
+    pub fn targets(&self, site: &Site) -> BTreeSet<String> {
+        self.targets_map().get(site).cloned().unwrap_or_default()
     }
 }
-
-/// The sort key of an edge: caller uid, site line, column and kind, callee label, then
-/// tie-breakers (caller label, site text, node handles) that make the order deterministic.
-type EdgeKey = (String, u32, u32, &'static str, String, String, String, u32, u32);
 
 /// Build the `CallGraph` of a solved `state`, naming functions in id style `style`.
 ///
@@ -130,26 +135,50 @@ type EdgeKey = (String, u32, u32, &'static str, String, String, String, u32, u32
 pub fn build_callgraph(prog: Program, state: State, style: Style) -> CallGraph {
     let v = &state.values;
     let nodes = state.order.clone();
-    let mut keyed: Vec<(EdgeKey, Edge)> = state
-        .edges
+    let max_idx = nodes
         .iter()
-        .map(|e| {
-            let key = (
-                prog.func_sym(v.node_func(e.caller)).uid().to_owned(),
-                e.site.line,
-                e.site.col,
-                e.site.kind.as_str(),
-                node_label(v, &prog, e.callee, Style::Full),
-                node_label(v, &prog, e.caller, Style::Full),
-                e.site.text.to_string(),
-                e.caller.0,
-                e.callee.0,
-            );
-            (key, *e)
-        })
-        .collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    let edges: Vec<Edge> = keyed.into_iter().map(|(_, e)| e).collect();
+        .map(|n| n.index())
+        .chain(state.edges.iter().flat_map(|e| [e.caller.index(), e.callee.index()]))
+        .max()
+        .map_or(0, |m| m + 1);
+    let mut full_labels: Vec<Option<String>> = vec![None; max_idx];
+    for &n in &nodes {
+        full_labels[n.index()] = Some(node_label(v, &prog, n, Style::Full));
+    }
+    for e in &state.edges {
+        if full_labels[e.caller.index()].is_none() {
+            full_labels[e.caller.index()] = Some(node_label(v, &prog, e.caller, Style::Full));
+        }
+        if full_labels[e.callee.index()].is_none() {
+            full_labels[e.callee.index()] = Some(node_label(v, &prog, e.callee, Style::Full));
+        }
+    }
+    let mut edges: Vec<Edge> = state.edges.iter().copied().collect();
+    edges.sort_by(|a, b| {
+        let ka = (
+            prog.func_sym(v.node_func(a.caller)).uid(),
+            a.site.line,
+            a.site.col,
+            a.site.kind.as_str(),
+            full_labels[a.callee.index()].as_deref().unwrap_or(""),
+            full_labels[a.caller.index()].as_deref().unwrap_or(""),
+            a.site.text.as_str(),
+            a.caller.0,
+            a.callee.0,
+        );
+        let kb = (
+            prog.func_sym(v.node_func(b.caller)).uid(),
+            b.site.line,
+            b.site.col,
+            b.site.kind.as_str(),
+            full_labels[b.callee.index()].as_deref().unwrap_or(""),
+            full_labels[b.caller.index()].as_deref().unwrap_or(""),
+            b.site.text.as_str(),
+            b.caller.0,
+            b.callee.0,
+        );
+        ka.cmp(&kb)
+    });
     let reach: FxHashSet<FuncId> = nodes.iter().map(|&n| v.node_func(n)).collect();
     let syntactic: Vec<Site> =
         prog.funcs.iter().filter(|f| reach.contains(&f.id)).flat_map(|f| call_sites(&prog, f.id)).collect();
@@ -165,7 +194,12 @@ pub fn build_callgraph(prog: Program, state: State, style: Style) -> CallGraph {
     sites.extend(implicit);
     let mut by_label: indexmap::IndexMap<String, Vec<NodeId>> = indexmap::IndexMap::new();
     for &n in &nodes {
-        by_label.entry(node_label(v, &prog, n, style)).or_default().push(n);
+        let lbl = if style == Style::Full {
+            full_labels[n.index()].take().unwrap_or_else(|| node_label(v, &prog, n, style))
+        } else {
+            node_label(v, &prog, n, style)
+        };
+        by_label.entry(lbl).or_default().push(n);
     }
     let mut labels = FxHashMap::default();
     for (label, group) in by_label {
