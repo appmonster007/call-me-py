@@ -10,6 +10,10 @@ The worklist's queue is a local variable of `solve_worklist`. At each visit the 
 it from the solver's frame and works out which nodes the previous visit queued. It checks that
 the queue only lost its front node in between, and raises `TraceError` otherwise. So a change
 to `worklist.py` that the tracer does not understand fails loudly instead of drawing nonsense.
+
+`visit` analyses a fresh callee at once, nested in the visit that found it. A nested visit is
+recorded as a visit of its own, right after the one it is nested in, with its depth; each
+visit counts only what it did itself.
 """
 from __future__ import annotations
 
@@ -26,7 +30,7 @@ import callme.analysis.solver as solver_mod
 import callme.analysis.worklist as worklist_mod
 from callme.analysis import DepKey, SolverKind, State, solve
 from callme.frontend import Program
-from callme.model import Box, Instance, Node, token_label
+from callme.model import Box, Closure, Instance, Node, token_label
 from callme.output import node_label
 
 PhaseKind = Literal["round", "queue", "decorators", "confirm", "requeue"]
@@ -47,6 +51,8 @@ class TraceError(RuntimeError):
 class Visit:
     """One call of `visit`: which node, in which phase, and what it changed.
 
+    `changed`, `grew`, `new` and `edges` leave out what the visits nested in this one did.
+
     node     index of the node in `Tables.nodes`
     phase    index of the phase in `SolverTrace.phases`
     changed  True if the visit grew anything, a new call edge included
@@ -54,6 +60,7 @@ class Visit:
     new      nodes registered during the visit
     edges    number of new call edges
     queued   nodes the worklist appended to its queue after this visit
+    depth    how many visits this one is nested in; 0 for a visit the solver made
     """
 
     node: int
@@ -63,6 +70,27 @@ class Visit:
     new: list[int]
     edges: int
     queued: list[int] = field(default_factory=list[int])
+    depth: int = 0
+
+
+@dataclass
+class _Open:
+    """A visit in progress, and what it has done itself so far.
+
+    mark            len(state.order) when this visit last became the innermost one
+    edges           len(state.edges) when it started
+    outer           state.changed when it started
+    nested_edges    new call edges made by the visits nested in it
+    nested_changed  True if a visit nested in it changed something
+    """
+
+    visit: Visit
+    keys: list[DepKey]
+    mark: int
+    edges: int
+    outer: bool
+    nested_edges: int = 0
+    nested_changed: bool = False
 
 
 @dataclass
@@ -147,7 +175,7 @@ class _Recorder:
         self.phases: list[Phase] = []
         self.roots: list[int] | None = None
         self.run = 0  # pipeline rounds so far
-        self.keys: list[DepKey] | None = None  # parts grown by the visit in progress
+        self.open: list[_Open] = []  # the visits in progress, innermost last
         self.known = 0  # len(state.order) after the last visit
         self.decos = 0  # len(state.unknown_decos) when last looked
         self.frame: FrameType | None = None  # frame of the running solve_worklist
@@ -171,40 +199,62 @@ class _Recorder:
         self.decos = len(state.unknown_decos)
 
     def grew(self, state: State, key: DepKey) -> None:
-        """`State.grew`, which also notes `key` for the visit in progress."""
-        if self.keys is not None:
-            self.keys.append(key)
+        """`State.grew`, which also notes `key` for the innermost visit in progress."""
+        if self.open:
+            self.open[-1].keys.append(key)
         _GREW(state, key)
 
-    def visit(self, prog: Program, state: State, node: Node) -> bool:
-        """`solver.visit`, recording what the visit changed."""
+    def visit(self, prog: Program, state: State, node: Node, depth: int = 0) -> bool:
+        """`solver.visit`, recording what the visit changed.
+
+        A visit the solver makes is recorded after the previous one. A nested visit, made from
+        `solver.visit`'s `nest` while another is in progress, is recorded right after the
+        visit it is nested in and any nested before it. `state.changed` is cleared before
+        each visit, so that its own changes show, and set back afterwards; after a solver's
+        visit it holds what the solver would see without tracing.
+        """
         here = inspect.currentframe()
         caller = here.f_back if here is not None else None
         if caller is None:
             raise TraceError("cannot see who called visit")
-        from_queue = caller.f_code is _SOLVE_WORKLIST.__code__
-        if from_queue:
-            self._popped(state, node, caller)
-        elif caller.f_code is not _STEP.__code__:
-            raise TraceError(f"visit called from {caller.f_code.co_name}, not step or solve_worklist")
-        if len(state.order) != self.known:
-            raise TraceError("nodes were registered outside a visit")
-        edges, outer = len(state.edges), state.changed
-        state.changed = False  # so that this visit's own changes show
-        self.keys = []
-        try:
-            grew = _VISIT(prog, state, node)
-        finally:
-            keys, self.keys = self.keys, None
-        changed = grew or state.changed
-        state.changed = outer or changed
-        v = Visit(self.t.node(node), len(self.phases) - 1, changed,
-                  [self.t.key(k) for k in dict.fromkeys(keys)],
-                  [self.t.node(n) for n in state.order[self.known:]], len(state.edges) - edges)
+        parent = self.open[-1] if self.open else None
+        from_queue = False
+        if parent is not None:
+            if caller.f_code.co_name != "nest" or caller.f_code.co_filename != _VISIT.__code__.co_filename:
+                raise TraceError(f"nested visit called from {caller.f_code.co_name}, not solver.visit")
+            parent.visit.new.extend(self.t.node(n) for n in state.order[parent.mark:])
+        else:
+            from_queue = caller.f_code is _SOLVE_WORKLIST.__code__
+            if from_queue:
+                self._popped(state, node, caller)
+            elif caller.f_code is not _STEP.__code__:
+                raise TraceError(f"visit called from {caller.f_code.co_name}, not step or solve_worklist")
+            if len(state.order) != self.known:
+                raise TraceError("nodes were registered outside a visit")
+        v = Visit(self.t.node(node), len(self.phases) - 1, False, [], [], 0, depth=len(self.open))
         self.visits.append(v)
-        self.known = len(state.order)
-        if from_queue:
-            self.sink = v.queued
+        o = _Open(v, [], len(state.order), len(state.edges), state.changed)
+        state.changed = False
+        self.open.append(o)
+        try:
+            grew = _VISIT(prog, state, node, depth)
+        finally:
+            self.open.pop()
+        total = len(state.edges) - o.edges
+        v.changed = grew or state.changed
+        v.grew = [self.t.key(k) for k in dict.fromkeys(o.keys)]
+        v.new.extend(self.t.node(n) for n in state.order[o.mark:])
+        v.edges = total - o.nested_edges
+        if parent is not None:
+            parent.nested_edges += total
+            parent.nested_changed = parent.nested_changed or v.changed or o.nested_changed
+            parent.mark = len(state.order)
+            state.changed = o.outer
+        else:
+            state.changed = o.outer or v.changed or o.nested_changed
+            self.known = len(state.order)
+            if from_queue:
+                self.sink = v.queued
         return grew
 
     def _popped(self, state: State, node: Node, caller: FrameType) -> None:
@@ -366,7 +416,7 @@ def _key_row(key: DepKey, t: Tables, labels: list[str], style: str) -> list[str 
         return [kind, labels[ix] if ix < len(labels) else node_label(target, style), ix]
     if target is None:
         return [kind, "", -1]
-    if isinstance(target, (Instance, Box)):
+    if isinstance(target, (Instance, Box, Closure)):
         return [kind, token_label(target, style), -1]
     return [kind, target.render(style), -1]
 
@@ -383,7 +433,7 @@ def _run_dict(r: SolverTrace, t: Tables) -> dict[str, Any]:
         "name": r.solver,
         "seconds": r.seconds,
         "roots": r.roots,
-        "visits": [[v.node, v.phase, int(v.changed), v.grew, v.new, v.edges, v.queued]
+        "visits": [[v.node, v.phase, int(v.changed), v.grew, v.new, v.edges, v.queued, v.depth]
                    for v in r.visits],
         "phases": [{"kind": p.kind, "run": p.run, "start": p.start, "queued": p.queued,
                     "decos": p.decos} for p in r.phases],

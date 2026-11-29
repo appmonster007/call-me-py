@@ -10,7 +10,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::model::{CFG, ClassId, FuncId, IdTable, Site, SiteKind, SymId};
 use crate::syntax::Name;
-use crate::syntax::ast::{Arguments, ClassDef, Expr, FunctionDef, Lambda, Module, ScopeKey, Stmt};
+use crate::syntax::ast::{Arguments, ClassDef, Expr, FunctionDef, Lambda, Module, Pattern, Pos, ScopeKey, Stmt};
 use crate::syntax::walk::NodeRef;
 
 /// The qualname of a module body.
@@ -18,6 +18,14 @@ pub const MODULE_NAME: &str = "<module>";
 
 /// A set of names, iterated in insertion order.
 pub type NameSet = IndexSet<Name, FxBuildHasher>;
+
+/// The variables of one comprehension: each target name, with the key its variable is stored
+/// under in the environment (`name@line:col`, which no identifier can clash with).
+pub type CompFrame = Vec<(Name, Name)>;
+
+/// The locals that an undecorated plain `def` of a scope binds, each with its marker key
+/// `"\0" + name` (`scopes::scope_def_names`, `Interp::holds_its_def`).
+pub type DefNames = IndexMap<Name, Name, FxBuildHasher>;
 
 /// Where a parameter's default value is: in `Arguments.defaults` or `Arguments.kw_defaults`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +125,13 @@ impl<'a> Body<'a> {
 /// globals    names declared `global`, which are written in the module
 /// nonlocals  names declared `nonlocal`, which are written in an enclosing function
 /// must_writes  subset of `globals | nonlocals` assigned on every normal return path
+/// def_names  locals that an undecorated plain `def` of this scope binds, with their marker
+///            keys: the names a call can strongly kill through (docs/analysis.md §6)
+/// comps      comprehensions run by this function, by position, with their variables
+/// comp_keys  for a lambda inside a comprehension: the comprehension variables of its parent
+///            that its body reads, and their keys
+/// comp_captured  the keys of `comps` that some lambda reads (its `comp_keys`), which the
+///            summary must keep after the comprehension ends
 /// ```
 #[derive(Debug)]
 #[allow(missing_docs)]
@@ -132,6 +147,10 @@ pub struct FuncInfo {
     pub globals: NameSet,
     pub nonlocals: NameSet,
     pub must_writes: NameSet,
+    pub def_names: DefNames,
+    pub comps: FxHashMap<Pos, CompFrame>,
+    pub comp_keys: CompFrame,
+    pub comp_captured: NameSet,
 }
 
 impl FuncInfo {
@@ -168,6 +187,23 @@ impl FuncInfo {
     }
 }
 
+/// One field that a class body declares, as `@dataclass` reads it from an annotation.
+///
+/// ```text
+/// name     the annotated name
+/// init     False for `field(init=False)`: the generated `__init__` takes no parameter for it
+/// kw_only  True after `_: KW_ONLY` or for `field(kw_only=True)`: a keyword-only parameter
+/// initvar  True for `InitVar[...]`: passed to `__post_init__`, never stored on the instance
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct DataField {
+    pub name: Name,
+    pub init: bool,
+    pub kw_only: bool,
+    pub initvar: bool,
+}
+
 /// Everything the analysis knows statically about one class definition.
 ///
 /// ```text
@@ -175,6 +211,12 @@ impl FuncInfo {
 /// known_attrs  names annotated in the class body or assigned as `self.<name>` in its methods
 /// globals      names declared `global` in the class body
 /// nonlocals    names declared `nonlocal` in the class body
+/// fields       the fields the body declares if the class is a dataclass, in source order
+///              (`scopes::class_fields`)
+/// must_attrs   the class attributes the body binds on every path through it, which hide
+///              the bases' attributes of the same name (`scopes::class_must_attrs`)
+/// match_args   the names of a literal `__match_args__` that the body binds, or None
+///              (`scopes::class_match_args`)
 /// ```
 #[derive(Debug)]
 #[allow(missing_docs)]
@@ -186,6 +228,9 @@ pub struct ClassInfo {
     pub known_attrs: NameSet,
     pub globals: NameSet,
     pub nonlocals: NameSet,
+    pub fields: Vec<DataField>,
+    pub must_attrs: NameSet,
+    pub match_args: Option<Vec<Name>>,
 }
 
 impl ClassInfo {
@@ -205,6 +250,9 @@ impl ClassInfo {
 ///                 one, otherwise every module-level name that does not start with "_"
 /// star_externals  external (non-program) modules whose `*` exports are re-exported by this
 ///                 module (directly or transitively, when no literal `__all__` restricts them)
+/// future_annotations
+///                 True if the module has `from __future__ import annotations`, which keeps
+///                 its annotations from being evaluated
 /// ```
 #[derive(Debug, Clone)]
 #[allow(missing_docs)]
@@ -215,6 +263,7 @@ pub struct ModuleInfo {
     pub package: bool,
     pub exports: NameSet,
     pub star_externals: NameSet,
+    pub future_annotations: bool,
 }
 
 /// A parsed program: the functions, classes and CFGs of all its modules.
@@ -230,8 +279,8 @@ pub struct ModuleInfo {
 /// modules        every module of the program by dotted name, namespace packages included;
 ///                a file imported under two names is one module with two names
 /// entries        module bodies of the entry files, the roots of the analysis
-/// site_cache     the `Site` of each (expression, kind) the interpreter made, by the
-///                expression's address, which is stable while the program lives
+/// site_cache     the `Site` of each (expression or pattern, kind) the interpreter made, by
+///                the node's address, which is stable while the program lives
 /// ```
 #[derive(Debug)]
 #[allow(missing_docs)]
@@ -259,6 +308,13 @@ impl Program {
         let key = (std::ptr::from_ref(e) as usize, kind);
         let mut cache = self.site_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *cache.entry(key).or_insert_with(|| super::sites::make_site(caller, e, kind))
+    }
+
+    /// Return `make_pattern_site(caller, p, kind)`, computed once per pattern and kind.
+    pub fn pattern_site(&self, caller: FuncId, p: &Pattern, kind: SiteKind) -> Site {
+        let key = (std::ptr::from_ref(p) as usize, kind);
+        let mut cache = self.site_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *cache.entry(key).or_insert_with(|| super::sites::make_pattern_site(caller, p, kind))
     }
 
     /// Return the record of function `f`.

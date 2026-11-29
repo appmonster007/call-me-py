@@ -160,16 +160,21 @@ To render: `dot -Tsvg graph.dot -o graph.svg` (Graphviz).
 
 `--save-state` and `persist.save_state` write the solver `State` as JSON (`persist.StateDoc`):
 
-- **Header:** `format: "callme-state"`, `version: 5`, `program` (the fingerprint), `max_ctx`,
-  `flow_sensitive`. Version 5 added `writes` (per-node side-effect writes) and `unknown_decos`
-  (confirmed unresolved decorator sites); older documents are rejected.
+- **Header:** `format: "callme-state"`, `version: 8`, `program` (the fingerprint), `max_ctx`,
+  `flow_sensitive`. Version 6 added `defaults` (each closure's default values, as evaluated
+  where it was defined). Version 7 added `class_must` (the attributes each class body binds on
+  every path) and stores `bases` as one list per base expression, holding the class uids it may
+  be and `null` for a value that is no user class. Version 8 added `builtin_bases` (the box
+  kinds of each class's builtin container bases). Older documents are rejected.
 - **`values`:** one table holding every `Node` and token. Children come before parents, and
   each row is tagged by kind: `node`, `clo`, `builtin`, `class`, `inst`, `box`, `bound`,
   `classmethod`, `staticmethod`, `super`, `property`, `module`. `persist.Row` gives each
   row's layout.
   Everything else in the document refers to rows by index.
-- **The rest:** `order`, `envs`, `ret`, `entry`, `edges`, `class_attrs`, `inst_attrs`,
-  `heap`, `extern`, `writes`, `bases`, `metaclasses` and `unknown_decos` mirror the [`State` fields](architecture.md#solver-state-transferstate).
+- **The rest:** `order`, `envs`, `ret`, `entry`, `defaults`, `edges`, `class_attrs`,
+  `class_must`, `inst_attrs`, `heap`, `extern`, `writes`, `bases`, `metaclasses`,
+  `builtin_bases` and `unknown_decos` mirror the
+  [`State` fields](architecture.md#solver-state-transferstate).
   Function and class ids are stored as full uids, and loading resolves them against the
   `Program`.
 

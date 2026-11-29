@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
-from ..frontend import FuncInfo
+from ..frontend import FuncInfo, Program
 from ..model import EMPTY, Alloc, Box, ClassId, ClassObj, Instance, Site, Vals
 
 STUB_MODULES = frozenset({
@@ -37,8 +37,30 @@ METHOD_STUBS = {  # attribute name -> stub (receiver is bound first)
     "sort": "list.sort", "get": "dict.get",
     "union": "set.union", "intersection": "set.intersection",
     "difference": "set.difference", "symmetric_difference": "set.symmetric_difference",
-    "fromkeys": "<dict_fromkeys>",
-    **{m: "<elements>" for m in ("values", "items", "keys", "copy", "pop", "popleft", "popitem")},
+    "fromkeys": "<dict_fromkeys>", "keys": "dict.keys", "items": "dict.items",
+    "popitem": "dict.popitem",
+    **{m: "<elements>" for m in ("values", "copy", "pop", "popleft")},
+}
+METHOD_KINDS = {  # METHOD_STUBS name -> the container kinds (`Box.kind`) that have the method
+    "sort": ("list",), "get": ("dict",), "fromkeys": ("dict",),
+    **{m: ("set",) for m in ("union", "intersection", "difference", "symmetric_difference")},
+    **{m: ("dict",) for m in ("values", "items", "keys", "popitem")},
+    "copy": ("list", "dict", "set", "deque"), "pop": ("list", "dict", "set", "deque"),
+    "popleft": ("deque",),
+}
+MUTATOR_KINDS = {  # container methods that store into the receiver -> the kinds that have them
+    "append": ("list", "deque"), "appendleft": ("deque",), "add": ("set",),
+    "extend": ("list", "deque"), "extendleft": ("deque",), "insert": ("list", "deque"),
+    "setdefault": ("dict",), "update": ("dict", "set"), "symmetric_difference_update": ("set",),
+}
+CONTAINER_BASES = {  # builtin classes a user class may subclass -> the `Box` kind of its instances
+    "list": "list", "dict": "dict", "set": "set", "frozenset": "set", "tuple": "tuple",
+    "collections.deque": "deque", "collections.UserList": "list",
+    **{f"collections.{n}": "dict" for n in ("OrderedDict", "Counter", "defaultdict", "UserDict")},
+}
+CONTAINER_DUNDERS = {  # special methods of builtin containers that `super()` may reach -> stub
+    "__init__": "<container_init>", "__setitem__": "<container_setitem>",
+    "__getitem__": "<elements>", "__iter__": "<elements>",
 }
 MAX_PARTIAL_ARGS = 4  # bound arguments before a partial is widened to <partial*>
 MAX_PARTIAL_DEPTH = 3  # nesting of tokens inside a partial's arguments
@@ -95,19 +117,31 @@ class HostState(Protocol):
         ...
 
     def has_own_class_attr(self, cls: ClassId, name: str) -> bool:
-        """Return True if class `cls` itself defines attribute `name`."""
+        """Return True if class `cls` itself may define attribute `name`."""
+        ...
+
+    def surely_has_own_class_attr(self, cls: ClassId, name: str) -> bool:
+        """Return True if class `cls` itself binds `name` on every path through its body."""
         ...
 
     def mro(self, cls: ClassId) -> tuple[ClassId, ...]:
-        """Return the method resolution order of `cls`, starting with `cls` itself."""
+        """Return every class that may be in the MRO of `cls`, `cls` first, each once."""
         ...
 
-    def add_class_attr(self, cls: ClassId, name: str, vals: Vals) -> None:
-        """Join `vals` into attribute `name` of class `cls`."""
+    def mros(self, cls: ClassId) -> tuple[tuple[ClassId, ...], ...]:
+        """Return the C3 MROs that `cls` may have, one per choice among alternative bases."""
+        ...
+
+    def add_class_attr(self, cls: ClassId, name: str, vals: Vals, must: bool = False) -> None:
+        """Join `vals` into attribute `name` of class `cls`; `must` makes it hide the bases'."""
         ...
 
     def add_inst_attr(self, inst: Instance, name: str, vals: Vals) -> None:
         """Join `vals` into attribute `name` of instance `inst`."""
+        ...
+
+    def inst_attr(self, inst: Instance, name: str) -> Vals:
+        """Return what has been stored into attribute `name` of instance `inst` itself."""
         ...
 
     def add_heap(self, box: Box, vals: Vals) -> None:
@@ -118,9 +152,21 @@ class HostState(Protocol):
         """Return `vals` with every container and widening `Box` transitively dereferenced."""
         ...
 
+    def dict_keys(self, vals: Vals) -> Vals:
+        """Return the keys stored into the dicts in `vals` (not looking into their contents)."""
+        ...
+
+    def add_dict_keys(self, recv: Vals, keys: Vals) -> None:
+        """Join `keys` into the keys of every dict `Box` in `recv`."""
+        ...
+
+    def container_kinds(self, cls: ClassId) -> frozenset[str]:
+        """Return the `Box` kinds of the builtin containers that class `cls` may inherit from."""
+        ...
+
     def lookup_class_attr(self, cls: ClassId, name: str, *,
                           after: ClassId | None = None) -> Vals:
-        """Return attribute `name` of the first class in `cls`'s MRO (after `after`) that has it."""
+        """Return the values attribute `name` of class `cls` may have (searching after `after`)."""
         ...
 
 
@@ -132,13 +178,13 @@ class Host(Protocol):
     """
 
     @property
-    def info(self) -> FuncInfo:
-        """Return the `FuncInfo` of the function being analysed."""
+    def prog(self) -> Program:
+        """Return the program being analysed."""
         ...
 
     @property
-    def readonly(self) -> bool:
-        """Return True while default values are evaluated, when no state may be written."""
+    def info(self) -> FuncInfo:
+        """Return the `FuncInfo` of the function being analysed."""
         ...
 
     @property
@@ -172,6 +218,14 @@ class Host(Protocol):
 
     def iterate(self, iterable: Vals, site: Site, *, is_async: bool = False) -> Vals:
         """Return the values that iterating `iterable` yields, calling `__iter__` and `__next__`."""
+        ...
+
+    def iter_split(self, iterable: Vals, site: Site) -> tuple[Vals, Vals]:
+        """Return what iterating `iterable` yields as (elements but dict keys, those dict keys)."""
+        ...
+
+    def iter_step(self, vals: Vals, name: str, site: Site) -> tuple[Vals, Vals]:
+        """Call `name` (`__iter__`, `__next__`, ...) on `vals`; return (results, own elements)."""
         ...
 
     def import_any(self) -> Vals:
@@ -237,16 +291,29 @@ def shallow(it: Host, v: Vals, site: Site, kind: str = "widen") -> Vals:
 
     Tokens with `depth >= MAX_PARTIAL_DEPTH` are stored in `State.heap` under an allocation-site
     `Box` of `kind` at `site`. The box itself has depth 0, so compound tokens stay finite
-    without dropping any reachable callable. Nothing is written to the heap in read-only mode.
+    without dropping any reachable callable.
     """
     deep = frozenset(t for t in v if t.depth >= MAX_PARTIAL_DEPTH)
     if not deep:
         return v
     box = Box(kind, Alloc.of(site))
-    if not it.readonly:
-        it.state.add_heap(box, deep)
+    it.state.add_heap(box, deep)
     kept = frozenset(t for t in v if t.depth < MAX_PARTIAL_DEPTH)
     return kept | frozenset([box])
+
+
+def with_keys(it: Host, v: Vals) -> Vals:
+    """Return iterable argument `v` with the keys of its dicts, as the elements a stub passes on.
+
+    A stub's arguments come dereferenced, so a collapsed container already stands for its
+    elements, except that the elements of a dict are its keys (`HostState.dict_keys`).
+    """
+    return v | it.state.dict_keys(v)
+
+
+def holds_box(vals: Vals, kinds: Iterable[str]) -> bool:
+    """Return True if `vals` holds a `Box` whose kind is one of `kinds`."""
+    return any(isinstance(t, Box) and t.kind in kinds for t in vals)
 
 
 def boxes_of(vals: Vals, kind: str) -> list[Box]:

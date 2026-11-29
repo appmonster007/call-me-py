@@ -53,9 +53,7 @@ fn wrap_each(
             let dv = v.of(deep);
             (b, dv)
         };
-        if !it.readonly() {
-            it.state().add_heap(b, deep_vals);
-        }
+        it.state().add_heap(b, deep_vals);
         let wrapped = it.values().tok(wrap(b));
         out.push(wrapped);
     }
@@ -211,7 +209,7 @@ fn object_new(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 /// Model `object.__setattr__(obj, name, value)`, which skips a custom `__setattr__`.
 ///
 /// The attribute name is not tracked, so `value` goes to the setter of every data descriptor
-/// (a property or an object with `__set__`) found in the classes of `obj`'s MRO.
+/// (a property or an object with `__set__`) that a class attribute of `obj` may hold.
 fn object_setattr(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let val = a.get(it.values(), 2, None);
     let objs = a.get(it.values(), 0, None);
@@ -219,15 +217,17 @@ fn object_setattr(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
         let Token::Instance { cls, .. } = *it.values().get(obj) else {
             continue;
         };
-        let mut seen = Vec::new();
+        let mut names = Vec::new();
         for &c in it.state().mro(cls).iter() {
-            for (attr, toks) in it.state().class_attr_items(c) {
-                if seen.contains(&attr) {
-                    continue;
+            for (attr, _) in it.state().class_attr_items(c) {
+                if !names.contains(&attr) {
+                    names.push(attr);
                 }
-                seen.push(attr);
-                it.invoke_data_descriptor_set(obj, toks, val, site);
             }
+        }
+        for attr in names {
+            let toks = it.state().lookup_class_attr(cls, attr, None);
+            it.invoke_data_descriptor_set(obj, toks, val, site);
         }
     }
     EMPTY

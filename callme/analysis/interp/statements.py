@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable
 
 from ...frontend import make_site
 from ...model import EMPTY, Alloc, ClassObj, Instance, Property, Vals
+from .names import INEXACT, inexact_key
 from .operators import OperatorLayer
 
 
@@ -75,9 +76,31 @@ class StmtLayer(OperatorLayer):
             self.assign(t, v)
 
     def s_AnnAssign(self, s: ast.AnnAssign) -> None:
-        """Run `target: T = value`; an annotation without a value binds nothing."""
+        """Run `target: T = value`, then evaluate `T` where Python does.
+
+        Without a value nothing is bound, but the object of an attribute or subscript target
+        (and the index) is still evaluated. `T` is evaluated last and only in a module or class
+        body, as PEP 526 leaves the annotations of a function's locals alone, and only if
+        `runs_annotations`. Its value is discarded.
+        """
         if s.value is not None:
             self.assign(s.target, self.eval(s.value))
+        elif isinstance(s.target, ast.Attribute):
+            self.eval(s.target.value)
+        elif isinstance(s.target, ast.Subscript):
+            self.eval(s.target.value)
+            self.eval(s.target.slice)
+        if (self.class_stack or self.info.kind == "module") and self.runs_annotations():
+            self.eval(s.annotation)
+
+    def runs_annotations(self) -> bool:
+        """Return True if this function's module evaluates its annotations.
+
+        Only a module with `from __future__ import annotations` does not
+        (`ModuleInfo.future_annotations`). The CFG builder makes the same choice, so the call
+        sites in annotations exist exactly when they are analysed.
+        """
+        return not self.prog.modules[self.info.id.module].future_annotations
 
     def s_Assert(self, s: ast.Assert) -> None:
         """Evaluate `assert test, msg`; `msg` runs only on failure so its effects stay weak."""
@@ -134,7 +157,14 @@ class StmtLayer(OperatorLayer):
             self.live = False
 
     def run(self) -> None:
-        """Run the function's body: a lambda's expression becomes its return value."""
+        """Run the function's body: a lambda's expression becomes its return value.
+
+        In flow mode the names that defs bind start out not exact (`holds_its_def`): until its
+        def has run, a name holds whatever the caller or an outer scope gave it.
+        """
+        if self.flow:
+            for name in self.info.def_names:
+                self.env[inexact_key(name)] = INEXACT
         node = self.info.node
         if self.info.kind == "lambda" and isinstance(node, ast.Lambda):
             self.ret = self.eval(node.body)

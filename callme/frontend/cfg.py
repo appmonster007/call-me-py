@@ -11,8 +11,10 @@ Program points (see `model.graphs` for the kinds):
                     into `after_call`
 
 Calls are emitted in Python evaluation order. Nested functions are not entered
-(their decorators and defaults are evaluated here, their bodies get their own
-CFG); class bodies are inlined because they run in the enclosing function.
+(their decorators, defaults and annotations are evaluated here, their bodies get
+their own CFG); class bodies are inlined because they run in the enclosing
+function. Annotations count only where Python evaluates them: not under
+`from __future__ import annotations`, and for `x: T` only in a module or class body.
 
 Exceptions: `raise`, failed `assert`, and every point inside a `try` body go to
 that try's handlers (exc edges); `return` / `break` / `continue` / `raise`
@@ -30,6 +32,7 @@ from typing import final
 
 from ..model import (AFTER_CALL, BRANCH, CALL, CALL_TO_RETURN, CFG, CFGEdge, CFGNode,
                      ENTRY, EXC, EXIT, FALSE, FLOW, HANDLER, LOOP, STMT, TRUE, FuncId, Site)
+from .scopes import def_annotations
 
 FUNC_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 COMPS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
@@ -83,13 +86,18 @@ class Builder:
     a jump goes.
     """
 
-    def __init__(self, fid: FuncId, make_site: Callable[..., Site]) -> None:
+    def __init__(self, fid: FuncId, make_site: Callable[..., Site], annotations: bool = True,
+                 module: bool = False) -> None:
         """Create the entry and exit points and set the frontier to the entry.
 
-        fid        function whose body is being built
-        make_site  `sites.make_site`, used to give each call point its `Site`
+        fid          function whose body is being built
+        make_site    `sites.make_site`, used to give each call point its `Site`
+        annotations  False under `from __future__ import annotations`: no annotation runs
+        module       True for a module body, where `x: T` evaluates `T`, as a class body does
         """
         self.fid, self.make_site = fid, make_site
+        self.annotations, self.module = annotations, module
+        self.class_depth = 0  # class bodies being built, which evaluate `x: T` too
         self.nodes: list[CFGNode] = []
         self.edges: dict[CFGEdge, None] = {}  # ordered set
         self.calls: dict[Site, tuple[int, int]] = {}
@@ -277,6 +285,24 @@ class Builder:
             self.expr(t)
         self.emit(STMT, s, short(s))
 
+    def s_AnnAssign(self, s: ast.AnnAssign) -> None:
+        """Emit `target: T = value`: the value, the target, then `T` if it runs here.
+
+        Without a value, only the object of an attribute or subscript target (and the index)
+        is evaluated. `T` runs last, in a module or class body unless annotations are off.
+        """
+        if s.value is not None:
+            self.expr(s.value)
+            self.expr(s.target)
+        elif isinstance(s.target, ast.Attribute):
+            self.expr(s.target.value)
+        elif isinstance(s.target, ast.Subscript):
+            self.expr(s.target.value)
+            self.expr(s.target.slice)
+        if self.annotations and (self.module or self.class_depth):
+            self.expr(s.annotation)
+        self.emit(STMT, s, short(s))
+
     def s_Return(self, s: ast.Return) -> None:
         """Emit `return`, then jump out of the function."""
         self.expr(s.value)
@@ -405,12 +431,19 @@ class Builder:
         self.frontier = end if normal else []
 
     def s_FunctionDef(self, s: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        """Emit a def: its decorators and default values run here, its body gets its own CFG."""
+        """Emit a def: its decorators, defaults and annotations run here, then the decorators
+        are applied; its body gets its own CFG.
+
+        Annotations run in `def_annotations` order, unless annotations are off.
+        """
         for d in s.decorator_list:
             self.expr(d)
         a = s.args
         for d in [*a.defaults, *[k for k in a.kw_defaults if k is not None]]:
             self.expr(d)
+        if self.annotations:
+            for x in def_annotations(s):
+                self.expr(x)
         self.decorate(s)
         self.emit(STMT, s, f"def {s.name}")
 
@@ -420,7 +453,9 @@ class Builder:
         """Emit a class: decorators, bases, keywords, the body inline, then the decorator calls."""
         for x in [*s.decorator_list, *s.bases, *[k.value for k in s.keywords]]:
             self.expr(x)
+        self.class_depth += 1
         self.block(s.body)  # the class body runs here
+        self.class_depth -= 1
         self.decorate(s)
         self.emit(STMT, s, f"class {s.name}")
 
@@ -460,16 +495,18 @@ class Builder:
 
 
 def build_cfg(fid: FuncId, node: ast.AST, body: Sequence[ast.AST],
-              make_site: Callable[..., Site]) -> CFG:
+              make_site: Callable[..., Site], annotations: bool = True) -> CFG:
     """Build the CFG of one function from its `FuncInfo` parts.
 
-    fid        id of the function
-    node       its AST node: the module, a def or a lambda
-    body       the statements to run; a lambda's body expression is used instead, followed by
-               an implicit `return`
-    make_site  `sites.make_site`, so that call points get the same `Site` as the analysis
+    fid          id of the function
+    node         its AST node: the module, a def or a lambda
+    body         the statements to run; a lambda's body expression is used instead, followed
+                 by an implicit `return`
+    make_site    `sites.make_site`, so that call points get the same `Site` as the analysis
+    annotations  False if the module has `from __future__ import annotations`
+                 (`ModuleInfo.future_annotations`)
     """
-    b = Builder(fid, make_site)
+    b = Builder(fid, make_site, annotations, isinstance(node, ast.Module))
     if isinstance(node, ast.Lambda):
         b.expr(node.body)
         b.emit(STMT, node.body, "return " + short(node.body))

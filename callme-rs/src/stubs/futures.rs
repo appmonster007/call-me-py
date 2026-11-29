@@ -4,7 +4,7 @@
 use crate::model::{Alloc, EMPTY, Site, Token, Vals};
 use crate::name;
 
-use super::registry::{Args, Host, Kws, Registry, boxes_of, builtin_val, call};
+use super::registry::{Args, Host, Kws, Registry, boxes_of, builtin_val, call, with_keys};
 
 /// Register this module's stubs, in the Python version's order.
 pub fn register(r: &mut Registry) {
@@ -30,7 +30,7 @@ pub fn new_future(it: &mut dyn Host, site: Site, result: Vals) -> Vals {
     let v = it.values();
     let res_box = v.tok(Token::Box { kind: name!("future_res"), alloc });
     let cb_box = v.tok(Token::Box { kind: name!("future_cb"), alloc });
-    if result != EMPTY && !it.readonly() {
+    if result != EMPTY {
         it.state().add_heap(res_box, result);
     }
     let v = it.values();
@@ -62,7 +62,7 @@ fn same_future(it: &mut dyn Host, a: &Args) -> Vals {
 /// Model `fut.set_result(val)`: store `val` and invoke any registered done callbacks.
 fn future_set_result(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let val = a.get(it.values(), 2, None);
-    if val != EMPTY && !it.readonly() {
+    if val != EMPTY {
         for b in boxes_of(it.values(), a.p(0), name!("future_res")) {
             it.state().add_heap(b, val);
         }
@@ -75,7 +75,7 @@ fn future_set_result(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 /// Model `fut.add_done_callback(cb)`: store `cb` and invoke `cb(fut)`.
 fn future_add_done_callback(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let cb = a.get(it.values(), 2, None);
-    if cb != EMPTY && !it.readonly() {
+    if cb != EMPTY {
         for b in boxes_of(it.values(), a.p(1), name!("future_cb")) {
             it.state().add_heap(b, cb);
         }
@@ -118,9 +118,11 @@ fn executor_map(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let f = a.get(it.values(), 0, None);
     if a.star.is_some() {
         let rest = a.rest(it.values(), 1);
+        let rest = with_keys(it, rest);
         return call(it, f, &[], site, Some(rest));
     }
-    call(it, f, a.from(1), site, None)
+    let args: Vec<Vals> = a.from(1).iter().map(|&v| with_keys(it, v)).collect();
+    call(it, f, &args, site, None)
 }
 
 /// Model `as_completed(fs)` and `wait(fs)`: return the futures in `fs`.

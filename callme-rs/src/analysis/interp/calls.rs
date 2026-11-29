@@ -1,12 +1,11 @@
 //! Layer 3 of the interpreter: calls. Binding arguments to parameters (with default values),
 //! creating instances, and `apply`, which calls every callable a value may be.
 
-use crate::frontend::{DefaultRef, NameSet};
-use crate::model::{Alloc, EMPTY, FuncId, NodeId, Site, TokId, Token, Vals};
+use crate::frontend::NameSet;
+use crate::model::{Alloc, EMPTY, FuncId, Site, TokId, Token, Vals};
 use crate::name;
 use crate::stubs::{Args, Kws, STUBS};
 use crate::syntax::Name;
-use crate::syntax::ast::Expr;
 
 use super::base::Interp;
 use crate::analysis::state::{DepKey, Env, State, Writes};
@@ -21,40 +20,18 @@ fn needs_cycle_guard(tok: &Token) -> bool {
 }
 
 impl Interp<'_> {
-    /// Evaluate default value `d` of closure `func` (created in `parent`) in read-only mode,
-    /// where the function was defined.
-    ///
-    /// With a known parent node, the default is evaluated in that node's summary environment;
-    /// otherwise in the enclosing function, joined over all its contexts.
-    pub fn default_value(&mut self, func: FuncId, parent: Option<NodeId>, d: DefaultRef) -> Vals {
-        let prog = self.prog;
-        let expr: &Expr = prog.func(func).default_expr(d);
-        match parent {
-            Some(p) => {
-                self.state.read(DepKey::Env(p));
-                let env = self.state.envs.get(p).cloned().unwrap_or_default();
-                let mut it = Interp::new(prog, self.state, Some(p), true, None);
-                it.env = env;
-                it.eval(expr)
-            }
-            None => {
-                let mut it = Interp::new(prog, self.state, None, true, prog.func(func).parent);
-                it.eval(expr)
-            }
-        }
-    }
-
     /// Bind call arguments to the parameters of closure `func`; return the callee's entry state.
     ///
     /// The result is a list of (parameter, values) pairs sorted by name, without parameters
     /// that get no values. With `*args` or `**kwargs` at the call, their values may fill any
-    /// parameter that is still open. Default values that are not constants are evaluated where
-    /// the function was defined. Return None when the call cannot match the signature: too many
-    /// positional arguments, an unknown or repeated keyword, or a missing required argument.
+    /// parameter that is still open. A parameter that no argument names gets its default value,
+    /// as evaluated where the closure was defined (`State.defaults`). Return None when the call
+    /// cannot match the signature: too many positional arguments, an unknown or repeated
+    /// keyword, or a missing required argument.
     pub fn bind_args(
         &mut self,
+        tok: TokId,
         func: FuncId,
-        parent: Option<NodeId>,
         pos: &[Vals],
         star: Option<Vals>,
         kws: &Kws,
@@ -113,10 +90,14 @@ impl Interp<'_> {
         {
             return None; // missing required argument
         }
-        for &(n, d) in &sig.defaults {
-            if !assigned.contains(&n) && !matches!(prog.func(func).default_expr(d), Expr::Constant(_)) {
-                let v = self.default_value(func, parent, d);
-                State::join_into(&mut self.state.values, &mut vals, n, v);
+        if !sig.defaults.is_empty() {
+            self.state.read(DepKey::Defaults(tok));
+            if let Some(defaults) = self.state.defaults.get(tok) {
+                for (&n, &v) in defaults {
+                    if !assigned.contains(&n) {
+                        State::join_into(&mut self.state.values, &mut vals, n, v);
+                    }
+                }
             }
         }
         let mut out: Vec<(Name, Vals)> = vals.into_iter().filter(|&(_, v)| v != EMPTY).collect();
@@ -128,7 +109,8 @@ impl Interp<'_> {
     ///
     /// `__new__` is called if the class or a base defines it; otherwise a new instance is
     /// allocated at `site`. Each created instance of the class then has `__init__` called with
-    /// the same arguments.
+    /// the same arguments. An instance of a container subclass also gets the elements the
+    /// builtin `__init__` or `__new__` would store (`fill_container`).
     pub fn instantiate(
         &mut self,
         tok: TokId,
@@ -161,10 +143,69 @@ impl Interp<'_> {
                         let bound_init = it.bind_all(init, ocls, obj);
                         it.apply(bound_init, pos, star, kws, kwstar, site);
                     }
+                    if !it.state.builtin_bases.is_empty() {
+                        it.fill_container(obj, pos, star, kws, kwstar, site);
+                    }
                 }
             }
             created
         })
+    }
+
+    /// Store the constructor arguments into the boxes of `obj`, if it is a container subclass.
+    ///
+    /// `list`, `dict`, `set` and `deque` take their elements in `__init__`, and `tuple` and
+    /// `frozenset` in `__new__`, so this happens unless a user class surely overrides those.
+    /// The elements are those of the first argument, plus the keyword values for a dict, which
+    /// takes the first argument's keys as its keys (`iter_split`).
+    fn fill_container(
+        &mut self,
+        obj: TokId,
+        pos: &[Vals],
+        star: Option<Vals>,
+        kws: &Kws,
+        kwstar: Option<Vals>,
+        site: Site,
+    ) {
+        let Token::Instance { cls, alloc: Some(alloc) } = self.tok(obj) else {
+            return;
+        };
+        let kinds = self.state.container_kinds(cls);
+        if kinds.is_empty() {
+            return;
+        }
+        if self.state.surely_has_class_attr(cls, name!("__init__"))
+            && (!kinds.iter().any(|k| matches!(&**k, "tuple" | "set"))
+                || self.state.surely_has_class_attr(cls, name!("__new__")))
+        {
+            return;
+        }
+        let first = pos.first().copied().unwrap_or(EMPTY);
+        let args = self.u(first, star.unwrap_or(EMPTY));
+        let (vals, keys) = self.iter_split(args, site, false);
+        let mut extra = EMPTY;
+        for &v in kws.values() {
+            extra = self.u(extra, v);
+        }
+        if let Some(ks) = kwstar {
+            let d = self.state.deref(ks);
+            extra = self.u(extra, d);
+        }
+        for &kind in kinds.iter() {
+            let b = self.state.values.tok(Token::Box { kind, alloc });
+            let added = if &*kind == "dict" {
+                let bv = self.state.values.of(vec![b]);
+                let all = self.u(vals, keys);
+                self.state.add_dict_keys(bv, all);
+                self.u(vals, extra)
+            } else {
+                let dk = self.state.deref(keys);
+                self.u(vals, dk)
+            };
+            if added != EMPTY {
+                self.state.add_heap(b, added);
+            }
+        }
     }
 
     /// Dispatch a non-`Closure` callable token `tok`, guarding against recursive cycles.
@@ -304,14 +345,13 @@ impl Interp<'_> {
     ///
     /// Other tokens, modules among them, are not callable and are skipped. In read-only mode no
     /// context is registered and no edge is recorded. In flow mode, side-effect writes from
-    /// `State.writes` are applied back to `env` (strongly when every matching closure
-    /// statically must-writes the variable) and propagated to this node's `State.writes`.
+    /// `State.writes` are applied back to `env` and propagated to this node's `State.writes`.
+    /// Nothing is killed: that takes `apply_exact`.
     ///
     /// ```text
     /// star    values passed through `*args`, or None when the call has no `*` argument
     /// kwstar  values passed through `**kwargs`, or None when the call has no `**` argument
     /// ```
-    #[allow(clippy::too_many_lines)]
     pub fn apply(
         &mut self,
         callee: Vals,
@@ -321,14 +361,35 @@ impl Interp<'_> {
         kwstar: Option<Vals>,
         site: Site,
     ) -> Vals {
+        self.apply_exact(callee, pos, star, kws, kwstar, site, false)
+    }
+
+    /// Call `callee` as `apply` does, killing what the callee must write when `exact` is set.
+    ///
+    /// The callee's writes replace the old value (a strong kill) only for a variable that every
+    /// matching closure must write, when `exact` is set and the call is unconditional and its
+    /// caller not widened.
+    ///
+    /// ```text
+    /// exact  `callee` is every value the callee can have, each made by a def of this
+    ///        activation (`holds_its_def`); without it nothing is killed
+    /// ```
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn apply_exact(
+        &mut self,
+        callee: Vals,
+        pos: &[Vals],
+        star: Option<Vals>,
+        kws: &Kws,
+        kwstar: Option<Vals>,
+        site: Site,
+        exact: bool,
+    ) -> Vals {
         let mut out = EMPTY;
         let toks = self.toks(callee);
         let all_closures =
             !toks.is_empty() && toks.iter().all(|&t| matches!(self.state.values.get(t), Token::Closure { .. }));
-        let can_kill = self.flow
-            && !self.readonly
-            && self.weak_depth == 0
-            && self.node.is_some_and(|n| !self.state.ctx_of(n).merged);
+        let can_kill = exact && self.flow && self.weak_depth == 0 && !self.state.ctx_of(self.node).merged;
         let mut collected_writes = Writes::default();
         let mut kills: Option<NameSet> = None;
         let guard_poly = !all_closures && toks.len() > 1;
@@ -351,45 +412,30 @@ impl Interp<'_> {
                 | Token::Box { .. }
                 | Token::Module(_) => {}
                 Token::Closure { func, parent } => {
-                    let Some(params) = self.bind_args(func, parent, pos, star, kws, kwstar) else {
+                    let Some(params) = self.bind_args(tok, func, pos, star, kws, kwstar) else {
                         continue;
                     };
-                    let target = if self.readonly {
-                        let exact = self.state.node_of(func, &params, parent, false);
-                        self.state.read(DepKey::Contexts(func));
-                        if self.state.by_func.get(func).is_some_and(|g| g.contains(&exact)) {
-                            exact
-                        } else {
-                            let merged = self.state.node_of(func, &[], None, true);
-                            if self.state.by_func.get(func).is_some_and(|g| g.contains(&merged)) {
-                                merged
-                            } else {
-                                exact
-                            }
-                        }
-                    } else {
-                        let target = self.state.resolve(func, &params, parent);
-                        self.calls.push((site, target));
-                        if self.flow {
-                            self.state.read(DepKey::Writes(target));
-                            if let Some(tw) = self.state.writes.get(target).cloned() {
-                                for (owner, env) in tw {
-                                    let dst = collected_writes.entry(owner).or_default();
-                                    for (name, vals) in env {
-                                        State::join_into(&mut self.state.values, dst, name, vals);
-                                    }
+                    let target = self.state.resolve(func, &params, parent);
+                    self.visit_fresh(target);
+                    self.calls.push((site, target));
+                    if self.flow {
+                        self.state.read(DepKey::Writes(target));
+                        if let Some(tw) = self.state.writes.get(target).cloned() {
+                            for (owner, env) in tw {
+                                let dst = collected_writes.entry(owner).or_default();
+                                for (name, vals) in env {
+                                    State::join_into(&mut self.state.values, dst, name, vals);
                                 }
                             }
-                            if can_kill && all_closures {
-                                let tk = self.must_kills_for_closure(func, parent);
-                                kills = Some(match kills {
-                                    None => tk,
-                                    Some(k) => k.into_iter().filter(|n| tk.contains(n)).collect(),
-                                });
-                            }
                         }
-                        target
-                    };
+                        if can_kill && all_closures {
+                            let tk = self.must_kills(func);
+                            kills = Some(match kills {
+                                None => tk,
+                                Some(k) => k.into_iter().filter(|n| tk.contains(n)).collect(),
+                            });
+                        }
+                    }
                     self.state.read(DepKey::Ret(target));
                     let r = self.state.ret.get(target).copied().unwrap_or(EMPTY);
                     out = self.u(out, r);

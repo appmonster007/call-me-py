@@ -1,4 +1,4 @@
-"""Layer 9 of the interpreter, `FlowLayer`: control flow."""
+"""Layer 10 of the interpreter, `FlowLayer`: control flow."""
 from __future__ import annotations
 
 import ast
@@ -9,11 +9,11 @@ from ...frontend import make_site, pattern_names
 from ...model import EMPTY, Site, Vals
 from ..state import Env, join_envs
 from .base import End, LoopFrame
-from .definitions import DefLayer
+from .patterns import PatternLayer
 
 
-class FlowLayer(DefLayer):
-    """Layer 9: control flow. Branches, loops, `break` / `continue`, `try`,
+class FlowLayer(PatternLayer):
+    """Layer 10: control flow. Branches, loops, `break` / `continue`, `try`,
     `match` and `with`, each joining the environments of its paths in flow mode.
     """
 
@@ -137,24 +137,25 @@ class FlowLayer(DefLayer):
     s_TryStar: Final = s_Try
 
     def s_Match(self, s: ast.Match) -> None:
-        """Run `match`, binding each case's captures to the subject's value.
+        """Run `match`, binding each case's captures to what their part of the pattern matches.
 
+        `match_pattern` gives the values: a keyword of a class pattern captures that
+        attribute of the instances of the class, a sequence pattern its elements, and so on.
         In flow mode the cases are alternatives. A case that does not match falls through to
         the next one with whatever its pattern and guard already bound. The path where no case
         matches meets the ends of the cases.
         """
         subject = self.eval(s.subject)
-        captured = self.state.deref(subject)
         tried = self.env  # state when the next case is tried
         ends: list[End] = []
         for case in s.cases:
             if self.flow:
                 self.env, self.live = dict(tried), True
-            for n in ast.walk(case.pattern):
-                if isinstance(n, ast.expr):  # value patterns, class names
-                    self.eval(n)
-                for name in pattern_names(n):
-                    self.bind(name, captured)  # captures: some part of the subject
+            binds: dict[str, Vals] = {}
+            self.match_pattern(case.pattern, subject, binds)
+            names = dict.fromkeys(x for n in ast.walk(case.pattern) for x in pattern_names(n))
+            for name in names:
+                self.bind(name, binds.get(name, EMPTY))
             self.eval(case.guard)
             if self.flow:
                 tried = join_envs([tried, self.env])

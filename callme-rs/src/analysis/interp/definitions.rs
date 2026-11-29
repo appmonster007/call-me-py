@@ -1,13 +1,15 @@
 //! Layer 8 of the interpreter: definitions. `def` and `class` statements, and decorators.
 
-use crate::model::{ClassId, EMPTY, Site, SiteKind, Style, TokId, Token, Vals};
+use crate::frontend::def_annotations;
+use crate::model::{EMPTY, Site, SiteKind, Style, TokId, Token, Vals};
 use crate::name;
-use crate::stubs::Kws;
+use crate::stubs::{CONTAINER_BASES, Kws};
 use crate::syntax::Name;
 use crate::syntax::ast::{ClassDef, Expr, FunctionDef};
 
 use super::base::Interp;
-use crate::analysis::state::{Env, State, mk_closure};
+use crate::analysis::mro::Slot;
+use crate::analysis::state::{DepKey, Env, State};
 
 impl Interp<'_> {
     /// Apply decorator `dec` with evaluated value `callee` to `vals` and return the result.
@@ -23,48 +25,68 @@ impl Interp<'_> {
             self.empty_decos.shift_remove(&site);
             return self.apply(callee, &[vals], None, &Kws::default(), None, site);
         }
-        if let Some(n) = self.node
-            && self.state.unknown_decos.contains(&(n, site))
-        {
+        if self.state.unknown_decos.contains(&(self.node, site)) {
             return vals; // confirmed unresolved decorator: assume identity
         }
         self.empty_decos.insert(site);
         EMPTY
     }
 
-    /// Run a def: evaluate decorators top-down, then defaults, apply decorators, bind it.
+    /// Run a def: evaluate decorators top-down, then defaults and annotations, apply
+    /// decorators, bind it.
     ///
     /// Decorators are evaluated top-down and applied from the bottom one up, each at its own
-    /// decorator site. A decorator that remains unresolved after the fixpoint converges is
-    /// assumed to be the identity, so the function keeps its own value (`apply_decorator`).
+    /// decorator site; the default values are evaluated in between and kept in
+    /// `State.defaults`, then the annotations, in `def_annotations` order and only if
+    /// `runs_annotations`, whose values are discarded. A decorator that remains unresolved
+    /// after the fixpoint converges is assumed to be the identity, so the function keeps its
+    /// own value (`apply_decorator`).
+    /// In flow mode an undecorated plain def makes its name exact (`holds_its_def`) unless some
+    /// code writes the name through `global`, `nonlocal` or a module attribute (`State.extern`).
     pub fn s_function_def(&mut self, s: &FunctionDef) {
         let fid = self.prog.by_node[&s.key];
         let decs: Vec<Vals> = s.decorator_list.iter().map(|d| self.eval(d)).collect();
-        for d in s.args.defaults.iter().chain(s.args.kw_defaults.iter().flatten()) {
-            self.eval(d);
-        }
-        let c = mk_closure(&mut self.state.values, fid, self.node);
+        let c = self.closure_with_defaults(fid);
         let mut vals = self.single(c);
+        if self.runs_annotations() {
+            for ann in def_annotations(s) {
+                self.eval(ann);
+            }
+        }
         for (dec, callee) in s.decorator_list.iter().zip(decs).rev() {
             vals = self.apply_decorator(dec, callee, vals);
         }
         self.bind(s.name, vals, false);
+        if self.flow
+            && s.decorator_list.is_empty()
+            && !s.is_async
+            && self.class_stack.is_empty()
+            && let Some(&key) = self.info.def_names.get(&s.name)
+        {
+            let own = self.info.id;
+            self.state.read(DepKey::Extern(own));
+            if !self.state.extern_.get(own).is_some_and(|e| e.contains_key(&s.name)) {
+                self.env.shift_remove(&key);
+            }
+        }
     }
 
     /// Run a class statement and bind the name to the class object, as Python does.
     ///
     /// The decorators, bases and keywords are evaluated first; the bases and the `metaclass`
-    /// keyword are recorded in `State`. The body then runs with the class namespace on
-    /// `class_stack`, so its bindings become class attributes. Then, at an implicit "class"
-    /// site, the first `__init_subclass__` of a base is called with the other keywords, and each
-    /// metaclass's `__new__` and `__init__` are called with the bases and the namespace values.
-    /// Last, the decorators are applied from the bottom one up; an unknown decorator is assumed
-    /// to be the identity.
+    /// keyword are recorded in `State`. A base expression that may be one of several classes
+    /// is recorded with each of them, as alternatives (`State::add_bases`), and a builtin
+    /// container base by its box kind (`State::add_builtin_bases`). The body then runs with the
+    /// class namespace on `class_stack`, so its bindings become class attributes. Then, at an
+    /// implicit "class" site, the first `__init_subclass__` of a base is called with the other
+    /// keywords, and each metaclass's `__new__` and `__init__` are called with the bases and
+    /// the namespace values. Last, the decorators are applied from the bottom one up; an
+    /// unknown decorator is assumed to be the identity.
     #[allow(clippy::too_many_lines)]
     pub fn s_class_def(&mut self, s: &ClassDef) {
         let cid = self.prog.class_by_node[&s.key];
         let decs: Vec<Vals> = s.decorator_list.iter().map(|d| self.eval(d)).collect();
-        let mut base_ids: Vec<ClassId> = Vec::new();
+        let mut slots: Vec<Slot> = Vec::new(); // per base, the classes it may be (`add_bases`)
         let mut bases_val = EMPTY;
         for b in &s.bases {
             let bv = self.eval(b);
@@ -72,11 +94,16 @@ impl Interp<'_> {
             let mut toks: Vec<TokId> = self.toks(bv).to_vec();
             let prog = self.prog;
             toks.sort_by_cached_key(|&t| self.state.values.label(prog, t, Style::Full));
-            for t in toks {
+            let mut slot: Slot = Vec::new();
+            for &t in &toks {
                 if let Token::ClassObj(c) = self.tok(t) {
-                    base_ids.push(c);
+                    slot.push(Some(c));
                 }
             }
+            if !slot.is_empty() && slot.len() < toks.len() {
+                slot.push(None); // it may also be no user class
+            }
+            slots.push(slot);
         }
         let mut meta_vals = EMPTY;
         let mut extra_kws = Kws::default();
@@ -91,14 +118,25 @@ impl Interp<'_> {
                 }
             }
         }
-        if !self.readonly {
-            if !base_ids.is_empty() {
-                self.state.add_bases(cid, &base_ids);
+        if slots.iter().any(|s| !s.is_empty()) {
+            self.state.add_bases(cid, &slots);
+        }
+        let mut kinds: Vec<Name> = Vec::new();
+        for &t in self.toks(bases_val).iter() {
+            if let Token::Builtin { name, bound, .. } = self.tok(t)
+                && bound.is_empty()
+                && let Some(&k) = CONTAINER_BASES.get(&name)
+                && !kinds.contains(&k)
+            {
+                kinds.push(k);
             }
-            for &t in self.toks(meta_vals).iter() {
-                if let Token::ClassObj(m) = self.tok(t) {
-                    self.state.add_metaclass(cid, m);
-                }
+        }
+        if !kinds.is_empty() {
+            self.state.add_builtin_bases(cid, &kinds);
+        }
+        for &t in self.toks(meta_vals).iter() {
+            if let Token::ClassObj(m) = self.tok(t) {
+                self.state.add_metaclass(cid, m);
             }
         }
         self.class_stack.push((cid, Env::default()));

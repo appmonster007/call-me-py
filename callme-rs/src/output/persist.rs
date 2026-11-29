@@ -1,6 +1,6 @@
 //! Save a solver state (or a whole `Facts` store) to JSON and load it back.
 //!
-//! The document layout is the Python version's "callme-state" format, version 5, so a state
+//! The document layout is the Python version's "callme-state" format, version 7, so a state
 //! saved by either implementation can be resumed by the other. Loading needs the `Program` it
 //! was produced for: function and class ids are stored as uid strings and resolved against the
 //! program, and the program fingerprint must match, so a state cannot be resumed on edited
@@ -27,9 +27,10 @@ use std::collections::BTreeMap;
 use indexmap::IndexMap;
 use rustc_hash::FxHashMap;
 
+use crate::analysis::mro::Slot;
 use crate::analysis::{Facts, PassState, State};
 use crate::error::{Error, Result};
-use crate::frontend::Program;
+use crate::frontend::{NameSet, Program};
 use crate::model::{Alloc, ClassId, Edge, FuncId, IdTable, NodeId, Site, SiteKind, TokId, Token, Vals};
 use crate::obj;
 use crate::syntax::Name;
@@ -38,8 +39,9 @@ use super::json::{Json, parse};
 
 /// The document format name.
 pub const FORMAT: &str = "callme-state";
-/// The document format version (v3: flow_sensitive; v4: module tokens; v5: writes, unknown_decos).
-pub const VERSION: i64 = 5;
+/// The document format version (v3: flow_sensitive; v4: module tokens; v5: writes, unknown_decos;
+/// v6: defaults; v7: class_must, base slots; v8: builtin_bases).
+pub const VERSION: i64 = 8;
 
 /// A node or token of the value table.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -199,6 +201,8 @@ pub fn state_to_json(state: &State, prog: &Program) -> Json {
     let envs: Vec<Json> = state.envs.iter().map(|(n, e)| Json::List(vec![enc.node(n).into(), enc.env(e)])).collect();
     let ret: Vec<Json> = state.ret.iter().map(|(n, &v)| Json::List(vec![enc.node(n).into(), enc.toks(v)])).collect();
     let entry: Vec<Json> = state.entry.iter().map(|(n, e)| Json::List(vec![enc.node(n).into(), enc.env(e)])).collect();
+    let defaults: Vec<Json> =
+        state.defaults.iter().map(|(t, e)| Json::List(vec![enc.tok(t).into(), enc.env(e)])).collect();
     let mut edges: Vec<(usize, SiteKey, usize, Json)> = state
         .edges
         .iter()
@@ -213,6 +217,15 @@ pub fn state_to_json(state: &State, prog: &Program) -> Json {
     let edges: Vec<Json> = edges.into_iter().map(|(c, _, t, s)| Json::List(vec![c.into(), s, t.into()])).collect();
     let class_attrs: Vec<Json> =
         state.class_attrs.iter().map(|(c, e)| Json::List(vec![prog.class_sym(c).uid().into(), enc.env(e)])).collect();
+    let class_must: Vec<Json> = state
+        .class_must
+        .iter()
+        .map(|(c, m)| {
+            let mut names: Vec<&str> = m.iter().map(|n| n.as_str()).collect();
+            names.sort_unstable();
+            Json::List(vec![prog.class_sym(c).uid().into(), Json::List(names.into_iter().map(Json::from).collect())])
+        })
+        .collect();
     let inst_attrs: Vec<Json> =
         state.inst_attrs.iter().map(|(i, e)| Json::List(vec![enc.tok(i).into(), enc.env(e)])).collect();
     let heap: Vec<Json> = state.heap.iter().map(|(b, &v)| Json::List(vec![enc.tok(b).into(), enc.toks(v)])).collect();
@@ -235,7 +248,15 @@ pub fn state_to_json(state: &State, prog: &Program) -> Json {
         .map(|(c, bs)| {
             Json::List(vec![
                 prog.class_sym(c).uid().into(),
-                Json::List(bs.iter().map(|&b| prog.class_sym(b).uid().into()).collect()),
+                Json::List(
+                    bs.iter()
+                        .map(|slot| {
+                            Json::List(
+                                slot.iter().map(|b| b.map_or(Json::Null, |b| prog.class_sym(b).uid().into())).collect(),
+                            )
+                        })
+                        .collect(),
+                ),
             ])
         })
         .collect();
@@ -246,6 +267,15 @@ pub fn state_to_json(state: &State, prog: &Program) -> Json {
             let mut uids: Vec<&str> = ms.iter().map(|&m| prog.class_sym(m).uid()).collect();
             uids.sort_unstable();
             Json::List(vec![prog.class_sym(c).uid().into(), Json::List(uids.into_iter().map(Json::from).collect())])
+        })
+        .collect();
+    let builtin_bases: Vec<Json> = state
+        .builtin_bases
+        .iter()
+        .map(|(c, ks)| {
+            let mut kinds: Vec<&str> = ks.iter().map(|k| k.as_str()).collect();
+            kinds.sort_unstable();
+            Json::List(vec![prog.class_sym(c).uid().into(), Json::List(kinds.into_iter().map(Json::from).collect())])
         })
         .collect();
     let mut decos: Vec<(usize, SiteKey, Json)> = state
@@ -270,14 +300,17 @@ pub fn state_to_json(state: &State, prog: &Program) -> Json {
         "envs" => Json::List(envs),
         "ret" => Json::List(ret),
         "entry" => Json::List(entry),
+        "defaults" => Json::List(defaults),
         "edges" => Json::List(edges),
         "class_attrs" => Json::List(class_attrs),
+        "class_must" => Json::List(class_must),
         "inst_attrs" => Json::List(inst_attrs),
         "heap" => Json::List(heap),
         "extern" => Json::List(extern_),
         "writes" => Json::List(writes),
         "bases" => Json::List(bases),
         "metaclasses" => Json::List(metaclasses),
+        "builtin_bases" => Json::List(builtin_bases),
         "unknown_decos" => Json::List(unknown_decos),
     }
 }
@@ -425,7 +458,7 @@ fn row_len(kind: &str) -> Option<usize> {
 /// Decode a `state_to_json` document for `prog`.
 ///
 /// Function and class uids are resolved against `prog`. Returns `Error::Value` if the header
-/// is not "callme-state" version 5, if the document was produced for another program or
+/// is not "callme-state" version 7, if the document was produced for another program or
 /// version of it (the fingerprints differ), or if a row is malformed or names an unknown id.
 #[allow(clippy::too_many_lines)]
 pub fn state_from_json(prog: &Program, doc: &Json) -> Result<State> {
@@ -532,6 +565,7 @@ pub fn state_from_json(prog: &Program, doc: &Json) -> Result<State> {
         let n = d.node(i)?;
         state.register(n);
     }
+    state.fresh.clear(); // a saved state's nodes have been analysed
     for x in field("envs") {
         let (i, e) = pair(x);
         let env = d.env(&mut state, &e)?;
@@ -547,6 +581,13 @@ pub fn state_from_json(prog: &Program, doc: &Json) -> Result<State> {
         let env = d.env(&mut state, &e)?;
         state.entry.insert(d.node(&i)?, env);
     }
+    let is_closure = |t: &Token| matches!(t, Token::Closure { .. });
+    for x in field("defaults") {
+        let (i, e) = pair(x);
+        let env = d.env(&mut state, &e)?;
+        let t = d.tok_of(&state, &i, "Closure", is_closure)?;
+        state.defaults.insert(t, env);
+    }
     for x in field("edges") {
         let it = x.items();
         if it.len() != 3 {
@@ -558,6 +599,15 @@ pub fn state_from_json(prog: &Program, doc: &Json) -> Result<State> {
         let (c, e) = pair(x);
         let env = d.env(&mut state, &e)?;
         state.class_attrs.insert(d.cls(&c)?, env);
+    }
+    for x in field("class_must") {
+        let (c, ns) = pair(x);
+        let names = ns
+            .items()
+            .iter()
+            .map(|n| n.as_str().map(Name::new).ok_or_else(|| bad("malformed name")))
+            .collect::<Result<NameSet>>()?;
+        state.class_must.insert(d.cls(&c)?, names);
     }
     let is_inst = |t: &Token| matches!(t, Token::Instance { .. });
     let is_box = |t: &Token| matches!(t, Token::Box { .. });
@@ -590,13 +640,31 @@ pub fn state_from_json(prog: &Program, doc: &Json) -> Result<State> {
     }
     for x in field("bases") {
         let (c, bs) = pair(x);
-        let bases = bs.items().iter().map(|b| d.cls(b)).collect::<Result<Vec<ClassId>>>()?;
-        state.bases.insert(d.cls(&c)?, bases);
+        let slots = bs
+            .items()
+            .iter()
+            .map(|slot| {
+                slot.items()
+                    .iter()
+                    .map(|b| if matches!(b, Json::Null) { Ok(None) } else { d.cls(b).map(Some) })
+                    .collect::<Result<Slot>>()
+            })
+            .collect::<Result<Vec<Slot>>>()?;
+        state.bases.insert(d.cls(&c)?, slots);
     }
     for x in field("metaclasses") {
         let (c, ms) = pair(x);
         let metas = ms.items().iter().map(|m| d.cls(m)).collect::<Result<Vec<ClassId>>>()?;
         state.metaclasses.insert(d.cls(&c)?, metas.into_iter().collect());
+    }
+    for x in field("builtin_bases") {
+        let (c, ks) = pair(x);
+        let kinds = ks
+            .items()
+            .iter()
+            .map(|k| k.as_str().map(Name::new).ok_or_else(|| bad("malformed box kind")))
+            .collect::<Result<NameSet>>()?;
+        state.builtin_bases.insert(d.cls(&c)?, kinds);
     }
     for x in field("unknown_decos") {
         let (n, s) = pair(x);

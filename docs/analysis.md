@@ -62,8 +62,17 @@ make(double)(2)
    environment summary, return value and edges into the `State`.
 3. **Calls during a round.** A call with a new entry state registers a new node
    (`State.resolve`). The call evaluates to whatever `State.ret` holds for the callee so far,
-   which is nothing on the first visit, so later rounds refine it.
-4. **Stopping.** Solving ends after a round in which nothing changed (`State.changed`). When a
+   and later rounds refine it.
+4. **New callees first.** A node that was never analysed is `State.fresh`. When a call reaches
+   one, `solver.visit` analyses it at once, nested in the caller's visit
+   (`Interp.visit_fresh`), and the call then sees its return value. Before that, the caller's
+   environment so far is joined into its `State.envs` entry, where a closure defined there
+   reads it. Without this, `use(make())` would first enter `use` with nothing for its
+   argument, because `make` had not run yet. That context would stay for good, State only
+   grows, and so would every context it made in turn. At most `solver.MAX_NEST` (16) visits
+   are nested inside one another; deeper fresh callees wait for their turn in the round. On
+   project-3 this cuts the contexts from 262 150 to 31 459, with the same function-level graph.
+5. **Stopping.** Solving ends after a round in which nothing changed (`State.changed`). When a
    round makes no other changes, any decorator expression that still evaluated to `EMPTY` is
    confirmed unresolved in `State.unknown_decos`, so a final wave treats it as the identity
    without leaking spurious round-1 bindings for decorator factories whose return value had not
@@ -78,7 +87,7 @@ reaches the same fixpoint without analysing every node in every round:
    `deps.DepKey` such as `("ret", callee)`, `("env", parent)`, `("class", cls)`,
    `("inst", obj)`, `("heap", box)` or `("hierarchy", None)`.
 2. A join that grows a key (`State.grew`) queues every node that read it. A newly registered
-   node is queued too.
+   node is queued too, unless it was already analysed nested in the visit that registered it.
 3. When the queue is empty, the pending decorator sites are confirmed as unresolved (as after a
    quiet round), and their nodes are queued.
 4. Last, one full round (`solver.step`) confirms the fixpoint. If it still changes something,
@@ -104,24 +113,57 @@ takes the rest, so the contexts can differ. The function-level graph does not.
 imports, catches or binds in a pattern, minus names declared `global` or `nonlocal`.
 `Interp.lookup` then resolves a name in this order:
 
-1. inside a class body: the class namespace being built (respecting any `global` or `nonlocal`
+1. inside a comprehension: its variables (`Interp.comp_stack`, see below);
+2. inside a class body: the class namespace being built (respecting any `global` or `nonlocal`
    declarations in that class body);
-2. a name declared `global` in the current function: the enclosing module's globals (falling
+3. a name declared `global` in the current function: the enclosing module's globals (falling
    back to `stubs.BUILTIN_NAMES`);
-3. a local of the current function: the current environment;
-4. the lexical parents (`FuncInfo.parent`; class bodies are skipped). The first function that
+4. a local of the current function: the current environment;
+5. the lexical parents (`FuncInfo.parent`; class bodies are skipped). The first function that
    owns the name answers, with the environment of its node on the `ctx.parent` chain, or with
    the union over all of its nodes when the parent is unknown;
-5. a builtin that has a stub (`stubs.BUILTIN_NAMES`) and that nothing shadows;
-6. otherwise the empty set.
+6. a builtin that has a stub (`stubs.BUILTIN_NAMES`) and that nothing shadows;
+7. otherwise the empty set.
+
+```python
+x = handler
+def h(xs):
+    [x for x in xs]         # this x is the comprehension's own variable
+    x()                     # -> handler, the global
+```
+
+A comprehension is a scope of its own, so its `for` targets are not locals of the function
+that runs it. Each comprehension variable is stored in that function's environment under a key
+that no identifier can clash with, `name@line:col` (`frontend.comp_frame`, recorded in
+`FuncInfo.comps`), and only while the comprehension runs. A lambda written inside a
+comprehension reads the variables it uses (`FuncInfo.comp_keys`) from its parent's summary,
+which keeps exactly those keys (`FuncInfo.comp_captured`).
+
+Annotations are code too, and they run where they are written. Unless the module has
+`from __future__ import annotations` (`ModuleInfo.future_annotations`), a `def` evaluates its
+parameter and return annotations in the enclosing scope, after the default values and before
+the decorators are applied (`frontend.def_annotations` gives CPython's order). `x: T` evaluates
+`T` after the assignment, in a module or class body only: a function body leaves the
+annotations of its locals alone (PEP 526). Without a value, `obj.attr: T` and `obj[i]: T`
+still evaluate `obj` (and `i`). The analysis evaluates exactly these annotations and discards
+their values, so only the calls they make count, and the CFG builder emits the call points of
+exactly these (`build_cfg(..., annotations)`). A lambda in an annotation is registered like one
+in a default value (`scopes.outer_parts`).
+
+```python
+def h(x: lookup()) -> None: ...    # -> lookup, when h is defined
+class C:
+    n: make_type()                 # -> make_type, as the class body runs
+def f():
+    y: g() = 1                     # g is not called
+```
 
 `global x` writes go to `State.extern[module]`, the body of the writer's own module, and
 `nonlocal x` writes to `State.extern[owner]`. In flow mode, every node also records the
 `global`, `nonlocal` and module-attribute writes it performs (directly or via callees) in
 `State.writes[node]`. At a call site, those writes are applied back to the caller's
-environment—as a strong update when every matching callee statically assigns the variable on
-every normal-return path (`FuncInfo.must_writes`), and as a weak join otherwise—while other
-scopes still see the owner's summary (`State.envs`, which includes `State.extern`). An import
+environment, as a weak join unless the call kills (§6), while other scopes still see the
+owner's summary (`State.envs`, which includes `State.extern`). An import
 binds a module object or one of its attributes (§11); a module outside the program binds a stub
 when it is one of `stubs.STUB_MODULES`, and nothing otherwise.
 
@@ -150,13 +192,52 @@ solver does not use the CFG.
   point may raise. `finally` starts from the union of every state in the whole statement.
   `with` works the same way, because `__exit__` may swallow an exception.
 - **`match`**: the cases are alternatives. A case that does not match falls through with
-  whatever its pattern already bound.
-- **Comprehension variables** are restored afterwards, because they live in their own scope.
+  whatever its pattern already bound. A capture binds what its part of the pattern is matched
+  against (`Interp.match_pattern`):
+  - in a class pattern `P(a, h=cb)`, the subject narrowed to what may be an instance of `P`
+    (only a user class narrows), then that instance's attribute: `h` for a keyword, and
+    `__match_args__[i]` for the i-th positional. `__match_args__` comes from a literal in the
+    class body (`ClassInfo.match_args`) or from `@dataclass`. A builtin such as `int(x)`
+    matches the subject itself. When it is not known, as with a computed value or a base that
+    is no user class, the sub-pattern gets the subject, its contents and every attribute.
+  - in a sequence pattern, the elements (`iterate`); `*rest` gets them too
+  - in a mapping pattern, the subject's contents; `**rest` gets the subject
+  - `as` and `|` bind what their pattern matched, the alternatives of `|` joined
+- **Comprehension variables** are dropped afterwards, because they live in their own scope (§5).
+- **A call can kill** a variable that the callee writes through `global` or `nonlocal`: the
+  written value replaces the old one, as an assignment would. That is sound only when the
+  analysis knows every function the call can run, so it is done only for a call through a name
+  that holds just its own defs (`Interp.holds_its_def`):
 
-Other scopes, such as closures and default arguments, see a node's **summary**
-(`Interp.summary`, stored in `State.envs`): every value each local takes anywhere in the body.
-A closure defined before `f = double` therefore sees both values. That is sound, because the
-closure may be called later.
+  ```python
+  def outer():
+      f = square
+      def use_double():
+          nonlocal f
+          f = double
+      use_double()            # kills: use_double is exactly this def, and it must write f
+      f(1)                    # -> double only
+      cb = use_double if flag else other
+      cb()                    # no kill: cb may be `other`, which the analysis may not see
+  ```
+
+  The names an undecorated plain `def` binds (`FuncInfo.def_names`) carry a marker key in the
+  environment, `"\0" + name` (`inexact_key`), while they may hold anything else: from entry
+  until the def runs, after any other binding of the name, and after a callee writes it. The
+  def clears it, unless some code writes the name through `global`, `nonlocal` or a module
+  attribute (`State.extern`). Being part of the environment, the marker is joined where paths
+  meet, so a name is exact only if it is on every path. Then the call kills each variable that
+  every matching callee assigns on every normal-return path (`FuncInfo.must_writes`): a
+  `global` when the caller is the module body, a `nonlocal` when the callee is a def of the
+  caller's own scope. Calls inside conditional expressions, stubs and implicit dunder calls, and
+  calls in a widened context, never kill.
+
+Other scopes, such as closures, see a node's **summary** (`Interp.summary`, stored in
+`State.envs`): every value each local takes anywhere in the body. A closure defined before
+`f = double` therefore sees both values. That is sound, because the closure may be called
+later. Default values are different: they run once, when the `def` or `lambda` runs, so they
+are evaluated there with the current environment and kept per closure (`State.defaults`).
+After `x = a; def f(cb=x): ...; x = b`, a call `f()` binds `cb` to `a` only.
 
 With `--flow-insensitive` (`flow_sensitive=False`), each local is the union of all its
 bindings, and the body is re-run until that union stops growing. `test_flow_refines` checks
@@ -176,7 +257,10 @@ or a call to `list()` / `set()` / `dict()` evaluates to the union of its element
 
 What is stored afterwards goes into `State.heap[box]`. The store operations are:
 
-- `append`, `add`, `extend`, `insert`, `setdefault` and `update` (`Interp._mutate_container`);
+- `append`, `add`, `extend`, `insert`, `setdefault` and `update` (`Interp._mutate_container`),
+  when the receiver holds a `Box` of a kind that has the method (`stubs.MUTATOR_KINDS`) or the
+  method resolves to nothing else. A collapsed list that holds an object with its own `append`
+  is still appended to;
 - `xs[i] = f` (`Interp.assign`, which calls `store`);
 - `xs += ys` and `s |= t`.
 
@@ -186,6 +270,46 @@ alias of a container therefore sees its stores. Contents are not tracked per ind
 key, so `d["a"]()` may call anything stored in `d`. If the receiver has no `Box`, for example a
 parameter that received a tuple, the store widens the target expression itself (the `fallback`
 case of `Interp.store`).
+
+The keys of a dict are kept apart, in the heap entry of `keys_box(box)`, a
+`Box("dict:keys", alloc)` that no value holds. `deref` never sees them, and neither do `d[k]`,
+`get`, `values` and `pop`, so a `{Class: handler}` table calls only its handlers:
+
+```python
+table = {Order: on_order}
+table[Order](o)             # -> on_order, not Order
+for cls in table: cls()     # -> Order (and on_order, which the collapsed dict holds)
+```
+
+Iteration, unpacking and `*d` (`Interp.iterate`, `State.elements`), `keys()`, `items()`,
+`popitem()` and the stubs that take an iterable (`stubs.with_keys`) add the keys
+(`State.dict_keys`). They are written by displays and comprehensions, `d[k] = v`,
+`setdefault`, `update`, `|` and `|=`, `{**d}`, `dict()`, `fromkeys`, the `collections` dicts
+and a dict subclass's `super().__setitem__` (`State.add_dict_keys`), which leaves out the hook
+of a defaultdict (`stubs.DEFAULTDICT_HOOK`): it stands only for an unhashable defaultdict, but
+the collapse puts it in values such as `sorted(d)`, and as a key it would be yielded and its
+factory called. A collapsed value holds the dict's own `Box` next to its values, so iterating
+something taken out of it, as in `for h in d[k]` or `for v in d.values()`, also yields the
+keys.
+
+An instance of a subclass of a builtin container stands for a `Box` of that kind allocated
+with it (`State.builtin_bases`, `State.backing_boxes`):
+
+```python
+class Registry(dict):
+    def __setitem__(self, k, v):
+        super().__setitem__(k, v)
+r = Registry(a=on_load)     # the keyword values are stored into r's dict box
+r["b"] = on_save            # Registry.__setitem__, then dict.__setitem__ stores on_save
+for h in r.values(): h()    # -> on_load, on_save
+```
+
+`deref` adds the instance's boxes and their contents, so iteration, subscripts and the stubs
+see the elements. Calling the class stores the elements of its argument, unless a user class
+surely overrides the builtin `__init__` (and for `tuple` and `frozenset`, `__new__`). Container
+methods, `obj[k] = v` and `super()` act on the boxes as long as no user class defines the
+method (`Interp.container_boxes`); `super()` also reaches `__init__`, `__setitem__`,
+`__getitem__`, `__iter__` and `__new__` (`stubs.CONTAINER_DUNDERS`).
 
 ## 8. Classes and objects
 
@@ -202,6 +326,28 @@ for a in [Dog(), Cat()]:
   names it binds go into `State.class_attrs[cls]`. Evaluating the bases and the `metaclass=`
   keyword fills `State.bases` and `State.metaclasses`. `State.mro` computes the C3 MRO, with a
   depth-first fallback for inconsistent hierarchies.
+- **Which class attribute hides which** (`State.lookup_class_attr`, `analysis/mro.py`). A
+  class attribute hides those of the bases only if the body binds it on every path through
+  it (`ClassInfo.must_attrs`, recorded in `State.class_must`). One bound under an `if`, in a
+  loop or a `try` body, deleted again, or set by monkey patching, is joined with the bases'
+  instead:
+
+  ```python
+  class S(B):
+      if fast:
+          def run(self): ...
+  S().run()                 # S.run and B.run
+  ```
+
+  A base expression may be one of several classes (`Base = A if c else B`), so `State.bases`
+  keeps one slot per base expression, with each class it may be, and `None` when it may be
+  something that is no user class (`object`). There is one C3 MRO per choice of a class in
+  each slot (`State.mros`), and a lookup joins over them, so `S(Base).run` finds both
+  `A.run` and `B.run`. An ordinary class has one MRO. Past `mro.MAX_ORDERS` (16) choices,
+  a single merged order is used in which no class hides another. `__getattr__` is called,
+  and a class's metaclass is searched, unless every MRO has a class that surely binds the
+  name (`State.surely_has_class_attr`). A dataclass's generated `__init__` binds the fields
+  of each MRO in turn.
 - **Calling a class.** If a user metaclass defines `__call__`, that is called. Otherwise
   `Interp.instantiate` runs `__new__`, or creates `Instance(cls, alloc=call site)`, and then
   runs `__init__` on the instances that belong to the class. Instances are kept per allocation
@@ -225,8 +371,17 @@ for a in [Dog(), Cat()]:
   `object.__new__` and `object.__setattr__`.
 - **Class creation hooks.** A base's `__init_subclass__`, and a metaclass's `__new__` and
   `__init__`, are called at the class statement (site kind `class`).
-- **Other cases.** `@dataclass` adds a synthetic `__init__` that calls `__post_init__`.
-  Calling an instance calls its `__call__`.
+- **Dataclasses.** `@dataclass` marks the class with `__dataclass_fields__` and, unless it
+  defines its own, gives it a generated `__init__` (`<dataclass_init>`). That binds the
+  arguments to the fields as Python does: positional ones to the init fields that are not
+  keyword-only, keywords by name, `*args` and `**kwargs` to any field still open. The fields
+  come from the annotations of the class body (`ClassInfo.fields`), its dataclass bases' first,
+  skipping `ClassVar`. `InitVar`, `field(init=False)`, `field(kw_only=True)` and `_: KW_ONLY`
+  are honoured. A default or `default_factory` applies only to a field that no argument surely
+  supplies. Then `__post_init__` is called with the `InitVar` values. `replace` calls
+  `__init__` with the changes and the old field values, and `asdict` / `astuple` give the field
+  values, nested dataclasses flattened. Decorator options such as `kw_only=True` are ignored.
+- **Other cases.** Calling an instance calls its `__call__`.
 
 ## 9. Implicit calls
 
@@ -243,9 +398,11 @@ defines it.
 | `x in c` | `__contains__` on `c` | `op` |
 | `a[k]`, `a[k] = v`, `del a[k]` | `__getitem__`, `__setitem__`, `__delitem__` | `op` |
 | `f"{a}"`, `f"{a!s}"`, `f"{a!r}"` | `__format__`, then `__str__`, then `__repr__`; for `!s`, `__str__` then `__repr__`; for `!r`, `__repr__` | `op` |
-| `for x in a`, comprehensions | `__iter__` then `__next__` (`__aiter__` / `__anext__` when async) | `iter` |
+| `for x in a`, comprehensions | `__iter__` then `__next__` (`__aiter__` / `__anext__` when async); what has no such method stands for its own elements, as a generator's yields do, and so does an object next to a container `Box` in `a`, which may be one of its elements (`Interp.iter_step`) | `iter` |
 | `with a as x` | `__enter__`, `__exit__` (`__aenter__` / `__aexit__` when async) | `with` |
 | reading, writing or deleting `obj.attr` | property `fget` / `fset` / `fdel`, `__get__`, `__set__`, `__delete__`, `__getattr__`, `__setattr__` | `attr` |
+| `case P(a, h=cb)` | what reading the attributes calls, as for `obj.attr` | `attr` (the pattern) |
+| `case [a, *rest]` | `__iter__` then `__next__`, as for `for` | `iter` (the pattern) |
 | `obj(...)` | `__call__` | `call` |
 | `class C(Base, metaclass=M)` | `__init_subclass__`, `M.__new__`, `M.__init__` | `class` |
 | `len`, `str`, `repr`, `bool`, `hash`, `iter`, `next`, `reversed`, `sorted`, `min`, `max` | the matching dunder (`__len__`, `__str__`, ..., `__lt__`) | `call` (via the stub) |
@@ -270,7 +427,10 @@ a traced run, where C frames are invisible.
 | internal (`<...>` and dotted) | `<partial>`, `<partial*>`, `<partialmethod>`, `<identity>`, `<singledispatch>`, `<cmp_to_key>`, `<dataclass>`, `<dataclass_init>`, `<contextmanager>`, `<exit_stack>`, `<defaultdict>`, `<thread>`, `<executor>`, `<future>`, `<event_loop>`, `<task_group>`, `<async_queue>`, `<property_getter>` / `_setter` / `_deleter`, `type.__call__`, `object.__new__`, `object.__setattr__` |
 
 A builtin name resolves to its stub only when no user binding shadows it. A method stub
-(`stubs.METHOD_STUBS`) applies when nothing else on the receiver matched the attribute.
+(`stubs.METHOD_STUBS`) applies when the receiver holds a `Box` of a kind that has the method
+(`stubs.METHOD_KINDS`), even if a collapsed element defines the same name, and otherwise when
+nothing else on the receiver matched the attribute. The first rule keeps the result
+independent of the order in which values arrive.
 
 ## 11. Modules and imports
 
@@ -344,6 +504,9 @@ module's `work`.
 - **Coroutines and generators.** `await e` calls `__await__` if defined and otherwise has the
   value of `e`; a generator's `yield` values are added to its return value. Calling an `async def`
   runs its body immediately rather than deferring it to an event loop.
+- **Deferred annotations.** Annotations are evaluated as in Python 3.12 and 3.13. Python 3.14
+  defers them (PEP 649) until something reads `__annotations__`, so there the calls in them are
+  an over-approximation.
 - **Order dependence.** Context widening depends on the order in which contexts arrive, so
   under tight `--max-contexts` bounds (such as `1`) the fixpoint can depend on iteration order.
   `WIDEN_ORDER_DEPENDENT` in `tests/test_multipass.py` lists the affected cases.

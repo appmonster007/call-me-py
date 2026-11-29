@@ -13,8 +13,10 @@
 //! ```
 //!
 //! Calls are emitted in Python evaluation order. Nested functions are not entered (their
-//! decorators and defaults are evaluated here, their bodies get their own CFG); class bodies
-//! are inlined because they run in the enclosing function.
+//! decorators, defaults and annotations are evaluated here, their bodies get their own CFG);
+//! class bodies are inlined because they run in the enclosing function. Annotations count
+//! only where Python evaluates them: not under `from __future__ import annotations`, and for
+//! `x: T` only in a module or class body.
 //!
 //! Exceptions: `raise`, failed `assert`, and every point inside a `try` body go to that try's
 //! handlers (exc edges); `return` / `break` / `continue` / `raise` leaving a `try ... finally`
@@ -31,7 +33,8 @@ use crate::syntax::ast::{BoolOp, Comprehension, Expr, Pattern, Pos, Stmt};
 use crate::syntax::unparse;
 use crate::syntax::walk::NodeRef;
 
-use super::program::{Body, FuncInfo};
+use super::program::{Body, FuncInfo, FuncKind};
+use super::scopes::def_annotations;
 use super::sites::{cut, make_site};
 
 /// Dangling (source point, edge kind) pairs.
@@ -112,11 +115,22 @@ pub struct Builder {
     frontier: Frontier,
     /// the exit point
     exit: u32,
+    /// False under `from __future__ import annotations`: no annotation runs
+    annotations: bool,
+    /// True for a module body, where `x: T` evaluates `T`, as a class body does
+    module: bool,
+    /// class bodies being built, which evaluate `x: T` too
+    class_depth: u32,
 }
 
 impl Builder {
     /// Create the entry and exit points and set the frontier to the entry.
-    pub fn new(fid: FuncId) -> Builder {
+    ///
+    /// ```text
+    /// annotations  False under `from __future__ import annotations`: no annotation runs
+    /// module       True for a module body, where `x: T` evaluates `T`, as a class body does
+    /// ```
+    pub fn new(fid: FuncId, annotations: bool, module: bool) -> Builder {
         let mut b = Builder {
             fid,
             nodes: Vec::new(),
@@ -125,6 +139,9 @@ impl Builder {
             frames: Vec::new(),
             frontier: Vec::new(),
             exit: 1,
+            annotations,
+            module,
+            class_depth: 0,
         };
         let entry = b.new_point(PointKind::Entry, None, "entry".into(), None);
         b.exit = b.new_point(PointKind::Exit, None, "exit".into(), None);
@@ -364,6 +381,26 @@ impl Builder {
                 }
                 self.emit(PointKind::Stmt, pos, short_stmt(s), None);
             }
+            Stmt::AnnAssign(x) => {
+                // the value, the target, then `T` if it runs here; without a value, only the
+                // object of an attribute or subscript target (and the index) is evaluated
+                match (&x.value, &x.target) {
+                    (Some(v), t) => {
+                        self.expr(v);
+                        self.expr(t);
+                    }
+                    (None, Expr::Attribute(a)) => self.expr(&a.value),
+                    (None, Expr::Subscript(i)) => {
+                        self.expr(&i.value);
+                        self.expr(&i.slice);
+                    }
+                    (None, _) => {}
+                }
+                if self.annotations && (self.module || self.class_depth > 0) {
+                    self.expr(&x.annotation);
+                }
+                self.emit(PointKind::Stmt, pos, short_stmt(s), None);
+            }
             Stmt::Return(x) => {
                 if let Some(v) = &x.value {
                     self.expr(v);
@@ -440,6 +477,11 @@ impl Builder {
                 for e in d.args.defaults.iter().chain(d.args.kw_defaults.iter().flatten()) {
                     self.expr(e);
                 }
+                if self.annotations {
+                    for e in def_annotations(d) {
+                        self.expr(e);
+                    }
+                }
                 self.decorate(&d.decorator_list);
                 self.emit(PointKind::Stmt, pos, format!("def {}", d.name), None);
             }
@@ -447,7 +489,9 @@ impl Builder {
                 for e in c.decorator_list.iter().chain(&c.bases).chain(c.keywords.iter().map(|k| &k.value)) {
                     self.expr(e);
                 }
+                self.class_depth += 1;
                 self.block(&c.body); // the class body runs here
+                self.class_depth -= 1;
                 self.decorate(&c.decorator_list);
                 self.emit(PointKind::Stmt, pos, format!("class {}", c.name), None);
             }
@@ -586,9 +630,11 @@ impl Builder {
 
 /// Build the CFG of one function.
 ///
-/// A lambda's body expression is emitted, followed by an implicit `return`.
-pub fn build_cfg(info: &FuncInfo) -> CFG {
-    let mut b = Builder::new(info.id);
+/// A lambda's body expression is emitted, followed by an implicit `return`. `annotations` is
+/// False if the module has `from __future__ import annotations`
+/// (`ModuleInfo::future_annotations`).
+pub fn build_cfg(info: &FuncInfo, annotations: bool) -> CFG {
+    let mut b = Builder::new(info.id, annotations, matches!(info.kind, FuncKind::Module));
     match info.body() {
         Body::Expr(e) => {
             b.expr(e);

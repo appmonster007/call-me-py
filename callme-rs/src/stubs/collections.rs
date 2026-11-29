@@ -5,7 +5,15 @@ use crate::model::{Alloc, EMPTY, Site, Token, Vals};
 use crate::name;
 use crate::syntax::Name;
 
+use super::containers::new_dict;
 use super::registry::{Args, Host, Registry, boxes_of, builtin, builtin_val, call, shallow};
+
+/// Return the name of the hook a defaultdict's value holds, which models `d[k]`.
+///
+/// The hook stands only for a defaultdict, so it is never a dict key (`State::add_dict_keys`).
+pub fn defaultdict_hook() -> Name {
+    name!("<defaultdict>")
+}
 
 /// Register this module's stubs, in the Python version's order.
 pub fn register(r: &mut Registry) {
@@ -31,33 +39,38 @@ fn with_box(it: &mut dyn Host, vals: Vals, kind: Name, site: Site) -> Vals {
 }
 
 /// Model `collections.defaultdict(default_factory=None, ...)`: dict box plus factory hook.
+///
+/// The other arguments fill it as they fill a `dict` (`new_dict`).
 fn defaultdict(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
-    let b = it.values().tok(Token::Box { kind: name!("dict"), alloc: Alloc::of(&site) });
+    let rest = a.rest(it.values(), 1);
+    let (b, vals) = new_dict(it, rest, site);
     let raw_factory = a.pos.first().copied().or(a.star).unwrap_or(EMPTY);
     let factory = shallow(it, raw_factory, site);
-    let rest = a.rest(it.values(), 1);
-    let iterated = it.iterate(rest, site, false);
     let v = it.values();
     let kv = v.union_all(a.kws.values().copied());
-    let e1 = v.union(iterated, kv);
+    let e1 = v.union(vals, kv);
     let elems = v.union(e1, a.kwstar.unwrap_or(EMPTY));
     let with = v.add(elems, b);
     if factory == EMPTY {
         return with;
     }
     let bv = v.single(b);
-    let hook = builtin(v, name!("<defaultdict>"), vec![factory, bv], Vec::new());
+    let hook = builtin(v, defaultdict_hook(), vec![factory, bv], Vec::new());
     v.add(with, hook)
 }
 
 /// Model `d[k]` on a `defaultdict`: call `default_factory()`, store the result, return it.
+///
+/// `k` becomes one of the keys, as a missing key is inserted.
 fn defaultdict_getitem(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let res = call(it, a.p(0), &[], site, None);
-    if res != EMPTY && !it.readonly() {
+    if res != EMPTY {
         for b in boxes_of(it.values(), a.p(1), name!("dict")) {
             it.state().add_heap(b, res);
         }
     }
+    let key = a.get(it.values(), 2, None);
+    it.state().add_dict_keys(a.p(1), key);
     res
 }
 
@@ -73,11 +86,11 @@ fn deque(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     with_box(it, elems, name!("deque"), site)
 }
 
-/// Model dict-like classes in `collections`: elements plus a mutable dict box.
+/// Model dict-like classes in `collections`: a mutable dict box filled as `dict` does.
 fn dict_like(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let all = a.all(it.values());
-    let elems = it.iterate(all, site, false);
-    with_box(it, elems, name!("dict"), site)
+    let (b, vals) = new_dict(it, all, site);
+    it.values().add(vals, b)
 }
 
 /// Model `collections.UserList`: elements plus a mutable list box.

@@ -5,7 +5,8 @@
 //! keeps a queue instead. While a node is analysed, the `State` records which parts of the
 //! state it reads (`DepKey`: return values, summaries, class and instance attributes, the
 //! heap, ...). When a join grows one of those parts, the nodes that read it are queued again,
-//! and newly registered nodes are queued too.
+//! and newly registered nodes are queued too, unless `solver::visit_at` already analysed them
+//! nested (their reads are recorded like any other's).
 //!
 //! When the queue is empty, the decorator sites that are still unresolved are confirmed as the
 //! identity (as `solver::step` does after a quiet round), which queues their nodes. Last, one
@@ -73,15 +74,11 @@ pub fn solve_worklist(prog: &Program, state: &mut State) {
             // only the decorator sites of the node's latest run are pending
             state.pending_decos.retain(|(m, _)| *m != n);
             state.changed = false;
-            if let Some(d) = state.deps.as_deref_mut() {
-                d.current = Some(n);
-            }
             let grew = visit(prog, state, n);
             any_change |= grew || state.changed;
             let Some(d) = state.deps.as_deref_mut() else {
                 break;
             };
-            d.current = None;
             for key in std::mem::take(&mut d.dirty) {
                 if let Some(readers) = d.readers.get(&key) {
                     for &r in readers {
@@ -90,7 +87,10 @@ pub fn solve_worklist(prog: &Program, state: &mut State) {
                 }
             }
             for r in std::mem::take(&mut d.registered) {
-                enqueue(&mut queue, &mut queued, &mut log, r);
+                if state.fresh.contains(&r) {
+                    // not analysed nested yet
+                    enqueue(&mut queue, &mut queued, &mut log, r);
+                }
             }
             if let Some(t) = state.trace.as_deref_mut()
                 && let Some(l) = log.as_mut()

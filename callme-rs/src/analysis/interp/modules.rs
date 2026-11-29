@@ -38,11 +38,8 @@ impl Interp<'_> {
     ///
     /// Each body's node is registered, so that it is analysed, but no call edge is recorded,
     /// because a traced run shows no call into a module body either. A namespace package has
-    /// no body, and read-only mode registers nothing.
+    /// no body.
     pub fn run_module(&mut self, name: Name) {
-        if self.readonly {
-            return;
-        }
         let parts: Vec<&str> = name.split('.').collect();
         for i in 1..=parts.len() {
             let prefix = Name::new(&parts[..i].join("."));
@@ -51,6 +48,7 @@ impl Interp<'_> {
             };
             let mod_node = self.state.node_of(func, &[], None, false);
             self.state.register(mod_node);
+            self.visit_fresh(mod_node);
             self.state.read(DepKey::Writes(mod_node));
             if self.flow
                 && let Some(mw) = self.state.writes.get(mod_node).cloned()

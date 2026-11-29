@@ -113,7 +113,7 @@ def _async_queue(_it: Host, _a: Args, site: Site) -> Vals:
 def _async_queue_put(it: Host, a: Args, _site: Site) -> Vals:
     """Model `q.put(item)` / `q.put_nowait(item)`: store `item` into the queue's box."""
     item = a.get(1)
-    if item and not it.readonly:
+    if item:
         for b in boxes_of(a.pos[0], "queue"):
             it.state.add_heap(b, item)
     return EMPTY

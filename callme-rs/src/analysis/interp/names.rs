@@ -41,19 +41,78 @@ impl Interp<'_> {
         if self.flow && vals != EMPTY {
             self.join_summary(name, vals);
         }
+        if self.flow
+            && let Some(&key) = self.info.def_names.get(&name)
+        {
+            self.mark_inexact(key); // `s_function_def` clears it again for a plain def
+        }
+    }
+
+    /// Return the value of a marker key (`FuncInfo.def_names`): any non-empty value will do.
+    pub fn inexact(&mut self) -> Vals {
+        let t = crate::stubs::builtin(&mut self.state.values, name!("<inexact>"), Vec::new(), Vec::new());
+        self.state.values.single(t)
+    }
+
+    /// Record under marker `key` that its name may now hold more than its def, here and in the
+    /// `try` bodies.
+    fn mark_inexact(&mut self, key: Name) {
+        let mark = self.inexact();
+        self.env.insert(key, mark);
+        for acc in &mut self.tries {
+            acc.insert(key, mark);
+        }
+    }
+
+    /// Return True if local `name` holds only closures made by its own defs, on every path.
+    ///
+    /// That is the case in flow mode after an undecorated plain `def name` of this scope, when
+    /// no other binding of `name` and no callee write to it can have happened since, on any
+    /// path that reaches here. Then the closures in `env[name]` are all the values the name can
+    /// have at runtime, and a call through it may strongly kill what they must write
+    /// (`apply_exact`, docs/analysis.md §6). The marker key `"\0" + name` is set while it may
+    /// hold anything else; being a key of the environment, it is copied and joined with it.
+    pub fn holds_its_def(&self, name: Name) -> bool {
+        self.flow
+            && self.class_stack.is_empty()
+            && self.info.def_names.get(&name).is_some_and(|k| !self.env.contains_key(k))
+            && self.env.contains_key(&name)
+            && (self.comp_stack.is_empty() || self.comp_key(name).is_none())
+    }
+
+    /// Return the key of comprehension variable `name` if a running comprehension binds it.
+    fn comp_key(&self, name: Name) -> Option<Name> {
+        self.comp_stack.iter().rev().find_map(|frame| frame.iter().find(|(n, _)| *n == name).map(|(_, k)| *k))
+    }
+
+    /// Bind the comprehension variable stored under `key`, as `bind_local` binds a local.
+    ///
+    /// The summary receives it only when a lambda reads it (`FuncInfo.comp_captured`), and
+    /// the `try` accumulators never do: the variable is gone once the comprehension ends.
+    fn bind_comp(&mut self, key: Name, vals: Vals, weak: bool) {
+        if self.flow && !weak {
+            if vals == EMPTY {
+                self.env.shift_remove(&key);
+            } else {
+                self.env.insert(key, vals);
+            }
+        } else if vals != EMPTY {
+            State::join_into(&mut self.state.values, &mut self.env, key, vals);
+        }
+        if self.flow && vals != EMPTY && self.info.comp_captured.contains(&key) {
+            acc_join(&mut self.state.values, &mut self.summary, key, vals);
+        }
     }
 
     /// Bind `name` to `vals` in the enclosing module's globals.
     fn bind_global(&mut self, name: Name, vals: Vals, weak: bool) {
         if self.info.kind == FuncKind::Module {
             self.bind_local(name, vals, weak);
-        } else if vals != EMPTY && !self.readonly {
+        } else if vals != EMPTY {
             let owner = self.prog.module_body(&self.info.sym);
             self.state.add_extern(owner, name, vals);
-            if self.flow
-                && let Some(n) = self.node
-            {
-                self.state.add_write(n, owner, name, vals);
+            if self.flow {
+                self.state.add_write(self.node, owner, name, vals);
             }
         }
     }
@@ -61,10 +120,7 @@ impl Interp<'_> {
     /// Return the value of module global `name`, falling back to `BUILTIN_NAMES`.
     fn lookup_global(&mut self, name: Name) -> Vals {
         let val = if self.info.kind == FuncKind::Module {
-            match self.node {
-                None => self.state.union_env(self.info.id, name),
-                Some(_) => self.env.get(&name).copied().unwrap_or(EMPTY),
-            }
+            self.env.get(&name).copied().unwrap_or(EMPTY)
         } else {
             let mod_id = self.prog.module_body(&self.info.sym);
             let mod_node = self.state.node_of(mod_id, &[], None, false);
@@ -87,8 +143,15 @@ impl Interp<'_> {
     /// classmethod, as Python does. A local is replaced in flow mode (a strong update) unless
     /// `weak` is set, and joined otherwise; flow mode also joins it into the summary and the
     /// enclosing `try` bodies. Names declared `global` or `nonlocal` are joined into
-    /// `State.extern_` of the function that owns them.
+    /// `State.extern_` of the function that owns them. A variable of a running comprehension is
+    /// bound under its key (`bind_comp`), even in a class body.
     pub fn bind(&mut self, name: Name, vals: Vals, weak: bool) {
+        if !self.comp_stack.is_empty()
+            && let Some(key) = self.comp_key(name)
+        {
+            self.bind_comp(key, vals, weak);
+            return;
+        }
         if let Some(&(cid, _)) = self.class_stack.last() {
             let cinfo = self.prog.class(cid);
             if cinfo.globals.contains(&name) {
@@ -99,14 +162,11 @@ impl Interp<'_> {
                 if self.info.locals.contains(&name) {
                     self.bind_local(name, vals, weak);
                 } else if vals != EMPTY
-                    && !self.readonly
                     && let Some(owner) = self.nonlocal_owner(name)
                 {
                     self.state.add_extern(owner, name, vals);
-                    if self.flow
-                        && let Some(n) = self.node
-                    {
-                        self.state.add_write(n, owner, name, vals);
+                    if self.flow {
+                        self.state.add_write(self.node, owner, name, vals);
                     }
                 }
                 return;
@@ -126,23 +186,19 @@ impl Interp<'_> {
             let (cid, ns) = self.class_stack.last_mut().expect("a class body is running");
             let cid = *cid;
             State::join_into(&mut self.state.values, ns, name, vals);
-            if !self.readonly {
-                self.state.add_class_attr(cid, name, vals);
-            }
+            let must = self.prog.class(cid).must_attrs.contains(&name);
+            self.state.add_class_attr(cid, name, vals, must);
         } else if self.info.locals.contains(&name) || self.info.kind == FuncKind::Module {
             self.bind_local(name, vals, weak);
         } else if self.info.globals.contains(&name) {
             self.bind_global(name, vals, weak);
         } else if vals != EMPTY
-            && !self.readonly
             && self.info.nonlocals.contains(&name)
             && let Some(owner) = self.nonlocal_owner(name)
         {
             self.state.add_extern(owner, name, vals);
-            if self.flow
-                && let Some(n) = self.node
-            {
-                self.state.add_write(n, owner, name, vals);
+            if self.flow {
+                self.state.add_write(self.node, owner, name, vals);
             }
         }
     }
@@ -165,12 +221,19 @@ impl Interp<'_> {
 
     /// Return the value of variable `name` in the current scope.
     ///
-    /// The search follows Python's scoping. The class body being run comes first (respecting its
-    /// own `global` / `nonlocal` declarations), then `global` declarations of the current
-    /// function, then the function's locals, then enclosing functions, then the module, and
-    /// finally a builtin with that name. An unresolved name gives `EMPTY`, so calling it adds no
-    /// edge.
+    /// The search follows Python's scoping. The variables of the comprehensions being run come
+    /// first, then the class body being run (respecting its own `global` / `nonlocal`
+    /// declarations), then `global` declarations of the current function, then the function's
+    /// locals, then enclosing functions, then the module, and finally a builtin with that name.
+    /// Between a function and its parent, the comprehension variables that it reads there
+    /// (`FuncInfo.comp_keys`) are looked up in the parent's summary. An unresolved name gives
+    /// `EMPTY`, so calling it adds no edge.
     pub fn lookup(&mut self, name: Name) -> Vals {
+        if !self.comp_stack.is_empty()
+            && let Some(key) = self.comp_key(name)
+        {
+            return self.env.get(&key).copied().unwrap_or(EMPTY);
+        }
         if let Some((cid, ns)) = self.class_stack.last() {
             let cinfo = self.prog.class(*cid);
             if cinfo.globals.contains(&name) {
@@ -186,25 +249,30 @@ impl Interp<'_> {
             return self.lookup_global(name);
         }
         if self.info.locals.contains(&name) {
-            return match self.node {
-                None => self.state.union_env(self.info.id, name),
-                Some(_) => self.env.get(&name).copied().unwrap_or(EMPTY),
-            };
+            return self.env.get(&name).copied().unwrap_or(EMPTY);
         }
         if self.info.kind == FuncKind::Module {
-            let val = match self.node {
-                None => self.state.union_env(self.info.id, name),
-                Some(_) => self.env.get(&name).copied().unwrap_or(EMPTY),
-            };
+            let val = self.env.get(&name).copied().unwrap_or(EMPTY);
             if val != EMPTY {
                 return val;
             }
         }
-        let mut parent_node = self.node.and_then(|n| self.state.ctx_of(n).parent);
+        let mut parent_node = self.state.ctx_of(self.node).parent;
         let mut f = self.info.parent;
+        let mut child = self.info;
         while let Some(id) = f {
             // lexical chain: closures, then module
             let pinfo = self.prog.func(id);
+            if let Some(&(_, key)) = child.comp_keys.iter().find(|(n, _)| *n == name) {
+                // a variable of a comprehension that `child` is defined in
+                return match parent_node {
+                    Some(p) => {
+                        self.state.read(DepKey::Env(p));
+                        self.state.envs.get(p).and_then(|e| e.get(&key)).copied().unwrap_or(EMPTY)
+                    }
+                    None => self.state.union_env(id, key),
+                };
+            }
             if pinfo.locals.contains(&name) {
                 return match parent_node {
                     Some(p) => {
@@ -228,6 +296,7 @@ impl Interp<'_> {
             }
             parent_node = parent_node.and_then(|p| self.state.ctx_of(p).parent);
             f = pinfo.parent;
+            child = pinfo;
         }
         if BUILTIN_NAMES.contains(&name) {
             // not shadowed anywhere: the builtin
@@ -273,7 +342,7 @@ impl Interp<'_> {
     /// On an instance, a custom `__setattr__` is called instead if the class has one, then a
     /// data descriptor's setter; only when neither exists is the value joined into the instance
     /// attribute. On a class object it is joined into the class attribute, and on a module into
-    /// that module's global (`State.extern_`). Read-only mode writes nothing.
+    /// that module's global (`State.extern_`).
     pub fn set_attr(&mut self, objs: Vals, attr: Name, vals: Vals, site: Site) {
         for &t in self.toks(objs).iter() {
             match self.tok(t) {
@@ -285,19 +354,17 @@ impl Interp<'_> {
                         continue;
                     }
                     let cls_vals = self.state.lookup_class_attr(cls, attr, None);
-                    if !self.invoke_data_descriptor_set(t, cls_vals, vals, site) && !self.readonly {
+                    if !self.invoke_data_descriptor_set(t, cls_vals, vals, site) {
                         self.state.add_inst_attr(t, attr, vals);
                     }
                 }
-                Token::ClassObj(cls) if !self.readonly => self.state.add_class_attr(cls, attr, vals),
-                Token::Module(m) if !self.readonly => {
+                Token::ClassObj(cls) => self.state.add_class_attr(cls, attr, vals, false),
+                Token::Module(m) => {
                     // a namespace package has no globals of its own
                     if let Some(body) = self.prog.module(m).and_then(|i| i.func) {
                         self.state.add_extern(body, attr, vals);
-                        if self.flow
-                            && let Some(n) = self.node
-                        {
-                            self.state.add_write(n, body, attr, vals);
+                        if self.flow {
+                            self.state.add_write(self.node, body, attr, vals);
                         }
                     }
                 }
@@ -309,8 +376,9 @@ impl Interp<'_> {
     /// Assign `vals` to an assignment target, following Python's forms of target.
     ///
     /// A name is bound; an attribute goes through `set_attr`; a subscript calls `__setitem__`
-    /// and otherwise stores into the container. Tuple and list targets each receive the
-    /// elements of `vals`, since unpacking reads them; `*rest` targets receive them too.
+    /// and otherwise stores into the container, the index becoming one of a dict's keys. Tuple
+    /// and list targets each receive the elements of `vals` (`State::elements`), since unpacking
+    /// reads them; `*rest` targets receive them too.
     pub fn assign(&mut self, t: &Expr, vals: Vals) {
         match t {
             Expr::Name(n) => self.bind(n.id, vals, false),
@@ -324,10 +392,13 @@ impl Interp<'_> {
                 let obj = self.eval(&s.value);
                 let site = self.site(t, SiteKind::Op);
                 let (found, _) = self.invoke_dunder(obj, name!("__setitem__"), &[slc, vals], site);
-                self.store(&s.value, obj, vals, !found);
+                let backing = self.container_boxes(obj, name!("__setitem__"));
+                let recv = self.u(obj, backing);
+                self.store(&s.value, recv, vals, !found);
+                self.state.add_dict_keys(recv, slc);
             }
             Expr::Tuple(x) | Expr::List(x) => {
-                let elems = self.state.deref(vals); // unpacking reads the elements
+                let elems = self.state.elements(vals); // unpacking reads the elements
                 for e in &x.elts {
                     self.assign(e, elems);
                 }
@@ -361,10 +432,8 @@ impl Interp<'_> {
             .filter(|&t| matches!(self.state.values.get(t), Token::Box { .. }) && !is_widen_box(&self.state.values, t))
             .collect();
         if !boxes.is_empty() {
-            if !self.readonly {
-                for b in boxes {
-                    self.state.add_heap(b, vals);
-                }
+            for b in boxes {
+                self.state.add_heap(b, vals);
             }
         } else if fallback {
             match target {
@@ -375,11 +444,54 @@ impl Interp<'_> {
         }
     }
 
+    /// Return the boxes that a builtin container method `method` called on `recv` acts on.
+    ///
+    /// An instance of a container subclass stands for boxes (`State::backing_boxes`), and the
+    /// builtin method runs on them unless, in every MRO, a user class surely defines it. Through
+    /// `super()`, it runs unless a user class after the start class defines it. Usually there
+    /// are no container subclasses, and this is `EMPTY`.
+    pub fn container_boxes(&mut self, recv: Vals, method: Name) -> Vals {
+        if self.state.builtin_bases.is_empty() {
+            self.state.read(DepKey::Hierarchy);
+            return EMPTY;
+        }
+        let mut out: Vec<TokId> = Vec::new();
+        for &t in self.toks(recv).iter() {
+            let inst = match self.tok(t) {
+                Token::Instance { cls, .. } => (!self.state.surely_has_class_attr(cls, method)).then_some(t),
+                Token::Super { start, receiver } => match self.tok(receiver) {
+                    Token::Instance { cls, .. } => {
+                        (self.state.lookup_class_attr(cls, method, Some(start)) == EMPTY).then_some(receiver)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(inst) = inst {
+                let one = self.state.values.single(inst);
+                out.extend(self.state.backing_boxes(one));
+            }
+        }
+        self.state.values.of(out)
+    }
+
     /// Call special method `name` on every instance or stub object in `recv` that defines it.
     ///
     /// Return whether any token defined it, and the union of the results. A `Builtin` token
     /// matches when `<tok.name>.<name>` is registered in `STUBS`.
     pub fn invoke_dunder(&mut self, recv: Vals, name: Name, pos: &[Vals], site: Site) -> (bool, Vals) {
+        self.invoke_dunder_hits(recv, name, pos, site, None)
+    }
+
+    /// Do what `invoke_dunder` does, and append the tokens that defined `name` to `hits`.
+    pub fn invoke_dunder_hits(
+        &mut self,
+        recv: Vals,
+        name: Name,
+        pos: &[Vals],
+        site: Site,
+        mut hits: Option<&mut Vec<TokId>>,
+    ) -> (bool, Vals) {
         self.weakly(|it| {
             let mut found = false;
             let mut out = EMPTY;
@@ -389,6 +501,9 @@ impl Interp<'_> {
                         let f = it.state.lookup_class_attr(cls, name, None);
                         if f != EMPTY {
                             found = true;
+                            if let Some(h) = hits.as_deref_mut() {
+                                h.push(t);
+                            }
                             let bound = it.bind_all(f, cls, t);
                             let r = it.apply(bound, pos, None, &Kws::default(), None, site);
                             out = it.u(out, r);
@@ -398,6 +513,9 @@ impl Interp<'_> {
                         let full = Name::new(&format!("{bname}.{name}"));
                         if STUBS.contains(full) {
                             found = true;
+                            if let Some(h) = hits.as_deref_mut() {
+                                h.push(t);
+                            }
                             let callee = it.one(Token::Builtin { name: full, bound, bound_kw });
                             let r = it.apply(callee, pos, None, &Kws::default(), None, site);
                             out = it.u(out, r);
@@ -412,34 +530,51 @@ impl Interp<'_> {
 
     /// Return the elements produced by iterating over `iterable`, as a `for` loop does.
     ///
-    /// An instance whose class defines `__iter__` has it called, then `__next__` on the result;
-    /// with `is_async`, `__aiter__` and `__anext__` are used instead. Any other value stands for
-    /// its own elements and is returned with its containers' contents.
+    /// `__iter__` is called on what defines it, then `__next__` on what that returns; with
+    /// `is_async`, `__aiter__` and `__anext__` are used instead. What does not define them,
+    /// such as a collapsed container or what a generator `__iter__` yields, stands for its own
+    /// elements (`iter_step`), and is returned with its containers' contents and, for a dict,
+    /// its keys (`State::elements`).
     pub fn iterate(&mut self, iterable: Vals, site: Site, is_async: bool) -> Vals {
+        let (elems, keys) = self.iter_split(iterable, site, is_async);
+        if keys == EMPTY {
+            return elems;
+        }
+        let keys = self.state.deref(keys);
+        self.u(elems, keys)
+    }
+
+    /// Return what iterating `iterable` yields, split into the keys of its dicts and the rest.
+    ///
+    /// The result is (the rest, the keys): `iterate` without the keys, and the keys of the
+    /// dicts that stand for their own elements (`State::dict_keys`), not dereferenced. A stub
+    /// that builds a dict takes the rest as its values, since `dict(d)` copies the values of
+    /// `d`, and both as its keys, since `dict(pairs)` takes them from the pairs.
+    pub fn iter_split(&mut self, iterable: Vals, site: Site, is_async: bool) -> (Vals, Vals) {
         let (iter_name, next_name) =
             if is_async { (name!("__aiter__"), name!("__anext__")) } else { (name!("__iter__"), name!("__next__")) };
-        self.weakly(|it| {
-            let mut out = EMPTY;
-            // the other tokens stand for their own elements; `deref` of their union is the
-            // union of their `deref`s, so they are read in one go
-            let mut rest: Vec<TokId> = Vec::new();
-            for &t in it.toks(iterable).iter() {
-                if let Some(cls) = it.instance_cls(t) {
-                    let it_fn = it.state.lookup_class_attr(cls, iter_name, None);
-                    if it_fn != EMPTY {
-                        let bound = it.bind_all(it_fn, cls, t);
-                        let iters = it.apply(bound, &[], None, &Kws::default(), None, site);
-                        let (_, elem) = it.invoke_dunder(iters, next_name, &[], site);
-                        out = it.u(out, elem);
-                        continue;
-                    }
-                }
-                rest.push(t);
-            }
-            let rest = it.state.values.of(rest);
-            let d = it.state.deref(rest);
-            it.u(out, d)
-        })
+        let (iters, kept) = self.iter_step(iterable, iter_name, site);
+        let (elems, kept_too) = self.iter_step(iters, next_name, site);
+        let own = self.u(kept, kept_too);
+        let d = self.state.deref(own);
+        let keys = self.state.dict_keys(own);
+        (self.u(elems, d), keys)
+    }
+
+    /// Call special method `name`, such as `__iter__` or `__next__`, on `vals` as a loop does.
+    ///
+    /// Return what the calls return, and the tokens of `vals` that stand for their own
+    /// elements. Those are the tokens that do not define `name`, and, when `vals` also holds a
+    /// container `Box`, those that do: a collapsed container's value holds its elements, so
+    /// an iterable object there may be one of them rather than the iterable.
+    pub fn iter_step(&mut self, vals: Vals, name: Name, site: Site) -> (Vals, Vals) {
+        let mut hits: Vec<TokId> = Vec::new();
+        let (found, out) = self.invoke_dunder_hits(vals, name, &[], site, Some(&mut hits));
+        if !found || self.toks(vals).iter().any(|&t| matches!(self.state.values.get(t), Token::Box { .. })) {
+            return (out, vals);
+        }
+        let kept = self.state.values.filter(vals, |_, t| !hits.contains(&t));
+        (out, kept)
     }
 
     /// Evaluate `expr` and return its elements; literal containers are read directly.
@@ -456,50 +591,39 @@ impl Interp<'_> {
                 | Expr::DictComp(_)
                 | Expr::GeneratorExp(_)
         ) {
-            return self.state.deref(v);
+            return self.state.elements(v);
         }
         let site = self.site(expr, SiteKind::Iter);
         self.iterate(v, site, is_async)
     }
 
-    /// Return True if `nonlocal name` in closure token `tok` refers to this node's own local.
-    fn closure_owns_local(&self, func: FuncId, parent: Option<crate::model::NodeId>, name: Name) -> bool {
-        let mut f = self.prog.func(func).parent;
-        let mut pnode = parent;
-        while let Some(id) = f {
-            let info = self.prog.func(id);
-            if info.kind == FuncKind::Module {
-                break;
-            }
-            if info.locals.contains(&name) {
-                return id == self.info.id && pnode.is_some() && pnode == self.node;
-            }
-            f = info.parent;
-            pnode = pnode.and_then(|p| self.state.ctx_of(p).parent);
-        }
-        false
-    }
-
-    /// Return the locals of this function that closure `func` (created in `parent`) definitely
-    /// overwrites on return.
-    pub fn must_kills_for_closure(&self, func: FuncId, parent: Option<crate::model::NodeId>) -> NameSet {
+    /// Return the locals of this function that calling closure `func` definitely overwrites.
+    ///
+    /// The closure must come from a def of this activation (`holds_its_def`). Then a `global`
+    /// that it must write is ours when we are its module's body, and a `nonlocal` one is ours
+    /// when the def is directly in our scope and the name is our local.
+    pub fn must_kills(&self, func: FuncId) -> NameSet {
         let finfo = self.prog.func(func);
-        let mut kills = NameSet::default();
-        for &name in &finfo.must_writes {
-            if finfo.globals.contains(&name) {
-                if self.prog.module_body(&finfo.sym) == self.info.id {
-                    kills.insert(name);
-                }
-            } else if finfo.nonlocals.contains(&name) && self.closure_owns_local(func, parent, name) {
-                kills.insert(name);
-            }
+        if finfo.must_writes.is_empty() {
+            return NameSet::default();
         }
-        kills
+        let mine = finfo.parent == Some(self.info.id);
+        let module = self.prog.module_body(&finfo.sym) == self.info.id;
+        finfo
+            .must_writes
+            .iter()
+            .copied()
+            .filter(|n| {
+                (module && finfo.globals.contains(n))
+                    || (mine && finfo.nonlocals.contains(n) && self.info.locals.contains(n))
+            })
+            .collect()
     }
 
     /// Apply callee side-effect `writes` to `env` (strong for `kills`) and propagate them.
     ///
-    /// Writes targeting this function update `env`, `summary` and `tries`. Writes targeting
+    /// Writes targeting this function update `env`, `summary` and `tries`, and mark the written
+    /// names that a def binds as no longer exact (`holds_its_def`). Writes targeting
     /// other scopes, or targeting this function without a guaranteed kill on a non-module
     /// function (which may belong to an outer recursive activation), are propagated to
     /// `State.writes` of this node.
@@ -523,11 +647,17 @@ impl Interp<'_> {
                     }
                 }
             }
+            if !self.info.def_names.is_empty() {
+                // the written names no longer hold just their def
+                let written = kills.iter().chain(own.into_iter().flat_map(|o| o.keys()));
+                let keys: Vec<Name> = written.filter_map(|n| self.info.def_names.get(n).copied()).collect();
+                for key in keys {
+                    self.mark_inexact(key);
+                }
+            }
         }
-        if self.flow
-            && !self.readonly
-            && let Some(node) = self.node
-        {
+        if self.flow {
+            let node = self.node;
             for (&owner, env) in writes {
                 if owner == self.info.id {
                     if self.info.kind != FuncKind::Module {

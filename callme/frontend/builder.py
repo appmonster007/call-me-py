@@ -12,17 +12,38 @@ from pathlib import PurePath
 
 from ..model import ClassId, FuncId, module_name
 from .cfg import build_cfg
-from .program import FUNC_NODES, MODULE_NAME, ClassInfo, FuncInfo, ModuleInfo, Program, Sig
+from .program import COMP_NODES, FUNC_NODES, MODULE_NAME, ClassInfo, FuncInfo, ModuleInfo, Program, Sig
 from .scopes import (
+    class_fields,
     class_known_attrs,
+    class_match_args,
+    class_must_attrs,
+    comp_frame,
     make_sig,
     outer_parts,
     scope_decls,
+    scope_def_names,
     scope_locals,
     scope_must_writes,
     walk_scope,
 )
 from .sites import make_site
+
+
+def future_annotations(body: Sequence[ast.stmt]) -> bool:
+    """Return True if module `body` has `from __future__ import annotations`.
+
+    A future import may only come first, after the docstring, so only the leading statements
+    are read. With it, no annotation of the module is evaluated.
+    """
+    for s in body:
+        if isinstance(s, ast.ImportFrom) and s.module == "__future__" and s.level == 0:
+            if any(a.name == "annotations" for a in s.names):
+                return True
+        elif not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
+                  and isinstance(s.value.value, str)):
+            return False
+    return False
 
 
 def module_all(body: Sequence[ast.stmt]) -> frozenset[str] | None:
@@ -141,26 +162,47 @@ class ProgramBuilder:
                       *([sig.kwarg] if sig.kwarg else [])]
             glob, nonloc = scope_decls(body)
             must = scope_must_writes(node, body, glob | nonloc)
-            funcs[fid] = FuncInfo(fid, kind, node, parent, sig, scope_locals(body, params),
-                                  tuple(body), owner, glob, nonloc, must)
+            locals_ = scope_locals(body, params)
+            funcs[fid] = FuncInfo(fid, kind, node, parent, sig, locals_, tuple(body), owner, glob,
+                                  nonloc, must, scope_def_names(body, locals_))
             by_node[id(node)] = fid
             return fid
 
         mod = FuncId(MODULE_NAME, filename, 1, 0, name)
+        mod_locals = scope_locals(tree.body, [])
         funcs[mod] = FuncInfo(mod, "module", tree, None, Sig((), (), None, None, (), ()),
-                              scope_locals(tree.body, []), tuple(tree.body))
+                              mod_locals, tuple(tree.body),
+                              def_names=scope_def_names(tree.body, mod_locals))
         by_node[id(tree)] = mod
         own: list[FuncInfo] = [funcs[mod]]
         own_class_globals: set[str] = set()
 
-        def walk(node: ast.AST, prefix: str, parent: FuncId, owner: ClassId | None = None) -> None:
+        def walk(node: ast.AST, prefix: str, parent: FuncId, owner: ClassId | None = None,
+                 comps: Mapping[str, str] | None = None) -> None:
             """Register every function and class found under `node`.
+
+            Each comprehension's variables are recorded on `parent` (`FuncInfo.comps`), and a
+            lambda inside a comprehension records the ones it reads (`FuncInfo.comp_keys`).
 
             prefix  qualname prefix of the scope being walked, e.g. "Outer.make."
             parent  function whose code runs `node`
             owner   class whose body `node` is directly in, if any
+            comps   the comprehension variables visible at `node`, with their keys
             """
-            if isinstance(node, FUNC_NODES):
+            comps = comps or {}
+            if isinstance(node, COMP_NODES):
+                frame = comp_frame(node)
+                funcs[parent].comps[(node.lineno, node.col_offset)] = frame
+                inner = {**comps, **frame}
+                parts = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+                for n in parts:  # in the order of the AST's fields
+                    walk(n, prefix, parent, owner, inner)
+                for i, g in enumerate(node.generators):
+                    walk(g.target, prefix, parent, owner, inner)
+                    walk(g.iter, prefix, parent, owner, inner if i else comps)  # the first runs outside
+                    for c in g.ifs:
+                        walk(c, prefix, parent, owner, inner)
+            elif isinstance(node, FUNC_NODES):
                 fid = add(node, prefix + node.name, parent, "def",
                           node.body, node.args, owner)
                 own.append(funcs[fid])
@@ -174,16 +216,24 @@ class ProgramBuilder:
             elif isinstance(node, ast.Lambda):
                 fid = add(node, f"{prefix}<lambda>@{node.lineno}",
                           parent, "lambda", [node.body], node.args)
-                own.append(funcs[fid])
+                info = funcs[fid]
+                own.append(info)
+                if comps:  # the variables its body reads (its defaults run in the parent)
+                    info.comp_keys = {
+                        n.id: comps[n.id] for n in ast.walk(node.body)
+                        if isinstance(n, ast.Name) and n.id in comps and n.id not in info.locals}
+                    funcs[parent].comp_captured |= frozenset(info.comp_keys.values())
                 for n in outer_parts(node):
-                    walk(n, prefix, parent, None)
+                    walk(n, prefix, parent, None, comps)
                 walk(node.body, prefix, fid, None)
             elif isinstance(node, ast.ClassDef):
                 cid = ClassId(prefix + node.name, filename, node.lineno, node.col_offset, name)
                 c_glob, c_nonloc = scope_decls(node.body)
                 own_class_globals.update(c_glob)
                 classes[cid] = ClassInfo(cid, node, parent, tuple(node.body),
-                                         class_known_attrs(node.body), c_glob, c_nonloc)
+                                         class_known_attrs(node.body), c_glob, c_nonloc,
+                                         class_fields(node.body), class_must_attrs(node.body),
+                                         class_match_args(node.body))
                 class_by_node[id(node)] = cid
                 for n in outer_parts(node):
                     walk(n, prefix, parent, None)
@@ -191,13 +241,14 @@ class ProgramBuilder:
                     walk(s, prefix + node.name + ".", parent, cid)
             else:
                 for c in ast.iter_child_nodes(node):
-                    walk(c, prefix, parent, owner)
+                    walk(c, prefix, parent, owner, comps)
 
         for s in tree.body:
             walk(s, "", mod)
         # `global x` makes x a module variable even if the module itself never assigns it
         funcs[mod].locals |= frozenset(n for f in own for n in f.globals) | own_class_globals
-        info = ModuleInfo(name, filename, mod, package)
+        info = ModuleInfo(name, filename, mod, package,
+                          future_annotations=future_annotations(tree.body))
         self.modules[name] = info
         self.sources[filename] = source
         return info
@@ -261,7 +312,8 @@ class ProgramBuilder:
     def finish(self, entries: Sequence[ModuleInfo]) -> Program:
         """Link star imports, build every CFG, and return the `Program` rooted at `entries`."""
         self.link_star_imports()
-        cfgs = {fid: build_cfg(fid, info.node, info.body, make_site)
+        cfgs = {fid: build_cfg(fid, info.node, info.body, make_site,
+                               not self.modules[fid.module].future_annotations)
                 for fid, info in self.funcs.items()}
         first = entries[0]
         assert first.func is not None and first.file is not None

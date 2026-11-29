@@ -7,8 +7,11 @@ from ..model import FuncId, Site
 from .program import Program
 
 
-def make_site(caller: FuncId, node: ast.expr, kind: str = "call") -> Site:
+def make_site(caller: FuncId, node: ast.expr | ast.pattern, kind: str = "call") -> Site:
     """Return the `Site` of a call node, or of a decorator when `kind` is "decorator".
+
+    An implicit site has the node that makes the call, such as an attribute read ("attr"),
+    which may be a `match` pattern.
 
     The text is the call's source, prefixed with "@" for a decorator and cut to 60 characters.
     The CFG builder and the interpreter both build their sites with this function, so the two

@@ -26,10 +26,12 @@ the body is re-run until that union stops changing.
 
 The interpreter is split into layers, one class per module, each subclassing the one below
 (`base.BaseLayer` documents the chain): `names`, `modules`, `calls`, `attributes`,
-`expressions`, `operators`, `statements`, `definitions` and `flow`. `Interp` is the last.
+`expressions`, `operators`, `statements`, `definitions`, `patterns` and `flow`. `Interp` is
+the last.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import final
 
 from ...frontend import Program
@@ -50,8 +52,8 @@ class Interp(FlowLayer):
     """
 
 
-def analyze(node: Node, state: State, prog: Program,
-            env: Env | None = None) -> tuple[Env, Vals, Calls]:
+def analyze(node: Node, state: State, prog: Program, env: Env | None = None,
+            nest: Callable[[Node], None] | None = None) -> tuple[Env, Vals, Calls]:
     """Analyse one node to its local fixpoint, and return (environment, return value, call edges).
 
     The call edges are (site, callee node) pairs. In flow mode (`state.flow`) the body runs
@@ -63,13 +65,18 @@ def analyze(node: Node, state: State, prog: Program,
 
     Side effects: new callee contexts are registered in `state` (`State.resolve`), and
     widened contexts may grow their entry state. The class and instance attribute tables,
-    the heap and `extern` (writes through `global` and `nonlocal`) may grow too. The
+    the heap, the closures' default values and `extern` (writes through `global` and
+    `nonlocal`) may grow too. The
     environment, return value and edges are not written back; `solver.step` joins them.
     Pass `state.copy()` to keep a state untouched.
 
-    env  environment to start from and join; defaults to the one stored for `node` in `state`
+    env   environment to start from and join; defaults to the one stored for `node` in `state`
+    nest  called with each `fresh` callee as soon as it is found, after the environment so far
+          is joined into `state.envs[node]` (`BaseLayer.visit_fresh`); `solver.visit` passes
+          one that analyses the callee at once
     """
     it = Interp(prog, state, node)
+    it.nest = nest
     state.read(("entry", node))
     state.read(("env", node))
     state.read(("extern", node.func))
@@ -94,4 +101,6 @@ def analyze(node: Node, state: State, prog: Program,
             for site in it.empty_decos:
                 if (node, site) not in state.unknown_decos:
                     state.pending_decos.add((node, site))
+            for tok, defaults in it.pending_defaults.items():
+                state.add_defaults(tok, defaults)
             return it.env, it.ret, it.calls

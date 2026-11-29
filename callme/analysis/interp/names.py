@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 from abc import ABC
 from collections.abc import Mapping, Sequence
+from typing import Final
 
 from ...frontend import make_site
 from ...model import (
@@ -22,6 +23,7 @@ from ...model import (
     Property,
     Site,
     StaticMethod,
+    Super,
     Token,
     Vals,
     is_widen_box,
@@ -29,6 +31,20 @@ from ...model import (
 from ...stubs import BUILTIN_NAMES, STUBS
 from ..state import Env
 from .base import BaseLayer
+
+
+INEXACT: Final[Vals] = frozenset([Builtin("<inexact>")])  # the value of an `inexact_key`
+
+
+def inexact_key(name: str) -> str:
+    """Return the flow-env key whose presence means local `name` may hold more than its def.
+
+    The key is set while `name` may hold anything other than the closures its own undecorated
+    defs made (`NameLayer.holds_its_def`). Being a key of the environment, it is copied and
+    joined with it, so after paths meet it is set if it was set on any of them. No identifier
+    starts with a NUL, so it cannot clash with a variable.
+    """
+    return "\0" + name
 
 
 _LITERAL_CONTAINERS = (
@@ -58,22 +74,67 @@ class NameLayer(BaseLayer, ABC):
         if self.flow and vals:
             for acc in (self.summary, *self.tries):
                 acc[name] = acc.get(name, EMPTY) | vals
+        if self.flow and name in self.info.def_names:
+            self._mark_inexact(name)  # `s_FunctionDef` clears it again for a plain def
+
+    def _mark_inexact(self, name: str) -> None:
+        """Record that local `name` may now hold more than its def, here and in the `try` bodies."""
+        key = inexact_key(name)
+        self.env[key] = INEXACT
+        for acc in self.tries:
+            acc[key] = INEXACT
+
+    def holds_its_def(self, name: str) -> bool:
+        """Return True if local `name` holds only closures made by its own defs, on every path.
+
+        That is the case in flow mode after an undecorated plain `def name` of this scope, when
+        no other binding of `name` and no callee write to it can have happened since, on any
+        path that reaches here. Then the closures in `env[name]` are all the values the name
+        can have at runtime, and a call through it may strongly kill what they must write
+        (`CallLayer.apply`, docs/analysis.md §6).
+        """
+        return (self.flow and name in self.info.def_names and not self.class_stack
+                and name in self.env and inexact_key(name) not in self.env
+                and not (self.comp_stack and self._comp_key(name) is not None))
+
+    def _comp_key(self, name: str) -> str | None:
+        """Return the key of comprehension variable `name` if a running comprehension binds it."""
+        for frame in reversed(self.comp_stack):
+            key = frame.get(name)
+            if key is not None:
+                return key
+        return None
+
+    def _bind_comp(self, key: str, vals: Vals, *, weak: bool = False) -> None:
+        """Bind the comprehension variable stored under `key`, as `_bind_local` binds a local.
+
+        The summary receives it only when a lambda reads it (`FuncInfo.comp_captured`), and
+        the `try` accumulators never do: the variable is gone once the comprehension ends.
+        """
+        if self.flow and not weak:
+            if vals:
+                self.env[key] = vals
+            else:
+                self.env.pop(key, None)
+        elif vals:
+            self.env[key] = self.env.get(key, EMPTY) | vals
+        if self.flow and vals and key in self.info.comp_captured:
+            self.summary[key] = self.summary.get(key, EMPTY) | vals
 
     def _bind_global(self, name: str, vals: Vals, *, weak: bool = False) -> None:
         """Bind `name` to `vals` in the enclosing module's globals."""
         if self.info.kind == "module":
             self._bind_local(name, vals, weak=weak)
-        elif vals and not self.readonly:
+        elif vals:
             owner = self.prog.module_body(self.info.id)
             self.state.add_extern(owner, name, vals)
-            if self.flow and self.node is not None:
+            if self.flow:
                 self.state.add_write(self.node, owner, name, vals)
 
     def _lookup_global(self, name: str) -> Vals:
         """Return the value of module global `name`, falling back to `BUILTIN_NAMES`."""
         if self.info.kind == "module":
-            val = (self.state.union_env(self.info.id, name) if self.node is None
-                   else self.env.get(name, EMPTY))
+            val = self.env.get(name, EMPTY)
         else:
             mod_node = Node(self.prog.module_body(self.info.id), Ctx())
             self.state.read(("env", mod_node))
@@ -92,8 +153,14 @@ class NameLayer(BaseLayer, ABC):
         `__init_subclass__` as a classmethod, as Python does. A local is replaced in flow mode
         (a strong update) unless `weak` is set, and joined otherwise; flow mode also joins it
         into the summary and the enclosing `try` bodies. Names declared `global` or `nonlocal`
-        are joined into `State.extern` of the function that owns them.
+        are joined into `State.extern` of the function that owns them. A variable of a running
+        comprehension is bound under its key (`_bind_comp`), even in a class body.
         """
+        if self.comp_stack:
+            key = self._comp_key(name)
+            if key is not None:
+                self._bind_comp(key, vals, weak=weak)
+                return
         if self.class_stack:
             cid, ns = self.class_stack[-1]
             cinfo = self.prog.classes[cid]
@@ -103,11 +170,11 @@ class NameLayer(BaseLayer, ABC):
             if name in cinfo.nonlocals:
                 if name in self.info.locals:
                     self._bind_local(name, vals, weak=weak)
-                elif vals and not self.readonly:
+                elif vals:
                     owner = self.nonlocal_owner(name)
                     if owner is not None:
                         self.state.add_extern(owner, name, vals)
-                        if self.flow and self.node is not None:
+                        if self.flow:
                             self.state.add_write(self.node, owner, name, vals)
                 return
             if name == "__new__":
@@ -115,17 +182,16 @@ class NameLayer(BaseLayer, ABC):
             elif name == "__init_subclass__":
                 vals = frozenset(ClassMethod(t) if isinstance(t, Closure) else t for t in vals)
             ns[name] = ns.get(name, EMPTY) | vals
-            if not self.readonly:
-                self.state.add_class_attr(cid, name, vals)
+            self.state.add_class_attr(cid, name, vals, must=name in cinfo.must_attrs)
         elif name in self.info.locals or self.info.kind == "module":
             self._bind_local(name, vals, weak=weak)
         elif name in self.info.globals:
             self._bind_global(name, vals, weak=weak)
-        elif vals and not self.readonly and name in self.info.nonlocals:
+        elif vals and name in self.info.nonlocals:
             owner = self.nonlocal_owner(name)
             if owner is not None:
                 self.state.add_extern(owner, name, vals)
-                if self.flow and self.node is not None:
+                if self.flow:
                     self.state.add_write(self.node, owner, name, vals)
 
     def nonlocal_owner(self, name: str) -> FuncId | None:
@@ -140,12 +206,18 @@ class NameLayer(BaseLayer, ABC):
     def lookup(self, name: str) -> Vals:
         """Return the value of variable `name` in the current scope.
 
-        The search follows Python's scoping. The class body being run comes first (respecting
-        its own `global` / `nonlocal` declarations), then `global` declarations of the current
-        function, then the function's locals, then enclosing functions, then the module, and
-        finally a builtin with that name. An unresolved name gives `EMPTY`, so calling it adds
-        no edge.
+        The search follows Python's scoping. The variables of the comprehensions being run come
+        first, then the class body being run (respecting its own `global` / `nonlocal`
+        declarations), then `global` declarations of the current function, then the function's
+        locals, then enclosing functions, then the module, and finally a builtin with that
+        name. Between a function and its parent, the comprehension variables that it reads
+        there (`FuncInfo.comp_keys`) are looked up in the parent's summary. An unresolved name
+        gives `EMPTY`, so calling it adds no edge.
         """
+        if self.comp_stack:
+            key = self._comp_key(name)
+            if key is not None:
+                return self.env.get(key, EMPTY)
         if self.class_stack:
             cid, ns = self.class_stack[-1]
             cinfo = self.prog.classes[cid]
@@ -156,18 +228,22 @@ class NameLayer(BaseLayer, ABC):
         if name in self.info.globals and self.info.kind != "module":
             return self._lookup_global(name)
         if name in self.info.locals:
-            if self.node is None:
-                return self.state.union_env(self.info.id, name)
             return self.env.get(name, EMPTY)
         if self.info.kind == "module":
-            val = (self.state.union_env(self.info.id, name) if self.node is None
-                   else self.env.get(name, EMPTY))
+            val = self.env.get(name, EMPTY)
             if val:
                 return val
-        parent_node = self.node.ctx.parent if self.node is not None else None
+        parent_node = self.node.ctx.parent
         f = self.info.parent
+        child = self.info
         while f is not None:  # lexical chain: closures, then module
             pinfo = self.prog.funcs[f]
+            key = child.comp_keys.get(name) if child.comp_keys else None
+            if key is not None:  # a variable of a comprehension that `child` is defined in
+                if parent_node is not None:
+                    self.state.read(("env", parent_node))
+                    return self.state.envs.get(parent_node, {}).get(key, EMPTY)
+                return self.state.union_env(f, key)
             if name in pinfo.locals:
                 if parent_node is not None:
                     self.state.read(("env", parent_node))
@@ -183,6 +259,7 @@ class NameLayer(BaseLayer, ABC):
                     return val
             parent_node = parent_node.ctx.parent if parent_node is not None else None
             f = pinfo.parent
+            child = pinfo
         if name in BUILTIN_NAMES:  # not shadowed anywhere: the builtin
             return frozenset([Builtin(name)])
         return EMPTY  # unresolved
@@ -221,7 +298,7 @@ class NameLayer(BaseLayer, ABC):
         On an instance, a custom `__setattr__` is called instead if the class has one, then a
         data descriptor's setter; only when neither exists is the value joined into the instance
         attribute. On a class object it is joined into the class attribute, and on a module
-        into that module's global (`State.extern`). Read-only mode writes nothing.
+        into that module's global (`State.extern`).
         """
         for t in objs:
             if isinstance(t, Instance):
@@ -236,23 +313,23 @@ class NameLayer(BaseLayer, ABC):
                     continue
                 cls_vals = self.state.lookup_class_attr(t.cls, attr)
                 if not self.invoke_data_descriptor_set(t, cls_vals, vals, site):
-                    if not self.readonly:
-                        self.state.add_inst_attr(t, attr, vals)
-            elif isinstance(t, ClassObj) and not self.readonly:
+                    self.state.add_inst_attr(t, attr, vals)
+            elif isinstance(t, ClassObj):
                 self.state.add_class_attr(t.cls, attr, vals)
-            elif isinstance(t, Module) and not self.readonly:
+            elif isinstance(t, Module):
                 body = self.prog.modules[t.name].func
                 if body is not None:  # a namespace package has no globals of its own
                     self.state.add_extern(body, attr, vals)
-                    if self.flow and self.node is not None:
+                    if self.flow:
                         self.state.add_write(self.node, body, attr, vals)
 
     def assign(self, t: ast.expr, vals: Vals) -> None:
         """Assign `vals` to an assignment target, following Python's forms of target.
 
         A name is bound; an attribute goes through `set_attr`; a subscript calls `__setitem__`
-        and otherwise stores into the container. Tuple and list targets each receive the
-        elements of `vals`, since unpacking reads them; `*rest` targets receive them too.
+        and otherwise stores into the container, the index becoming one of a dict's keys. Tuple
+        and list targets each receive the elements of `vals` (`State.elements`), since unpacking
+        reads them; `*rest` targets receive them too.
         """
         if isinstance(t, ast.Name):
             self.bind(t.id, vals)
@@ -263,9 +340,11 @@ class NameLayer(BaseLayer, ABC):
             obj = self.eval(t.value)
             found, _ = self.invoke_dunder(obj, "__setitem__", [slc, vals],
                                           make_site(self.info.id, t, "op"))
-            self.store(t.value, obj, vals, fallback=not found)
+            boxes = obj | self.container_boxes(obj, "__setitem__")
+            self.store(t.value, boxes, vals, fallback=not found)
+            self.state.add_dict_keys(boxes, slc)
         elif isinstance(t, (ast.Tuple, ast.List)):
-            elems = self.state.deref(vals)  # unpacking reads the elements
+            elems = self.state.elements(vals)  # unpacking reads the elements
             for x in t.elts:
                 self.assign(x, elems)
         elif isinstance(t, ast.Starred):
@@ -288,21 +367,44 @@ class NameLayer(BaseLayer, ABC):
             return
         boxes = [t for t in recv if isinstance(t, Box) and not is_widen_box(t)]
         if boxes:
-            if not self.readonly:
-                for box in boxes:
-                    self.state.add_heap(box, vals)
+            for box in boxes:
+                self.state.add_heap(box, vals)
         elif fallback and isinstance(target, (ast.Name, ast.Attribute, ast.Subscript)):
             if isinstance(target, ast.Name):
                 self.bind(target.id, vals, weak=True)
             else:
                 self.assign(target, vals)
 
-    def invoke_dunder(self, recv: Vals, name: str, pos: Sequence[Vals],
-                      site: Site) -> tuple[bool, Vals]:
+    def container_boxes(self, recv: Vals, method: str) -> Vals:
+        """Return the boxes that a builtin container method `method` called on `recv` acts on.
+
+        An instance of a container subclass stands for boxes (`State.backing_boxes`), and the
+        builtin method runs on them unless, in every MRO, a user class surely defines it. Through
+        `super()`, it runs unless a user class after the start class defines it. Usually there
+        are no container subclasses, and this is `EMPTY`.
+        """
+        st = self.state
+        if not st.builtin_bases:
+            st.read(("hierarchy", None))
+            return EMPTY
+        out: list[Box] = []
+        for t in recv:
+            if isinstance(t, Instance):
+                if not st.surely_has_class_attr(t.cls, method):
+                    out += st.backing_boxes(frozenset([t]))
+            elif isinstance(t, Super) and isinstance(t.receiver, Instance):
+                if not st.lookup_class_attr(t.receiver.cls, method, after=t.start):
+                    out += st.backing_boxes(frozenset([t.receiver]))
+        return frozenset(out)
+
+    def invoke_dunder(self, recv: Vals, name: str, pos: Sequence[Vals], site: Site,
+                      hits: list[Token] | None = None) -> tuple[bool, Vals]:
         """Call special method `name` on every instance or stub object in `recv` that defines it.
 
         Return whether any token defined it, and the union of the results. A `Builtin` token
         matches when `<tok.name>.<name>` is registered in `STUBS`.
+
+        hits  if given, the tokens that defined it are appended to it
         """
         found = False
         out = EMPTY
@@ -313,10 +415,14 @@ class NameLayer(BaseLayer, ABC):
                     fn = self.state.lookup_class_attr(t.cls, name)
                     if fn:
                         found = True
+                        if hits is not None:
+                            hits.append(t)
                         bound = self.bind_all(fn, t.cls, t)
                         out |= self.apply(bound, pos, None, {}, None, site)
                 elif isinstance(t, Builtin) and f"{t.name}.{name}" in STUBS:
                     found = True
+                    if hits is not None:
+                        hits.append(t)
                     out |= self.apply(frozenset([Builtin(f"{t.name}.{name}", t.bound, t.bound_kw)]),
                                       pos, None, {}, None, site)
         finally:
@@ -326,69 +432,72 @@ class NameLayer(BaseLayer, ABC):
     def iterate(self, iterable: Vals, site: Site, *, is_async: bool = False) -> Vals:
         """Return the elements produced by iterating over `iterable`, as a `for` loop does.
 
-        An instance whose class defines `__iter__` has it called, then `__next__` on the result;
-        with `is_async`, `__aiter__` and `__anext__` are used instead. Any other value stands for
-        its own elements and is returned with its containers' contents.
+        `__iter__` is called on what defines it, then `__next__` on what that returns; with
+        `is_async`, `__aiter__` and `__anext__` are used instead. What does not define them,
+        such as a collapsed container or what a generator `__iter__` yields, stands for its own
+        elements (`iter_step`), and is returned with its containers' contents and, for a dict,
+        its keys (`State.elements`).
         """
-        iter_name = "__aiter__" if is_async else "__iter__"
-        next_name = "__anext__" if is_async else "__next__"
-        out = EMPTY
-        rest: list[Token] = []
-        self._weak_depth += 1
-        try:
-            for t in iterable:
-                if isinstance(t, Instance):
-                    it_fn = self.state.lookup_class_attr(t.cls, iter_name)
-                    if it_fn:
-                        bound = self.bind_all(it_fn, t.cls, t)
-                        iters = self.apply(bound, [], None, {}, None, site)
-                        _, elem = self.invoke_dunder(iters, next_name, [], site)
-                        out |= elem
-                        continue
-                rest.append(t)
-        finally:
-            self._weak_depth -= 1
-        if rest:
-            out |= self.state.deref(frozenset(rest))
-        return out
+        elems, keys = self.iter_split(iterable, site, is_async=is_async)
+        return elems | self.state.deref(keys) if keys else elems
+
+    def iter_split(self, iterable: Vals, site: Site, *,
+                   is_async: bool = False) -> tuple[Vals, Vals]:
+        """Return what iterating `iterable` yields, split into the keys of its dicts and the rest.
+
+        The result is (the rest, the keys): `iterate` without the keys, and the keys of the
+        dicts that stand for their own elements (`State.dict_keys`), not dereferenced. A stub
+        that builds a dict takes the rest as its values, since `dict(d)` copies the values of
+        `d`, and both as its keys, since `dict(pairs)` takes them from the pairs.
+        """
+        iters, kept = self.iter_step(iterable, "__aiter__" if is_async else "__iter__", site)
+        elems, kept_too = self.iter_step(iters, "__anext__" if is_async else "__next__", site)
+        own = kept | kept_too
+        return elems | self.state.deref(own), self.state.dict_keys(own)
+
+    def iter_step(self, vals: Vals, name: str, site: Site) -> tuple[Vals, Vals]:
+        """Call special method `name`, such as `__iter__` or `__next__`, on `vals` as a loop does.
+
+        Return what the calls return, and the tokens of `vals` that stand for their own
+        elements. Those are the tokens that do not define `name`, and, when `vals` also holds a
+        container `Box`, those that do: a collapsed container's value holds its elements, so
+        an iterable object there may be one of them rather than the iterable.
+        """
+        hits: list[Token] = []
+        found, out = self.invoke_dunder(vals, name, [], site, hits)
+        if not found or any(isinstance(t, Box) for t in vals):
+            return out, vals
+        return out, vals.difference(hits)
 
     def _iter_expr(self, expr: ast.expr, *, is_async: bool = False) -> Vals:
         """Evaluate `expr` and return its elements; literal containers are read directly."""
         v = self.eval(expr)
         if isinstance(expr, _LITERAL_CONTAINERS):
-            return self.state.deref(v)
+            return self.state.elements(v)
         return self.iterate(v, make_site(self.info.id, expr, "iter"), is_async=is_async)
 
-    def _closure_owns_local(self, tok: Closure, name: str) -> bool:
-        """Return True if `nonlocal name` in closure `tok` refers to `self.node`'s own local."""
-        f = self.prog.funcs[tok.func].parent
-        pnode = tok.parent
-        while f is not None and self.prog.funcs[f].kind != "module":
-            if name in self.prog.funcs[f].locals:
-                return f == self.info.id and pnode is not None and pnode == self.node
-            f = self.prog.funcs[f].parent
-            pnode = pnode.ctx.parent if pnode is not None else None
-        return False
+    def _must_kills(self, tok: Closure) -> frozenset[str]:
+        """Return the locals of `self.info.id` that calling closure `tok` definitely overwrites.
 
-    def _must_kills_for_closure(self, tok: Closure) -> frozenset[str]:
-        """Return locals of `self.info.id` that closure `tok` definitely overwrites on return."""
+        `tok` must come from a def of this activation (`holds_its_def`). Then a `global` that
+        it must write is ours when we are its module's body, and a `nonlocal` one is ours when
+        the def is directly in our scope and the name is our local.
+        """
         finfo = self.prog.funcs[tok.func]
         if not finfo.must_writes:
             return frozenset()
-        kills: set[str] = set()
-        for name in finfo.must_writes:
-            if name in finfo.globals:
-                if self.prog.module_body(tok.func) == self.info.id:
-                    kills.add(name)
-            elif name in finfo.nonlocals and self._closure_owns_local(tok, name):
-                kills.add(name)
-        return frozenset(kills)
+        mine = finfo.parent == self.info.id
+        module = self.prog.module_body(tok.func) == self.info.id
+        return frozenset(name for name in finfo.must_writes
+                         if (module and name in finfo.globals)
+                         or (mine and name in finfo.nonlocals and name in self.info.locals))
 
     def _apply_writes(self, writes: Mapping[FuncId, Env],
                       kills: frozenset[str] | None = None) -> None:
         """Apply callee side-effect `writes` to `self.env` (strong for `kills`) and propagate.
 
-        Writes targeting `self.info.id` update `self.env`, `self.summary` and `self.tries`.
+        Writes targeting `self.info.id` update `self.env`, `self.summary` and `self.tries`, and
+        mark the written names that a def binds as no longer exact (`holds_its_def`).
         Writes targeting other scopes—or targeting `self.info.id` without a guaranteed kill on a
         non-module function, which may belong to an outer recursive activation—are propagated to
         `State.writes[self.node]`.
@@ -411,7 +520,10 @@ class NameLayer(BaseLayer, ABC):
                         self.env[name] = self.env.get(name, EMPTY) | vals
                         for acc in (self.summary, *self.tries):
                             acc[name] = acc.get(name, EMPTY) | vals
-        if self.flow and not self.readonly and self.node is not None:
+            if self.info.def_names:  # the written names no longer hold just their def
+                for name in self.info.def_names & {*kills, *(own or ())}:
+                    self._mark_inexact(name)
+        if self.flow:
             for owner, env in writes.items():
                 if owner == self.info.id:
                     if self.info.kind != "module":

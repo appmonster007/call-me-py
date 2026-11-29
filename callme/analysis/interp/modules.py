@@ -31,16 +31,15 @@ class ModuleLayer(NameLayer, ABC):
 
         Each body's node is registered, so that it is analysed, but no call edge is recorded,
         because a traced run shows no call into a module body either. A namespace package has
-        no body, and read-only mode registers nothing.
+        no body.
         """
-        if self.readonly:
-            return
         parts = name.split(".")
         for i in range(1, len(parts) + 1):
             info = self.prog.modules.get(".".join(parts[:i]))
             if info is not None and info.func is not None:
                 mod_node = Node(info.func, Ctx())
                 self.state.register(mod_node)
+                self.visit_fresh(mod_node)
                 self.state.read(("writes", mod_node))
                 if self.flow:
                     mw = self.state.writes.get(mod_node)

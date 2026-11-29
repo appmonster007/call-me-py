@@ -12,9 +12,11 @@ from ..model import CFG, ClassId, FuncId
 
 FUNC_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPE_NODES = FUNC_NODES + (ast.Lambda, ast.ClassDef)
+COMP_NODES = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 MODULE_NAME = "<module>"
 
 ScopeNode = ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef
+CompNode = ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,15 @@ class FuncInfo:
     globals    names declared `global`, which are written in the module
     nonlocals  names declared `nonlocal`, which are written in an enclosing function
     must_writes  subset of `globals | nonlocals` assigned on every normal return path
+    def_names  locals that an undecorated plain `def` of this scope binds (`scope_def_names`):
+               the names a call can strongly kill through (docs/analysis.md §6)
+    comps      comprehensions run by this function, by (line, col): each target name of the
+               comprehension and the key its variable is stored under in the environment,
+               `name@line:col`, which no identifier can clash with
+    comp_keys  for a lambda inside a comprehension: the comprehension variables of its parent
+               that its body reads, and their keys
+    comp_captured  the keys of `comps` that some lambda reads (its `comp_keys`), which the
+               summary must keep after the comprehension ends
     """
 
     id: FuncId
@@ -68,6 +79,26 @@ class FuncInfo:
     globals: frozenset[str] = frozenset()  # names declared `global` (written in the module)
     nonlocals: frozenset[str] = frozenset()  # names declared `nonlocal` (written in an outer def)
     must_writes: frozenset[str] = frozenset()  # globals / nonlocals assigned on every normal return
+    def_names: frozenset[str] = frozenset()  # locals bound by an undecorated plain def
+    comps: dict[tuple[int, int], dict[str, str]] = field(default_factory=dict)
+    comp_keys: dict[str, str] = field(default_factory=dict)
+    comp_captured: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class DataField:
+    """One field that a class body declares, as `@dataclass` reads it from an annotation.
+
+    name     the annotated name
+    init     False for `field(init=False)`: the generated `__init__` takes no parameter for it
+    kw_only  True after `_: KW_ONLY` or for `field(kw_only=True)`: a keyword-only parameter
+    initvar  True for `InitVar[...]`: passed to `__post_init__`, never stored on the instance
+    """
+
+    name: str
+    init: bool = True
+    kw_only: bool = False
+    initvar: bool = False
 
 
 @dataclass(eq=False)
@@ -79,6 +110,12 @@ class ClassInfo:
     known_attrs  names annotated in the class body or assigned as `self.<name>` in its methods
     globals      names declared `global` in the class body
     nonlocals    names declared `nonlocal` in the class body
+    fields       the fields the body declares if the class is a dataclass, in source order
+                 (`scopes.class_fields`)
+    must_attrs   the class attributes the body binds on every path through it, which hide
+                 the bases' attributes of the same name (`scopes.class_must_attrs`)
+    match_args   the names of a literal `__match_args__` that the body binds, or None
+                 (`scopes.class_match_args`)
     """
 
     id: ClassId
@@ -88,6 +125,9 @@ class ClassInfo:
     known_attrs: frozenset[str] = frozenset()  # statically declared / self-assigned attrs
     globals: frozenset[str] = frozenset()  # names declared `global` in the class body
     nonlocals: frozenset[str] = frozenset()  # names declared `nonlocal` in the class body
+    fields: tuple[DataField, ...] = ()
+    must_attrs: frozenset[str] = frozenset()
+    match_args: tuple[str, ...] | None = None
 
 
 @dataclass(eq=False)
@@ -102,6 +142,9 @@ class ModuleInfo:
                     one, otherwise every module-level name that does not start with "_"
     star_externals  external (non-program) modules whose `*` exports are re-exported by this
                     module (directly or transitively, when no literal `__all__` restricts them)
+    future_annotations
+                    True if the module has `from __future__ import annotations`, which keeps
+                    its annotations from being evaluated
     """
 
     name: str
@@ -110,6 +153,7 @@ class ModuleInfo:
     package: bool
     exports: frozenset[str] = frozenset()
     star_externals: frozenset[str] = frozenset()
+    future_annotations: bool = False
 
 
 @dataclass(eq=False)

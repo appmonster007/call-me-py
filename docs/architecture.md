@@ -16,9 +16,9 @@ source text
   │  frontend.build_program(source, filename)  /  frontend.parse_files(paths, search_path)
   ▼
 Program    funcs     FuncId  -> FuncInfo   kind, lexical parent, Sig, locals, globals, nonlocals, owner class
-           classes   ClassId -> ClassInfo  enclosing function, body, known_attrs
+           classes   ClassId -> ClassInfo  enclosing function, body, known_attrs, dataclass fields
            cfgs      FuncId  -> CFG        frontend.build_cfg, one per function
-           modules   name    -> ModuleInfo file, module body, package flag, star exports
+           modules   name    -> ModuleInfo file, module body, package flag, star exports, future import
            entries                         module bodies of the entry files (the roots)
            fingerprint                     sha256 of every file name + source
   │  analysis.solve(prog, state=None, ...)   (pipeline.run_passes with one CallGraphPass)
@@ -69,11 +69,11 @@ not be initialised yet. Each package's `__init__` re-exports its public names.
 
 | Module | Holds |
 |---|---|
-| `program.py` | `Program`, `ModuleInfo`, `FuncInfo`, `ClassInfo`, `Sig`, `MODULE_NAME` |
-| `scopes.py` | `walk_scope`, `scope_locals`, `scope_decls`, `scope_must_writes`, `make_sig`, `pattern_names`, `class_known_attrs` |
+| `program.py` | `Program`, `ModuleInfo`, `FuncInfo`, `ClassInfo`, `DataField`, `Sig`, `MODULE_NAME` |
+| `scopes.py` | `walk_scope`, `outer_parts`, `def_annotations`, `scope_locals`, `comp_frame`, `scope_decls`, `scope_must_writes`, `scope_def_names`, `make_sig`, `pattern_names`, `class_known_attrs`, `class_fields`, `annotation_head` |
 | `sites.py` | `make_site`, `call_sites` |
 | `cfg.py` | `Builder` (`s_<Stmt>`, `expr`, `call_point`, `jump`), `build_cfg` |
-| `builder.py` | `ProgramBuilder` (`add_module`, `link_star_imports`, `finish`), `build_program`, `module_all`, `absolute_module`, `fingerprint` |
+| `builder.py` | `ProgramBuilder` (`add_module`, `link_star_imports`, `finish`), `build_program`, `module_all`, `future_annotations`, `absolute_module`, `fingerprint` |
 | `loader.py` | `_Loader` (`find`, `imports`), `parse_files`, `parse_file`, `entry_module` |
 
 **`stubs/`**: models of builtin and stdlib callables. `__init__.py` imports every stub
@@ -81,7 +81,7 @@ module in registration order and defines `BUILTIN_NAMES`.
 
 | Module | Holds |
 |---|---|
-| `registry.py` | `@stub`, `STUBS`, `Args`, `Host`, `HostState`, `call`, `fold`, `STUB_MODULES`, `METHOD_STUBS`, `shallow`, `boxes_of` |
+| `registry.py` | `@stub`, `STUBS`, `Args`, `Host`, `HostState`, `call`, `fold`, `STUB_MODULES`, `METHOD_STUBS`, `METHOD_KINDS`, `MUTATOR_KINDS`, `shallow`, `holds_box`, `boxes_of` |
 | `builtins.py`, `objects.py`, `containers.py` | builtin functions; classmethod, staticmethod, super, property, object, type; tuple / zip / list / set / dict, container methods, `__import__` |
 | `dataclasses.py`, `functools.py`, `itertools.py`, `contextlib.py`, `collections.py`, `threading.py`, `futures.py`, `asyncio.py` | one stdlib module each (`futures.py` covers `concurrent.futures` and `asyncio.Future`) |
 
@@ -91,9 +91,10 @@ the fixpoint.
 | Module | Holds |
 |---|---|
 | `state.py` | `State`, `Env`, `Writes`, `join_envs`, `mk_closure`, `MAX_DEPTH` |
+| `mro.py` | `compute_mro`: the C3 MROs of a class whose base expressions may each be one of several classes, `Mro`, `MAX_ORDERS` |
 | `interp/` | `Interp`, `analyze`, and the layers below |
 | `pipeline.py` | generic multi-pass fixpoint driver: `Pass`, `PassState`, `Facts`, `run_passes` |
-| `solver.py` | the call graph pass: `init_state`, `visit` (one node), `step` (one round), `confirm_decorators`, `CallGraphPass`, `solve`, `DEFAULT_MAX_CONTEXTS` |
+| `solver.py` | the call graph pass: `init_state`, `visit` (one node, and its fresh callees nested, up to `MAX_NEST` deep), `step` (one round), `confirm_decorators`, `CallGraphPass`, `solve`, `DEFAULT_MAX_CONTEXTS` |
 | `worklist.py` | `solve_worklist`: the same fixpoint, re-analysing only the nodes whose inputs changed (`solver="worklist"`) |
 | `deps.py` | the worklist's dependency keys `DepKey` and its bookkeeping `Deps` |
 
@@ -123,13 +124,14 @@ may live in any layer.
 | 0 | `base.py` | `BaseLayer` | the fields, `__init__`, abstract `eval` and `apply`; `bind_attr`, `LoopFrame` |
 | 1 | `names.py` | `NameLayer` | `bind`, `lookup`, `nonlocal_owner`, `_apply_writes`, `set_attr`, `invoke_data_descriptor_set`, `assign`, `store`, `new_box`, `invoke_dunder`, `iterate` |
 | 2 | `modules.py` | `ModuleLayer` | `run_module`, `module_attr`, `import_any`, `s_Import`, `s_ImportFrom` |
-| 3 | `calls.py` | `CallLayer` | `default_value`, `bind_args`, `instantiate`, `apply` |
-| 4 | `attributes.py` | `AttributeLayer` | `attribute`, `e_Attribute` |
+| 3 | `calls.py` | `CallLayer` | `bind_args`, `instantiate`, `apply` |
+| 4 | `attributes.py` | `AttributeLayer` | `attribute`, `attr_value`, `e_Attribute` |
 | 5 | `expressions.py` | `ExprLayer` | `eval`, `e_<Expr>` for names, lambdas, calls, literals, `await`, `yield`, comprehensions; `_mutate_container` |
 | 6 | `operators.py` | `OperatorLayer` | `e_BinOp`, `e_UnaryOp`, `e_Compare`, `e_Subscript`, `e_FormattedValue`, `s_AugAssign`, `*_DUNDERS` |
 | 7 | `statements.py` | `StmtLayer` | `block`, `generic_stmt`, `s_Assign`, `s_Return`, `s_Raise`, `s_Delete`, `s_Assert`, `run` |
 | 8 | `definitions.py` | `DefLayer` | `s_FunctionDef`, `s_ClassDef`, `_apply_decorator` |
-| 9 | `flow.py` | `FlowLayer` | `_path`, `_meet`, `_loop`, `s_If`, `s_While`, `s_For`, `s_Try`, `s_Match`, `s_With` |
+| 9 | `patterns.py` | `PatternLayer` | `match_pattern`, `_class_pattern`, `_instances_of`, `_positional`, `_match_args` |
+| 10 | `flow.py` | `FlowLayer` | `_path`, `_meet`, `_loop`, `s_If`, `s_While`, `s_For`, `s_Try`, `s_Match`, `s_With` |
 
 A layer that assigns one of `BaseLayer`'s fields declares it again in its class body, as
 basedpyright requires for classes that are not `@final`.
@@ -152,7 +154,7 @@ nesting.
 | `Builtin(name, bound, bound_kw)` | a callable modelled in `stubs/`, or a stub module; `bound` holds pre-bound args (receiver, partial args) | `Interp.lookup` (builtin names), `s_Import*`, stubs |
 | `ClassObj(cls)` | a class object | `Interp.s_ClassDef` |
 | `Instance(cls, alloc)` | objects of `cls` created at allocation site `alloc` | `Interp.instantiate`, `object.__new__` stub, `except ... as e` |
-| `Box(kind, alloc)` | a list, dict, set or stub/widening box created at `alloc`; what is stored into it lives in `State.heap` | literals, comprehensions, `list()` / `dict()` / `set()`, stubs (`shallow`) |
+| `Box(kind, alloc)` | a list, dict, set or stub/widening box created at `alloc`; what is stored into it lives in `State.heap`, a dict's keys under `keys_box(box)` | literals, comprehensions, `list()` / `dict()` / `set()`, stubs (`shallow`) |
 | `BoundMethod(func, receiver)` | `func` with `receiver` bound as first argument | `bind_attr` (`interp/base.py`) on attribute reads |
 | `ClassMethod(func)`, `StaticMethod(func)` | the descriptors | their stubs; also implied for `__init_subclass__` and `__new__` in class bodies |
 | `Super(start, receiver)` | a `super()` proxy | `super` stub |
@@ -199,23 +201,28 @@ contexts.
 | `ret` | `Node -> Vals` | return and yield values |
 | `edges` | `set[Edge]` | call edges found so far |
 | `entry` | `Node -> Env` | entry states of widened contexts |
+| `defaults` | `Closure -> Env` | default values of each closure, evaluated where its def or lambda ran |
 | `class_attrs` | `ClassId -> Env` | class namespace: methods, class attributes, attributes set on the class |
+| `class_must` | `ClassId -> set[str]` | the class attributes the body binds on every path (`ClassInfo.must_attrs`); only these hide the bases' |
 | `inst_attrs` | `Instance -> Env` | attributes of each abstract object |
-| `heap` | `Box -> Vals` | what was stored into each container after it was created |
+| `heap` | `Box -> Vals` | what was stored into each container after it was created, and the keys of each dict (under `keys_box(box)`) |
 | `extern` | `FuncId -> Env` | writes from other scopes: `global` and `nonlocal`, and `module.attr = v` into a module body |
 | `writes` | `Node -> (FuncId -> Env)` | per-node `global`, `nonlocal` and module-attribute writes (direct and transitive), applied back at call sites in flow mode |
-| `bases`, `metaclasses` | `ClassId -> ...` | direct user bases and metaclasses (`State.mro` computes and caches the MRO) |
+| `bases`, `metaclasses` | `ClassId -> ...` | per base expression, the user classes it may be (`None`: no user class), and the direct user metaclasses (`State.mros` computes and caches one MRO per choice of bases, `analysis/mro.py`) |
+| `builtin_bases` | `ClassId -> set[str]` | the `Box` kinds of a class's builtin container bases (`class L(list)`: `list`); an instance of it or of a subclass stands for a box of each kind allocated with it (`State.container_kinds`, `State.backing_boxes`) |
 | `unknown_decos` | `set[tuple[Node, Site]]` | decorator sites confirmed unresolved after fixpoint convergence, treated as identity |
 | `pending_decos` | `set[tuple[Node, Site]]` | transient: decorator sites that evaluated to `EMPTY` in the current round, confirmed into `unknown_decos` once the solver is quiet |
+| `fresh` | `set[Node]` | registered nodes not analysed yet, which `solver.visit` analyses nested when a call reaches them; copied, not saved (a loaded state has none) or compared |
 | `changed` | `bool` | set by any write that grew something during the current round |
 | `deps` | `Deps \| None` | transient: while the worklist solver runs, who read which `DepKey` and which keys grew; not copied, saved or compared |
 
 Writes go through joining helpers, all of which report what grew with `State.grew` (which
-sets `changed`): `register`, `resolve`, `add_class_attr`, `add_inst_attr`, `add_heap`,
-`add_extern`, `add_write`, `add_bases`, `add_metaclass`. `solver.visit` joins `envs`, `ret`
+sets `changed`): `register`, `resolve`, `add_defaults`, `add_class_attr`, `add_inst_attr`,
+`add_heap`, `add_extern`, `add_write`, `add_bases`, `add_builtin_bases`, `add_metaclass`. `solver.visit` joins `envs`, `ret`
 and `edges`. Reads that the worklist solver must know about go through `State.read`, which
-`mro`, `lookup_class_attr`, `has_class_attr`, `class_attr_items`, `has_own_class_attr`,
-`deref` and `union_env` call themselves.
+`mro`, `mros`, `lookup_class_attr`, `surely_has_class_attr`, `class_attr_items`,
+`has_own_class_attr`, `surely_has_own_class_attr`, `container_kinds`, `backing_boxes`,
+`inst_attr`, `deref` and `union_env` call themselves.
 
 ## Where to look
 
@@ -224,21 +231,24 @@ Files are relative to `callme/`; `interp/` is `analysis/interp/`.
 | Question | Look at |
 |---|---|
 | Which callees does a call reach, and what does it return? | `Interp.apply` (`interp/calls.py`) |
-| How are arguments bound (defaults, `*args`, `**kwargs`, wrong arity)? | `Interp.bind_args`, `Interp.default_value` (`interp/calls.py`) |
+| How are arguments bound (defaults, `*args`, `**kwargs`, wrong arity)? | `Interp.bind_args` (`interp/calls.py`), defaults from `State.defaults` (`Interp.s_FunctionDef`, `Interp.e_Lambda`) |
 | How is a name resolved (local, closure, module, builtin)? | `Interp.lookup`, `Interp.bind`, `Interp.nonlocal_owner` (`interp/names.py`) |
 | What value does a `def` or `lambda` produce? | `Interp.s_FunctionDef` (`interp/definitions.py`), `Interp.e_Lambda` (`interp/expressions.py`), `analysis.mk_closure` |
-| How is `obj.attr` read (methods, descriptors, property, `__getattr__`, `super`)? | `Interp.attribute` (`interp/attributes.py`), `bind_attr` (`interp/base.py`) |
+| How is `obj.attr` read (methods, descriptors, property, `__getattr__`, `super`)? | `Interp.attribute`, `Interp.attr_value` (`interp/attributes.py`), `bind_attr` (`interp/base.py`) |
 | How is `obj.attr = v` written? | `Interp.set_attr`, `Interp.invoke_data_descriptor_set` (`interp/names.py`) |
 | What happens when a class is called? | `Interp.apply` (the `ClassObj` branch, metaclass `__call__`), `Interp.instantiate` (`interp/calls.py`) |
 | What happens at a `class` statement? | `Interp.s_ClassDef` (`interp/definitions.py`) |
 | Which dunders does an operator call? | `Interp.e_BinOp`, `e_UnaryOp`, `e_Compare`, `e_Subscript`, `e_FormattedValue`, `s_AugAssign`, `*_DUNDERS` (`interp/operators.py`) |
 | How are iteration and `with` handled? | `Interp.iterate`, `_iter_expr` (`interp/names.py`), `s_For`, `s_With` (`interp/flow.py`) |
 | How are containers handled (append, `d[k] = v`, unpacking, `*xs`)? | `Interp._mutate_container` (`interp/expressions.py`), `store`, `assign` (`interp/names.py`), `State.deref` |
+| Where are the keys of a dict? | `keys_box` (`model/values.py`), `State.dict_keys` / `add_dict_keys` / `elements`, `Interp.iter_split` (`interp/names.py`), `stubs.with_keys` |
+| What does a `match` pattern bind? | `Interp.match_pattern` (`interp/patterns.py`), `ClassInfo.match_args` (`frontend/scopes.class_match_args`), `stubs.dataclass_match_args` |
 | How do branches, loops, `try` and `match` work in flow mode? | `Interp.block` (`interp/statements.py`), `_path`, `_meet`, `_loop`, `s_Try`, `s_Match` (`interp/flow.py`) |
 | When is a new context made, and when is it widened? | `State.resolve`, `analysis.mk_closure` (`MAX_DEPTH`) (`analysis/state.py`) |
-| How are the MRO and class attribute lookups computed? | `State.mro`, `State.lookup_class_attr` (`analysis/state.py`) |
+| How are the MRO and class attribute lookups computed? | `State.mros`, `State.lookup_class_attr` (`analysis/state.py`), `compute_mro` (`analysis/mro.py`), `ClassInfo.must_attrs` (`frontend/scopes.class_must_attrs`) |
 | How does a builtin or stdlib callable behave? | `stubs/`, the module named after its library (the `@stub` registry is in `stubs/registry.py`) |
 | What does one round do, and what is the global loop? | `solver.step`, `pipeline.run_passes` |
+| Why is a new callee analysed in the middle of its caller? | `solver.visit` (`MAX_NEST`), `Interp.visit_fresh` (`interp/base.py`), `State.fresh` |
 | Which nodes does the worklist solver re-analyse, and why? | `worklist.solve_worklist`, `State.read`, `State.grew`, `deps.DepKey` |
 | What are the roots, and what does `include_unreachable` do? | `solver.init_state` |
 | How are locals, signatures and qualnames computed? | `ProgramBuilder.add_module` (`frontend/builder.py`), `scope_locals`, `make_sig` (`frontend/scopes.py`) |
@@ -246,6 +256,7 @@ Files are relative to `callme/`; `interp/` is `analysis/interp/`.
 | What does `import` or `from m import x` bind, and what is `mod.attr`? | `Interp.s_Import`, `s_ImportFrom`, `module_attr`, `run_module` (`interp/modules.py`) |
 | Which names does `from m import *` bind? | `module_all`, `ProgramBuilder.link_star_imports` (`frontend/builder.py`), `ModuleInfo.exports` |
 | What CFG does a statement get? | `Builder.s_<Stmt>`, `Builder.expr` (`frontend/cfg.py`) |
+| Which annotations are evaluated? | `future_annotations` (`frontend/builder.py`), `def_annotations` (`frontend/scopes.py`), `StmtLayer.s_AnnAssign`, `runs_annotations` (`interp/statements.py`), `Builder.s_AnnAssign` (`frontend/cfg.py`) |
 | How are ICFG calls and returns wired? | `ICFG.call_edges`, `return_edges`, `build_icfg` (`output/icfg.py`) |
 | How are labels like `f[x={g}]` built? | `node_label` (`output/callgraph.py`), `model.token_label` |
 | What do the JSON and DOT outputs look like? | `to_dict`, `to_dot`, `to_icfg_dot` (`output/export.py`) |

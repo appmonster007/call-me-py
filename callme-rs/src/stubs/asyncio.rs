@@ -131,7 +131,7 @@ fn queue(it: &mut dyn Host, _a: &Args, site: Site) -> Vals {
 /// Model `q.put(item)` / `q.put_nowait(item)`: store `item` into the queue's box.
 fn queue_put(it: &mut dyn Host, a: &Args, _site: Site) -> Vals {
     let item = a.get(it.values(), 1, None);
-    if item != EMPTY && !it.readonly() {
+    if item != EMPTY {
         for b in boxes_of(it.values(), a.p(0), name!("queue")) {
             it.state().add_heap(b, item);
         }

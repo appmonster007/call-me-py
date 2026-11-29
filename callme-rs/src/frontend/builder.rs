@@ -15,13 +15,35 @@ use crate::model::{ClassId, FuncId, SymId, module_name};
 use crate::syntax::Name;
 use crate::syntax::ast::{Expr, Module, ScopeKey, Stmt};
 use crate::syntax::parse_module;
-use crate::syntax::walk::NodeRef;
+use crate::syntax::walk::{NodeRef, walk};
 
 use super::cfg::build_cfg;
-use super::program::{ClassInfo, FuncInfo, FuncKind, MODULE_NAME, ModuleInfo, NameSet, Program, ScopeNode, Sig};
-use super::scopes::{
-    class_known_attrs, make_sig, outer_parts, scope_decls, scope_locals, scope_must_writes, walk_scope,
+use super::program::{
+    ClassInfo, CompFrame, FuncInfo, FuncKind, MODULE_NAME, ModuleInfo, NameSet, Program, ScopeNode, Sig,
 };
+use super::scopes::{
+    class_fields, class_known_attrs, class_match_args, class_must_attrs, comp_frame, make_sig, outer_parts,
+    scope_decls, scope_def_names, scope_locals, scope_must_writes, walk_scope,
+};
+
+/// Return True if module `body` has `from __future__ import annotations`.
+///
+/// A future import may only come first, after the docstring, so only the leading statements
+/// are read. With it, no annotation of the module is evaluated.
+pub fn future_annotations(body: &[Stmt]) -> bool {
+    for s in body {
+        match s {
+            Stmt::ImportFrom(x) if x.level == 0 && x.module.is_some_and(|m| &*m == "__future__") => {
+                if x.names.iter().any(|a| &*a.name == "annotations") {
+                    return true;
+                }
+            }
+            Stmt::Expr(x) if x.value.as_str_constant().is_some() => {}
+            _ => return false,
+        }
+    }
+    false
+}
 
 /// Return the names a module lists in `__all__`, or None when it has no literal `__all__`.
 ///
@@ -164,6 +186,7 @@ impl ModuleWalk<'_> {
                 _ => NameSet::default(),
             };
             let locals = scope_locals(body.iter().copied(), &params);
+            let def_names = scope_def_names(body.iter().copied(), &locals);
             FuncInfo {
                 id: fid,
                 sym: SymId::new(qualname, self.filename.to_owned(), pos.line, pos.col, self.name),
@@ -176,6 +199,10 @@ impl ModuleWalk<'_> {
                 globals: glob,
                 nonlocals: nonloc,
                 must_writes: must,
+                def_names,
+                comps: FxHashMap::default(),
+                comp_keys: CompFrame::new(),
+                comp_captured: NameSet::default(),
             }
         };
         self.b.funcs.push(info);
@@ -186,34 +213,87 @@ impl ModuleWalk<'_> {
 
     /// Register every function and class found under `node`.
     ///
+    /// Each comprehension's variables are recorded on `parent` (`FuncInfo.comps`), and a
+    /// lambda inside a comprehension records the ones it reads (`FuncInfo.comp_keys`).
+    ///
     /// ```text
     /// prefix  qualname prefix of the scope being walked, e.g. "Outer.make."
     /// parent  function whose code runs `node`
     /// owner   class whose body `node` is directly in, if any
+    /// comps   the comprehension variables visible at `node`, with their keys
     /// ```
-    fn walk(&mut self, node: NodeRef<'_>, prefix: &str, parent: FuncId, owner: Option<ClassId>) {
+    fn walk(
+        &mut self,
+        node: NodeRef<'_>,
+        prefix: &str,
+        parent: FuncId,
+        owner: Option<ClassId>,
+        comps: &[(Name, Name)],
+    ) {
         match node {
+            NodeRef::Expr(e @ (Expr::ListComp(_) | Expr::SetComp(_) | Expr::GeneratorExp(_) | Expr::DictComp(_))) => {
+                let (pos, gens, parts): (_, _, Vec<&Expr>) = match e {
+                    Expr::ListComp(c) | Expr::SetComp(c) | Expr::GeneratorExp(c) => {
+                        (c.pos, &c.generators, vec![&*c.elt])
+                    }
+                    Expr::DictComp(c) => (c.pos, &c.generators, vec![&*c.key, &*c.value]),
+                    _ => unreachable!(),
+                };
+                let frame = comp_frame(pos, gens);
+                let mut inner: CompFrame =
+                    comps.iter().filter(|(n, _)| !frame.iter().any(|(m, _)| m == n)).copied().collect();
+                inner.extend(frame.iter().copied());
+                self.b.funcs[parent.index()].comps.insert(pos, frame);
+                for n in parts {
+                    // in the order of the AST's fields
+                    self.walk(NodeRef::Expr(n), prefix, parent, owner, &inner);
+                }
+                for (i, g) in gens.iter().enumerate() {
+                    self.walk(NodeRef::Expr(&g.target), prefix, parent, owner, &inner);
+                    // the first iterable runs outside
+                    self.walk(NodeRef::Expr(&g.iter), prefix, parent, owner, if i > 0 { &inner } else { comps });
+                    for c in &g.ifs {
+                        self.walk(NodeRef::Expr(c), prefix, parent, owner, &inner);
+                    }
+                }
+            }
             NodeRef::Stmt(Stmt::FunctionDef(d)) => {
                 let fid = self.add(ScopeNode::Def(d.clone()), format!("{prefix}{}", d.name), parent, owner);
                 let inner = format!("{}.", self.b.funcs[fid.index()].sym.qualname);
                 for n in &d.decorator_list {
-                    self.walk(NodeRef::Expr(n), prefix, parent, None);
+                    self.walk(NodeRef::Expr(n), prefix, parent, None, &[]);
                 }
                 for n in &outer_parts(node)[d.decorator_list.len()..] {
                     // lambdas in default values are named def.<lambda>
-                    self.walk(*n, &inner, parent, None);
+                    self.walk(*n, &inner, parent, None, &[]);
                 }
                 for s in &d.body {
-                    self.walk(NodeRef::Stmt(s), &inner, fid, None);
+                    self.walk(NodeRef::Stmt(s), &inner, fid, None, &[]);
                 }
             }
             NodeRef::Expr(Expr::Lambda(l)) => {
                 let fid =
                     self.add(ScopeNode::Lambda(l.clone()), format!("{prefix}<lambda>@{}", l.pos.line), parent, None);
-                for n in outer_parts(node) {
-                    self.walk(n, prefix, parent, None);
+                if !comps.is_empty() {
+                    // the variables its body reads (its defaults run in the parent)
+                    let info = &self.b.funcs[fid.index()];
+                    let mut keys = CompFrame::new();
+                    for n in walk(NodeRef::Expr(&l.body)) {
+                        if let NodeRef::Expr(Expr::Name(x)) = n
+                            && !info.locals.contains(&x.id)
+                            && !keys.iter().any(|(m, _)| *m == x.id)
+                            && let Some(&(_, key)) = comps.iter().find(|(m, _)| *m == x.id)
+                        {
+                            keys.push((x.id, key));
+                        }
+                    }
+                    self.b.funcs[parent.index()].comp_captured.extend(keys.iter().map(|(_, k)| *k));
+                    self.b.funcs[fid.index()].comp_keys = keys;
                 }
-                self.walk(NodeRef::Expr(&l.body), prefix, fid, None);
+                for n in outer_parts(node) {
+                    self.walk(n, prefix, parent, None, comps);
+                }
+                self.walk(NodeRef::Expr(&l.body), prefix, fid, None, &[]);
             }
             NodeRef::Stmt(Stmt::ClassDef(c)) => {
                 let cid = ClassId(u32::try_from(self.b.classes.len()).expect("fewer than 2^32 classes"));
@@ -234,17 +314,20 @@ impl ModuleWalk<'_> {
                     known_attrs: class_known_attrs(&c.body),
                     globals: c_glob,
                     nonlocals: c_nonloc,
+                    fields: class_fields(&c.body),
+                    must_attrs: class_must_attrs(&c.body),
+                    match_args: class_match_args(&c.body),
                 });
                 self.b.class_by_node.insert(c.key, cid);
                 for n in outer_parts(node) {
-                    self.walk(n, prefix, parent, None);
+                    self.walk(n, prefix, parent, None, &[]);
                 }
                 let inner = format!("{prefix}{}.", c.name);
                 for s in &c.body {
-                    self.walk(NodeRef::Stmt(s), &inner, parent, Some(cid));
+                    self.walk(NodeRef::Stmt(s), &inner, parent, Some(cid), &[]);
                 }
             }
-            other => other.for_each_child(&mut |c| self.walk(c, prefix, parent, owner)),
+            other => other.for_each_child(&mut |c| self.walk(c, prefix, parent, owner, comps)),
         }
     }
 }
@@ -278,6 +361,7 @@ impl ProgramBuilder {
             package: true,
             exports: NameSet::default(),
             star_externals: NameSet::default(),
+            future_annotations: false,
         });
         self.modules.insert(name, i);
         i
@@ -296,6 +380,7 @@ impl ProgramBuilder {
         let mod_id = FuncId(u32::try_from(self.funcs.len()).expect("fewer than 2^32 functions"));
         let body: Vec<NodeRef<'_>> = tree.body.iter().map(NodeRef::Stmt).collect();
         let locals = scope_locals(body.iter().copied(), &[]);
+        let def_names = scope_def_names(body.iter().copied(), &locals);
         self.funcs.push(FuncInfo {
             id: mod_id,
             sym: SymId::new(MODULE_NAME.to_owned(), filename.to_owned(), 1, 0, &name),
@@ -308,6 +393,10 @@ impl ProgramBuilder {
             globals: NameSet::default(),
             nonlocals: NameSet::default(),
             must_writes: NameSet::default(),
+            def_names,
+            comps: FxHashMap::default(),
+            comp_keys: CompFrame::new(),
+            comp_captured: NameSet::default(),
         });
         self.by_node.insert(tree.key, mod_id);
         let mut w = ModuleWalk {
@@ -318,7 +407,7 @@ impl ProgramBuilder {
             own_class_globals: NameSet::default(),
         };
         for s in &tree.body {
-            w.walk(NodeRef::Stmt(s), "", mod_id, None);
+            w.walk(NodeRef::Stmt(s), "", mod_id, None, &[]);
         }
         let own = w.own;
         let own_class_globals = w.own_class_globals;
@@ -334,6 +423,7 @@ impl ProgramBuilder {
             package,
             exports: NameSet::default(),
             star_externals: NameSet::default(),
+            future_annotations: future_annotations(&tree.body),
         });
         self.modules.insert(name, i);
         self.sources.insert(filename.to_owned(), source.to_owned());
@@ -434,7 +524,10 @@ impl ProgramBuilder {
     /// (module indices).
     pub fn finish(mut self, entries: &[usize]) -> Program {
         self.link_star_imports();
-        let cfgs = self.funcs.iter().map(build_cfg).collect();
+        let modules = &self.modules;
+        let infos = &self.module_infos;
+        let runs = |f: &FuncInfo| !modules.get(&Name::new(&f.sym.module)).is_some_and(|&i| infos[i].future_annotations);
+        let cfgs = self.funcs.iter().map(|f| build_cfg(f, runs(f))).collect();
         let first = &self.module_infos[entries[0]];
         let file = first.file.clone().expect("entries are files");
         let module = first.func.expect("entries have bodies");

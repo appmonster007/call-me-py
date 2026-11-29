@@ -6,7 +6,7 @@ The `itertools` functions that only filter or slice (`filterfalse`, `takewhile`,
 from __future__ import annotations
 
 from ..model import EMPTY, Alloc, Box, Site, Vals
-from .registry import Args, Host, call, stub
+from .registry import Args, Host, call, stub, with_keys
 
 
 @stub("map")
@@ -14,14 +14,14 @@ def _map(it: Host, a: Args, site: Site) -> Vals:
     """Model `map(f, *iterables)`: call `f` with an element of each iterable; return its results."""
     f = a.get(0)
     if a.star is not None:  # unknown number of iterables
-        return call(it, f, [], site, star=a.rest(1))
-    return call(it, f, a.pos[1:], site)
+        return call(it, f, [], site, star=with_keys(it, a.rest(1)))
+    return call(it, f, [with_keys(it, v) for v in a.pos[1:]], site)
 
 
 @stub("filter", "itertools.filterfalse", "itertools.takewhile", "itertools.dropwhile")
 def _filter(it: Host, a: Args, site: Site) -> Vals:
     """Model `filter(f, xs)` and its itertools variants: call `f` on the elements; return them."""
-    elems = a.get(1)
+    elems = with_keys(it, a.get(1))
     call(it, a.get(0), [elems], site)
     return elems
 
@@ -32,7 +32,7 @@ def _sorted(it: Host, a: Args, site: Site) -> Vals:
 
     Without a key the elements themselves are compared. Return the elements plus a new list `Box`.
     """
-    elems = a.get(0)
+    elems = with_keys(it, a.get(0))
     key = a.kw("key")
     if key:
         keys = call(it, key, [elems], site)
@@ -49,7 +49,7 @@ def _minmax(it: Host, a: Args, site: Site) -> Vals:
     The elements come from the single iterable argument, or from all positional arguments
     when there are several. Return the elements, plus the `default` keyword.
     """
-    elems = a.pos[0] if len(a.pos) == 1 and a.star is None else a.rest(0)
+    elems = with_keys(it, a.pos[0]) if len(a.pos) == 1 and a.star is None else a.rest(0)
     key = a.kw("key")
     if key:
         keys = call(it, key, [elems], site)
@@ -123,14 +123,15 @@ def _hash(it: Host, a: Args, site: Site) -> Vals:
 def _iter(it: Host, a: Args, site: Site) -> Vals:
     """Model `iter(x)` and `iter(callable, sentinel)`.
 
-    The one-argument form returns what `x.__iter__` returns, or `x` itself for non-instances.
-    The two-argument form calls the callable with no arguments and returns its results.
+    The one-argument form returns what `x.__iter__` returns, and the values that stand for
+    their own elements (`Host.iter_step`). The two-argument form calls the callable with no
+    arguments and returns its results.
     """
     if len(a.pos) >= 2:
         return call(it, a.pos[0], [], site)
     v = a.get(0)
-    found, out = it.invoke_dunder(v, "__iter__", [], site)
-    res = out if found else v
+    out, kept = it.iter_step(v, "__iter__", site)
+    res = out | kept
     if a.star is not None:  # `iter(*pair)` may pass (callable, sentinel)
         res |= call(it, v, [], site)
     return res
@@ -138,10 +139,9 @@ def _iter(it: Host, a: Args, site: Site) -> Vals:
 
 @stub("aiter")
 def _aiter(it: Host, a: Args, site: Site) -> Vals:
-    """Model `aiter(x)`: return what `x.__aiter__` returns, or `x` itself for non-instances."""
-    v = a.get(0)
-    found, out = it.invoke_dunder(v, "__aiter__", [], site)
-    return out if found else v
+    """Model `aiter(x)`: return what `x.__aiter__` returns, and what stands for its elements."""
+    out, kept = it.iter_step(a.get(0), "__aiter__", site)
+    return out | kept
 
 
 @stub("next")
@@ -149,21 +149,17 @@ def _next(it: Host, a: Args, site: Site) -> Vals:
     """Model `next(it, default)`: return what `it.__next__` returns, plus `default`.
 
     Values without `__next__`, such as collapsed containers, stand for their own elements and
-    are returned as they are.
+    are returned as they are (`Host.iter_step`), with the keys of dicts (`with_keys`).
     """
-    v = a.get(0)
-    default = a.get(1)
-    found, out = it.invoke_dunder(v, "__next__", [], site)
-    return (out if found else v) | default
+    out, kept = it.iter_step(a.get(0), "__next__", site)
+    return out | with_keys(it, kept) | a.get(1)
 
 
 @stub("anext")
 def _anext(it: Host, a: Args, site: Site) -> Vals:
     """Model `anext(it, default)`: return what `it.__anext__` returns, plus `default`."""
-    v = a.get(0)
-    default = a.get(1)
-    found, out = it.invoke_dunder(v, "__anext__", [], site)
-    return (out if found else v) | default
+    out, kept = it.iter_step(a.get(0), "__anext__", site)
+    return out | kept | a.get(1)
 
 
 @stub("any", "all")
@@ -244,12 +240,9 @@ def _bytes(it: Host, a: Args, site: Site) -> Vals:
 def _reversed(it: Host, a: Args, site: Site) -> Vals:
     """Model `reversed(x)`: call `x.__reversed__` and the `__next__` of what it returns.
 
-    Return the elements that `__next__` yields, or the reversed iterator when it yields
-    nothing known. Without `__reversed__`, return the elements of iterating `x`.
+    Return the elements that `__next__` yields, and what stands for its own elements
+    (`Host.iter_step`). Values without `__reversed__` give the elements of iterating them.
     """
-    v = a.get(0)
-    found, out = it.invoke_dunder(v, "__reversed__", [], site)
-    if found:
-        _, elem = it.invoke_dunder(out, "__next__", [], site)
-        return elem or out
-    return it.iterate(v, site)
+    out, kept = it.iter_step(a.get(0), "__reversed__", site)
+    elem, kept_too = it.iter_step(out, "__next__", site)
+    return elem | kept_too | (it.iterate(kept, site) if kept else EMPTY)

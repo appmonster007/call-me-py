@@ -31,8 +31,14 @@ from . import (
     futures,
     asyncio,
 )
+from .collections import DEFAULTDICT_HOOK
+from .dataclasses import dataclass_match_args
 from .registry import (
+    CONTAINER_BASES,
+    CONTAINER_DUNDERS,
+    METHOD_KINDS,
     METHOD_STUBS,
+    MUTATOR_KINDS,
     STUB_MODULES,
     STUB_PACKAGES,
     STUBS,
@@ -40,11 +46,14 @@ from .registry import (
     Host,
     HostState,
     StubFn,
+    boxes_of,
     call,
     fold,
+    holds_box,
     shallow,
     stub,
     union,
+    with_keys,
 )
 
 # Importing a module registers its stubs. `from m import *` binds a stub module's names in
@@ -54,6 +63,8 @@ MODULES = (builtins, objects, dataclasses, containers, functools, itertools, con
 BUILTIN_NAMES = frozenset(n for n in STUBS if "." not in n and not n.startswith("<"))
 
 __all__ = [
-    "BUILTIN_NAMES", "METHOD_STUBS", "MODULES", "STUB_MODULES", "STUB_PACKAGES", "STUBS", "Args",
-    "Host", "HostState", "StubFn", "call", "fold", "shallow", "stub", "union",
+    "BUILTIN_NAMES", "CONTAINER_BASES", "CONTAINER_DUNDERS", "DEFAULTDICT_HOOK", "METHOD_KINDS",
+    "METHOD_STUBS", "MODULES", "MUTATOR_KINDS", "STUB_MODULES", "STUB_PACKAGES", "STUBS", "Args", "Host",
+    "HostState", "StubFn", "boxes_of", "call", "dataclass_match_args", "fold", "holds_box",
+    "shallow", "stub", "union", "with_keys",
 ]

@@ -16,11 +16,15 @@ pub mod program;
 pub mod scopes;
 pub mod sites;
 
-pub use builder::{ProgramBuilder, absolute_module, build_program, fingerprint, module_all};
+pub use builder::{ProgramBuilder, absolute_module, build_program, fingerprint, future_annotations, module_all};
 pub use cfg::build_cfg;
 pub use loader::{entry_module, parse_file, parse_files};
 pub use program::{
-    Body, ClassInfo, DefaultRef, FuncInfo, FuncKind, MODULE_NAME, ModuleInfo, NameSet, Program, ScopeNode, Sig,
+    Body, ClassInfo, DataField, DefaultRef, FuncInfo, FuncKind, MODULE_NAME, ModuleInfo, NameSet, Program, ScopeNode,
+    Sig,
 };
-pub use scopes::{alias_binding, pattern_names, scope_decls, scope_locals, scope_must_writes, walk_scope};
+pub use scopes::{
+    alias_binding, annotation_head, class_fields, def_annotations, pattern_names, scope_decls, scope_def_names,
+    scope_locals, scope_must_writes, walk_scope,
+};
 pub use sites::{call_sites, make_site};

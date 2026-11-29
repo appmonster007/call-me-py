@@ -3,26 +3,26 @@ zip_longest, product and the combinatorics, and count."""
 from __future__ import annotations
 
 from ..model import EMPTY, Site, Vals
-from .registry import Args, Host, call, fold, stub
+from .registry import Args, Host, call, fold, stub, with_keys
 
 
 @stub("itertools.accumulate")
 def _accumulate(it: Host, a: Args, site: Site) -> Vals:
     """Model `itertools.accumulate(xs, func, initial=...)`: fold `func` over the elements."""
-    elems = a.get(0)
+    elems = with_keys(it, a.get(0))
     return fold(it, a.get(1, "func"), elems | a.kw("initial"), elems, site)
 
 
 @stub("itertools.starmap")
 def _starmap(it: Host, a: Args, site: Site) -> Vals:
     """Model `itertools.starmap(f, xs)`: call `f` with each element unpacked as its arguments."""
-    return call(it, a.get(0), [], site, star=a.get(1))
+    return call(it, a.get(0), [], site, star=with_keys(it, a.get(1)))
 
 
 @stub("itertools.groupby")
 def _groupby(it: Host, a: Args, site: Site) -> Vals:
     """Model `itertools.groupby(xs, key)`: call `key` on the elements; return elements and keys."""
-    elems = a.get(0)
+    elems = with_keys(it, a.get(0))
     keys = call(it, a.get(1, "key"), [elems], site)
     return elems | keys
 

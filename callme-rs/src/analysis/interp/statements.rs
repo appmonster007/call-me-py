@@ -1,7 +1,7 @@
 //! Layer 7 of the interpreter: statements. `block` dispatches on the statement's kind;
 //! assignments, `assert`, `del`, `return`, `raise`, and `run`, which runs the whole body.
 
-use crate::frontend::Body;
+use crate::frontend::{Body, FuncKind};
 use crate::model::{Alloc, EMPTY, SiteKind, Token};
 use crate::name;
 use crate::stubs::Kws;
@@ -53,10 +53,27 @@ impl Interp<'_> {
                 }
             }
             Stmt::AnnAssign(x) => {
-                // an annotation without a value binds nothing
-                if let Some(value) = &x.value {
-                    let v = self.eval(value);
-                    self.assign(&x.target, v);
+                // without a value nothing is bound, but the object of an attribute or subscript
+                // target (and the index) is still evaluated; `T` is evaluated last, and only in
+                // a module or class body (PEP 526 leaves a function's locals alone)
+                match (&x.value, &x.target) {
+                    (Some(value), t) => {
+                        let v = self.eval(value);
+                        self.assign(t, v);
+                    }
+                    (None, Expr::Attribute(a)) => {
+                        self.eval(&a.value);
+                    }
+                    (None, Expr::Subscript(i)) => {
+                        self.eval(&i.value);
+                        self.eval(&i.slice);
+                    }
+                    (None, _) => {}
+                }
+                if (!self.class_stack.is_empty() || matches!(self.info.kind, FuncKind::Module))
+                    && self.runs_annotations()
+                {
+                    self.eval(&x.annotation);
                 }
             }
             Stmt::Assert(x) => {
@@ -88,6 +105,15 @@ impl Interp<'_> {
                 self.generic_stmt(s)
             }
         }
+    }
+
+    /// Return True if this function's module evaluates its annotations.
+    ///
+    /// Only a module with `from __future__ import annotations` does not
+    /// (`ModuleInfo::future_annotations`). The CFG builder makes the same choice, so the call
+    /// sites in annotations exist exactly when they are analysed.
+    pub fn runs_annotations(&self) -> bool {
+        !self.prog.module_of(&self.info.sym).future_annotations
     }
 
     /// Run a statement without its own handler: its expressions, nested statements and handlers.
@@ -179,8 +205,17 @@ impl Interp<'_> {
     }
 
     /// Run the function's body: a lambda's expression becomes its return value.
+    ///
+    /// In flow mode the names that defs bind start out not exact (`holds_its_def`): until its
+    /// def has run, a name holds whatever the caller or an outer scope gave it.
     pub fn run(&mut self) {
         let info = self.info;
+        if self.flow && !info.def_names.is_empty() {
+            let mark = self.inexact();
+            for &key in info.def_names.values() {
+                self.env.insert(key, mark);
+            }
+        }
         match info.body() {
             Body::Expr(e) => self.ret = self.eval(e),
             Body::Stmts(stmts) => self.block(stmts),

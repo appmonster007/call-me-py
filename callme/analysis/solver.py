@@ -25,6 +25,7 @@ from .pipeline import Facts, PassState, run_passes
 from .state import State
 
 DEFAULT_MAX_CONTEXTS = 16
+MAX_NEST = 16  # fresh callees analysed nested inside one another, at most (see `visit`)
 SolverKind = Literal["rounds", "worklist"]  # the fixpoint algorithm of `solve`
 
 
@@ -68,14 +69,34 @@ def init_state(prog: Program, state: State | None = None, *,
     return state
 
 
-def visit(prog: Program, state: State, node: Node) -> bool:
+def visit(prog: Program, state: State, node: Node, depth: int = 0) -> bool:
     """Analyse `node` once and join its environment, return value and call edges into `state`.
 
-    Returns True if any of the three grew. What `analyze` writes directly (contexts, attribute
-    tables, the heap, ...) sets `state.changed` but does not count here. A grown environment
-    or return value is reported to the worklist solver through `State.grew`.
+    Returns True if any of the three grew, and then also sets `state.changed`. What `analyze`
+    writes directly (contexts, attribute tables, the heap, ...) sets `state.changed` but does
+    not count here. A grown environment or return value is reported to the worklist solver
+    through `State.grew`, and the reads are recorded for `node` (`Deps.current`).
+
+    A callee that is still `fresh` when the analysis reaches its call is visited at once,
+    nested in this visit, so its return value is known at the call. Its caller would otherwise
+    go on with partial values, and the contexts it makes from them stay for good. At most
+    `MAX_NEST` visits are nested inside one another; deeper fresh callees wait for the solver.
+
+    depth  how many visits this one is nested in
     """
-    env, ret, calls = analyze(node, state, prog)
+    state.fresh.discard(node)
+    deps = state.deps
+    outer = None
+    if deps is not None:
+        outer, deps.current = deps.current, node
+
+    def nest(callee: Node) -> None:
+        """Visit fresh `callee` nested in this visit."""
+        visit(prog, state, callee, depth + 1)
+
+    env, ret, calls = analyze(node, state, prog, nest=nest if depth < MAX_NEST else None)
+    if deps is not None:
+        deps.current = outer
     changed = False
     old_env = state.envs.get(node, {})
     new_env = dict(old_env)
@@ -96,6 +117,8 @@ def visit(prog: Program, state: State, node: Node) -> bool:
         if edge not in state.edges:
             state.edges.add(edge)
             changed = True
+    if changed:
+        state.changed = True
     return changed
 
 

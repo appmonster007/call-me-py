@@ -12,18 +12,25 @@ and `loader` (`parse_files`). Import the names from this package.
 """
 from __future__ import annotations
 
-from .builder import ProgramBuilder, absolute_module, build_program, fingerprint, module_all
+from .builder import (ProgramBuilder, absolute_module, build_program, fingerprint,
+                      future_annotations, module_all)
 from .cfg import build_cfg
 from .loader import entry_module, parse_file, parse_files
-from .program import MODULE_NAME, ClassInfo, FuncInfo, ModuleInfo, Program, Sig
-from .scopes import pattern_names, scope_decls, scope_locals, scope_must_writes, walk_scope
+from .program import (MODULE_NAME, ClassInfo, CompNode, DataField, FuncInfo, ModuleInfo, Program,
+                      Sig)
+from .scopes import (def_annotations, pattern_names, scope_decls, scope_def_names,
+                     scope_locals, scope_must_writes, walk_scope)
 from .sites import call_sites, make_site
 
 __all__ = [
-    "ProgramBuilder", "absolute_module", "build_program", "fingerprint", "module_all",
+    "ProgramBuilder", "absolute_module", "build_program", "fingerprint", "future_annotations",
+    "module_all",
     "build_cfg",
     "entry_module", "parse_file", "parse_files",
-    "MODULE_NAME", "ClassInfo", "FuncInfo", "ModuleInfo", "Program", "Sig",
-    "pattern_names", "scope_decls", "scope_locals", "scope_must_writes", "walk_scope",
+    "MODULE_NAME", "ClassInfo", "CompNode", "DataField", "FuncInfo", "ModuleInfo", "Program",
+    "Sig",
+    "def_annotations", "pattern_names", "scope_decls", "scope_def_names", "scope_locals",
+    "scope_must_writes",
+    "walk_scope",
     "call_sites", "make_site",
 ]

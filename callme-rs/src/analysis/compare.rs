@@ -155,8 +155,12 @@ impl State {
             )
         };
         let classes = |c: &Canon<'_>, s: &State| sorted(s.class_attrs.iter().map(|(k, e)| (k, c.env(e))).collect());
+        let musts =
+            |s: &State| sorted(s.class_must.iter().map(|(k, m)| (k, sorted(m.iter().copied().collect()))).collect());
         let insts = |c: &Canon<'_>, s: &State| sorted(s.inst_attrs.iter().map(|(t, e)| (c.tok(t), c.env(e))).collect());
         let heap = |c: &Canon<'_>, s: &State| sorted(s.heap.iter().map(|(t, &x)| (c.tok(t), c.vals(x))).collect());
+        let defaults =
+            |c: &Canon<'_>, s: &State| sorted(s.defaults.iter().map(|(t, e)| (c.tok(t), c.env(e))).collect());
         let externs = |c: &Canon<'_>, s: &State| sorted(s.extern_.iter().map(|(f, e)| (f, c.env(e))).collect());
         let writes = |c: &Canon<'_>, s: &State| {
             sorted(
@@ -168,6 +172,8 @@ impl State {
         };
         let metas =
             |s: &State| sorted(s.metaclasses.iter().map(|(k, m)| (k, sorted(m.iter().copied().collect()))).collect());
+        let containers =
+            |s: &State| sorted(s.builtin_bases.iter().map(|(k, m)| (k, sorted(m.iter().copied().collect()))).collect());
         let decos = |c: &Canon<'_>, s: &State| {
             sorted(
                 s.unknown_decos
@@ -184,13 +190,16 @@ impl State {
             && rets(&a, self) == rets(&b, other)
             && edges(&a, self) == edges(&b, other)
             && node_envs(&a, &self.entry) == node_envs(&b, &other.entry)
+            && defaults(&a, self) == defaults(&b, other)
             && classes(&a, self) == classes(&b, other)
+            && musts(self) == musts(other)
             && insts(&a, self) == insts(&b, other)
             && heap(&a, self) == heap(&b, other)
             && externs(&a, self) == externs(&b, other)
             && writes(&a, self) == writes(&b, other)
             && bases(self) == bases(other)
             && metas(self) == metas(other)
+            && containers(self) == containers(other)
             && decos(&a, self) == decos(&b, other)
     }
 }

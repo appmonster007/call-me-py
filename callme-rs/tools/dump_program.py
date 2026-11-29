@@ -57,8 +57,9 @@ def dump(prog: Program) -> list[str]:
         for site in call_sites(prog, f.id):
             out.append(f"  S {site.line}:{site.col} {site.kind} {site.text!r}")
     for c in prog.classes.values():
+        match = "-" if c.match_args is None else ",".join(c.match_args)
         out.append(f"C {c.id.uid} module={c.id.module} parent={c.parent.uid} "
-                   f"known={s(c.known_attrs)}")
+                   f"known={s(c.known_attrs)} must={s(c.must_attrs)} match={match}")
     return out
 
 

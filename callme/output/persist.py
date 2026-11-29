@@ -42,7 +42,9 @@ from ..model import (
     Vals,
 )
 
-FORMAT, VERSION = "callme-state", 5  # v3: flow_sensitive; v4: module tokens; v5: writes, unknown_decos
+# v3: flow_sensitive; v4: module tokens; v5: writes, unknown_decos; v6: defaults;
+# v7: class_must, base slots; v8: builtin_bases
+FORMAT, VERSION = "callme-state", 8
 
 Path = str | os.PathLike[str]
 
@@ -89,14 +91,17 @@ class StateDoc(TypedDict):
     envs: list[tuple[int, EnvDoc]]
     ret: list[tuple[int, Ids]]
     entry: list[tuple[int, EnvDoc]]
+    defaults: list[tuple[int, EnvDoc]]  # closure, default values
     edges: list[tuple[int, SiteRow, int]]  # caller, site, callee
     class_attrs: list[tuple[str, EnvDoc]]
+    class_must: list[tuple[str, list[str]]]  # class uid, sorted attribute names
     inst_attrs: list[tuple[int, EnvDoc]]
     heap: list[tuple[int, Ids]]
     extern: list[tuple[str, EnvDoc]]
     writes: list[tuple[int, list[tuple[str, EnvDoc]]]]
-    bases: list[tuple[str, list[str]]]
+    bases: list[tuple[str, list[list[str | None]]]]  # per base slot, its class uids or null
     metaclasses: list[tuple[str, list[str]]]
+    builtin_bases: list[tuple[str, list[str]]]  # class uid, sorted box kinds
     unknown_decos: list[tuple[int, SiteRow]]  # node, decorator site
 
 
@@ -207,17 +212,22 @@ def state_to_dict(state: State) -> StateDoc:
     edges = sorted((enc.node(e.caller), _site(e.site), enc.node(e.callee)) for e in state.edges)
     return {"format": FORMAT, "version": VERSION, "program": state.program,
             "max_ctx": state.max_ctx, "flow_sensitive": state.flow, "values": enc.values, "order": order,
-            "envs": envs, "ret": ret, "entry": entry, "edges": edges,
+            "envs": envs, "ret": ret, "entry": entry,
+            "defaults": [(enc.tok(t), enc.env(e)) for t, e in state.defaults.items()],
+            "edges": edges,
             "class_attrs": [(c.uid, enc.env(e)) for c, e in state.class_attrs.items()],
+            "class_must": [(c.uid, sorted(m)) for c, m in state.class_must.items()],
             "inst_attrs": [(enc.tok(i), enc.env(e)) for i, e in state.inst_attrs.items()],
             "heap": [(enc.tok(b), enc.toks(v)) for b, v in state.heap.items()],
             "extern": [(f.uid, enc.env(e)) for f, e in state.extern.items()],
             "writes": [(enc.node(n), [(f.uid, enc.env(e))
                                       for f, e in sorted(ws.items(), key=lambda p: p[0].uid)])
                        for n, ws in state.writes.items()],
-            "bases": [(c.uid, [b.uid for b in bs]) for c, bs in state.bases.items()],
+            "bases": [(c.uid, [[None if b is None else b.uid for b in slot] for slot in slots])
+                      for c, slots in state.bases.items()],
             "metaclasses": [(c.uid, sorted(m.uid for m in ms))
                             for c, ms in state.metaclasses.items()],
+            "builtin_bases": [(c.uid, sorted(k)) for c, k in state.builtin_bases.items()],
             "unknown_decos": sorted((enc.node(n), _site(s)) for n, s in state.unknown_decos)}
 
 
@@ -225,7 +235,7 @@ def state_from_dict(prog: Program, d: object) -> State:
     """Decode a `state_to_dict` document, such as one read with `json.load`, for `prog`.
 
     Function and class uids are resolved against `prog`. Raises `ValueError` if the header
-    is not "callme-state" version 5, if the document was produced for another program or
+    is not "callme-state" version 8, if the document was produced for another program or
     version of it (the fingerprints differ), or if a row is malformed or names an unknown
     id.
     """
@@ -327,18 +337,23 @@ def state_from_dict(prog: Program, d: object) -> State:
     state = State(doc["max_ctx"], doc["program"], doc["flow_sensitive"])
     for i in doc["order"]:
         state.register(get(i, Node))
+    state.fresh.clear()  # a saved state's nodes have been analysed
     state.envs = {get(i, Node): env(e) for i, e in doc["envs"]}
     state.ret = {get(i, Node): toks(ids) for i, ids in doc["ret"]}
     state.entry = {get(i, Node): env(e) for i, e in doc["entry"]}
+    state.defaults = {get(i, Closure): env(e) for i, e in doc["defaults"]}
     state.edges = {Edge(get(c, Node), Site(func(uid), line, col, text, kind), get(t, Node))
                    for c, (uid, line, col, text, kind), t in doc["edges"]}
     state.class_attrs = {cls(c): env(e) for c, e in doc["class_attrs"]}
+    state.class_must = {cls(c): set(m) for c, m in doc["class_must"]}
     state.inst_attrs = {get(i, Instance): env(e) for i, e in doc["inst_attrs"]}
     state.heap = {get(i, Box): toks(ids) for i, ids in doc["heap"]}
     state.extern = {func(f): env(e) for f, e in doc["extern"]}
     state.writes = {get(i, Node): {func(f): env(e) for f, e in ws} for i, ws in doc["writes"]}
-    state.bases = {cls(c): tuple(cls(b) for b in bs) for c, bs in doc["bases"]}
+    state.bases = {cls(c): tuple(tuple(None if b is None else cls(b) for b in slot) for slot in slots)
+                   for c, slots in doc["bases"]}
     state.metaclasses = {cls(c): {cls(m) for m in ms} for c, ms in doc["metaclasses"]}
+    state.builtin_bases = {cls(c): set(k) for c, k in doc["builtin_bases"]}
     state.unknown_decos = {(get(n, Node), Site(func(uid), line, col, text, kind))
                            for n, (uid, line, col, text, kind) in doc["unknown_decos"]}
     state.changed = False

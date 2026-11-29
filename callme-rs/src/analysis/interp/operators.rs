@@ -171,6 +171,8 @@ impl Interp<'_> {
                 let nb = self.state.values.of(new_boxes);
                 let combined = self.u(kept, nb);
                 out = self.u(out, combined);
+                let keys = self.state.dict_keys(src); // d1 | d2
+                self.state.add_dict_keys(nb, keys);
             } else if !found {
                 let dl = self.state.deref(left);
                 let elems = if include_right {
@@ -260,8 +262,10 @@ impl Interp<'_> {
     ///
     /// Evaluates the target's subexpressions once before reading its value and writing back.
     /// `+=` and `|=` also store the value's elements into the target's containers, since lists,
-    /// sets and dicts are mutated in place. In flow mode the target keeps its old value too,
-    /// because it still refers to the same container.
+    /// sets and dicts are mutated in place: `xs += d` the keys of a dict (`State::elements`),
+    /// and `d |= e` its values, while `e`'s keys, or the items of pairs, become `d`'s keys. In
+    /// flow mode the target keeps its old value too, because it still refers to the same
+    /// container.
     pub fn s_aug_assign(&mut self, s: &AugAssign) {
         let mut obj = EMPTY;
         let mut slc = EMPTY;
@@ -288,10 +292,17 @@ impl Interp<'_> {
             let (found, r) = self.invoke_dunder(lhs, op, &[rhs], site);
             if found { r } else { self.invoke_dunder(rhs, rop, &[lhs], site).1 }
         };
-        if matches!(s.op, Operator::Add | Operator::BitOr) {
-            // xs += ys / s |= t / d |= e mutate in place
+        if matches!(s.op, Operator::Add) {
+            // xs += ys mutates in place
+            let d = self.state.elements(rhs);
+            self.store(&s.target, lhs, d, false);
+        } else if matches!(s.op, Operator::BitOr) {
+            // s |= t / d |= e mutate in place
             let d = self.state.deref(rhs);
             self.store(&s.target, lhs, d, false);
+            let ks = self.state.dict_keys(rhs);
+            let keys = self.u(d, ks);
+            self.state.add_dict_keys(lhs, keys);
         }
         // flow mode keeps lhs: `xs += ys` rebinds xs to the same (mutated) container
         let keep = if self.flow { lhs } else { EMPTY };
@@ -306,7 +317,10 @@ impl Interp<'_> {
             Expr::Subscript(sub) => {
                 let site = self.site(&s.target, SiteKind::Op);
                 let (found, _) = self.invoke_dunder(obj, name!("__setitem__"), &[slc, new_val], site);
-                self.store(&sub.value, obj, new_val, !found);
+                let backing = self.container_boxes(obj, name!("__setitem__"));
+                let recv = self.u(obj, backing);
+                self.store(&sub.value, recv, new_val, !found);
+                self.state.add_dict_keys(recv, slc);
             }
             _ => self.assign(&s.target, new_val),
         }

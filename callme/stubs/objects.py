@@ -33,8 +33,7 @@ def _classmethod(it: Host, a: Args, site: Site) -> Vals:
             out.add(ClassMethod(t))
     if deep:
         box = Box("widen", Alloc.of(site))
-        if not it.readonly:
-            it.state.add_heap(box, frozenset(deep))
+        it.state.add_heap(box, frozenset(deep))
         out.add(ClassMethod(box))
     return frozenset(out)
 
@@ -53,8 +52,7 @@ def _staticmethod(it: Host, a: Args, site: Site) -> Vals:
             out.add(StaticMethod(t))
     if deep:
         box = Box("widen", Alloc.of(site))
-        if not it.readonly:
-            it.state.add_heap(box, frozenset(deep))
+        it.state.add_heap(box, frozenset(deep))
         out.add(StaticMethod(box))
     return frozenset(out)
 
@@ -148,16 +146,15 @@ def _object_setattr(it: Host, a: Args, site: Site) -> Vals:
     """Model `object.__setattr__(obj, name, value)`, which skips a custom `__setattr__`.
 
     The attribute name is not tracked, so `value` goes to the setter of every data descriptor
-    (a property or an object with `__set__`) found in the classes of `obj`'s MRO.
+    (a property or an object with `__set__`) that a class attribute of `obj` may hold.
     """
     val = a.get(2)
     for obj in a.get(0):
         if isinstance(obj, Instance):
-            seen: set[str] = set()
+            names: dict[str, None] = {}
             for c in it.state.mro(obj.cls):
-                for attr, toks in it.state.class_attr_items(c):
-                    if attr in seen:
-                        continue
-                    seen.add(attr)
-                    it.invoke_data_descriptor_set(obj, toks, val, site)
+                names.update((attr, None) for attr, _ in it.state.class_attr_items(c))
+            for attr in names:
+                toks = it.state.lookup_class_attr(obj.cls, attr)
+                it.invoke_data_descriptor_set(obj, toks, val, site)
     return EMPTY

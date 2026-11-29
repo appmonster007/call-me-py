@@ -891,7 +891,7 @@ def test_max_partial_depth_widening_partials_and_methods() -> None:
         for f in d.values():
             f()
 
-        # Default argument with deep partial (readonly evaluation path).
+        # Default argument with deep partial (evaluated where the def runs).
         def with_default(cb=functools.partial(apply, depth3(leaf_default))):
             return cb()
         with_default()

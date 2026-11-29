@@ -27,7 +27,8 @@ def _starmap(it: Host, a: Args, site: Site) -> Vals:
   - `<name>` is an internal token that user code cannot name.
   - One function may register several names.
 - **Arguments.** `a: Args` holds the abstract arguments, with bound arguments prepended and
-  containers already dereferenced, so "the elements of `xs`" is just `a.get(i)`. The accessors:
+  containers already dereferenced, so "the elements of `xs`" is just `a.get(i)`, except that
+  a dict's elements are its keys: `with_keys(it, a.get(i))` adds them. The accessors:
   - `a.get(i, kw)`: positional `i` or keyword `kw`, falling back to `*` / `**`;
   - `a.kw(name)`: one keyword argument;
   - `a.rest(i)`: positional arguments from `i` on;
@@ -36,13 +37,14 @@ def _starmap(it: Host, a: Args, site: Site) -> Vals:
   - `call(it, f, [args...], site)` invokes the callbacks from the current node at the stub's
     call site.
   - `fold(...)` iterates an accumulator to a fixpoint, as `functools.reduce` does.
-  - `it.invoke_dunder(vals, name, args, site)` and `it.iterate(vals, site)` trigger dunders.
+  - `it.invoke_dunder(vals, name, args, site)` and `it.iterate(vals, site)` trigger dunders;
+    `it.iter_split(vals, site)` keeps the keys of dicts apart, for a stub that builds a dict.
   - `Host` (a Protocol) lists everything a stub may use from the interpreter.
 - **Result.** Return the abstract result, or `EMPTY` if nothing callable comes out. To return
   a new callable, return `Builtin("<name>", bound=(...))` and give `<name>` its own stub, as
   `functools.partial` does.
-- **Methods of builtin values.** Add `"attr": "stub.name"` to `METHOD_STUBS`; the receiver is
-  bound as the first argument.
+- **Methods of builtin values.** Add `"attr": "stub.name"` to `METHOD_STUBS` and the container
+  kinds that have the method to `METHOD_KINDS`; the receiver is bound as the first argument.
 - **Stay finite.** Widen tokens that could nest without bound into heap boxes (`shallow`,
   `MAX_PARTIAL_DEPTH`).
 
@@ -58,23 +60,23 @@ Two places need the change, and both dispatch on the AST node's type name:
    `Vals`; the fallback `generic` evaluates the children and returns `EMPTY`. Statements use
    `Interp.s_<Stmt>`, with `generic_stmt` as the fallback. In flow mode, alternative paths go
    through `_path` and `_meet`, and loops through `_loop`. Put the method in the layer that
-   matches it (expressions, operators, statements, definitions or control flow; see the layer
-   table in [architecture.md](architecture.md)); it may call anything in the layers below.
+   matches it (expressions, operators, statements, definitions, patterns or control flow; see
+   the layer table in [architecture.md](architecture.md)); it may call anything in the layers
+   below.
 
 Rules:
 
 - **Sites.** Build sites with `frontend.make_site(caller, node, kind)`, so that the
   interpreter's `Site` equals the CFG's. Implicit calls use one of the non-syntactic kinds
   (`op`, `attr`, `iter`, `with`, `class`), because they have no CFG point.
-- **Writes.** Write state only through the `State` helpers (`add_*`, `register`, `resolve`),
-  and never when `self.readonly` is set. Read-only mode is used to evaluate default arguments.
+- **Writes.** Write state only through the `State` helpers (`add_*`, `register`, `resolve`).
   A new table, or a new join into one, reports its growth with `State.grew(key)`.
 - **Reads.** Read state through a `State` method that records the read (`lookup_class_attr`,
-  `has_class_attr`, `class_attr_items`, `mro`, `deref`, `union_env`), or call
-  `State.read(key)` before reading a table directly (`envs`, `ret`, `inst_attrs`, ...). The
-  worklist solver re-analyses a node only when something it read grows. A read it was not
-  told about makes it fall back to a full re-run with a `RuntimeWarning`, which fails
-  `tests/test_worklist.py`. Stubs use only the `HostState` methods, which already record
+  `surely_has_class_attr`, `class_attr_items`, `inst_attr`, `mro`, `deref`, `dict_keys`,
+  `union_env`), or call `State.read(key)` before reading a table directly (`envs`, `ret`,
+  `inst_attrs`, ...). The worklist solver re-analyses a node only when something it read grows. A
+  read it was not told about makes it fall back to a full re-run with a `RuntimeWarning`, which
+  fails `tests/test_worklist.py`. Stubs use only the `HostState` methods, which already record
   their reads.
 - **Tests.** `tests/test_cfg.py` checks every case for well-formed CFGs and for edge sites
   that match the listed sites.

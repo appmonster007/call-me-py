@@ -5,9 +5,10 @@ import ast
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Final, override
 
-from ...frontend import make_site
-from ...model import EMPTY, Vals
-from ..state import join_envs, mk_closure
+from ...frontend import CompNode, make_site
+from ...model import EMPTY, Closure, FuncId, Vals
+from ...stubs import MUTATOR_KINDS, boxes_of, holds_box
+from ..state import Env, join_envs, mk_closure
 from .attributes import AttributeLayer
 
 
@@ -40,33 +41,60 @@ class ExprLayer(AttributeLayer):
         """Return the value of a variable that is read; a store or delete target gives `EMPTY`."""
         return self.lookup(e.id) if isinstance(e.ctx, ast.Load) else EMPTY
 
+    def closure_with_defaults(self, fid: FuncId) -> Closure:
+        """Evaluate the default values of function `fid`, record them, and return its closure.
+
+        They are evaluated in source order, positional ones first, in the scope that runs the
+        def or lambda (its class body, comprehension and flow state included), and joined into
+        `State.defaults` under the closure made here, where `bind_args` reads them. In
+        flow-insensitive mode the body re-runs until its environment is stable, so they are kept
+        in `pending_defaults` until then (`analyze`): the values of the earlier runs are partial.
+        """
+        found: Env = {}
+        for name, d in self.prog.funcs[fid].sig.defaults:
+            vals = self.eval(d)
+            if vals:
+                found[name] = vals
+        tok = mk_closure(fid, self.node)
+        if not found:
+            return tok
+        if self.flow:
+            self.state.add_defaults(tok, found)
+            return tok
+        acc = self.pending_defaults.setdefault(tok, {})
+        for name, vals in found.items():
+            acc[name] = acc.get(name, EMPTY) | vals
+        return tok
+
     def e_Lambda(self, e: ast.Lambda) -> Vals:
-        """Evaluate a lambda's default values, then return its closure token."""
-        fid = self.prog.by_node[id(e)]
-        for d in [*e.args.defaults, *[k for k in e.args.kw_defaults if k is not None]]:
-            self.eval(d)
-        return frozenset([mk_closure(fid, self.node)])
+        """Return a lambda's closure token, after recording its default values."""
+        return frozenset([self.closure_with_defaults(self.prog.by_node[id(e)])])
 
     def e_Call(self, e: ast.Call) -> Vals:
         """Evaluate a call: the callee, then the arguments, then the call itself through `apply`.
 
-        For a method call `recv.m(...)` the receiver is evaluated once. If `m` resolves to
-        nothing, the call may be a container method such as `xs.append(f)`, and
-        `_mutate_container` records what it stores.
+        For a method call `recv.m(...)` the receiver is evaluated once. If the receiver holds a
+        container of a kind that has `m` (`MUTATOR_KINDS`), or `m` resolves to nothing, the call
+        may be a container method such as `xs.append(f)`, and `_mutate_container` records what
+        it stores. An instance of a container subclass counts as its boxes, unless a user class
+        defines `m` (`container_boxes`). A call through a name that holds only its
+        own defs (`holds_its_def`) is exact, so it may strongly kill what the callee must write.
         """
         recv: Vals | None = None  # receiver of a method call, evaluated once
+        exact = False
         if isinstance(e.func, ast.Attribute):
             recv = self.eval(e.func.value)
             callee = self.attribute(recv, e.func)
         else:
             callee = self.eval(e.func)
+            exact = isinstance(e.func, ast.Name) and self.holds_its_def(e.func.id)
         pos: list[Vals] = []
         star: Vals | None = None  # None = no */** at the call
         kws: dict[str, Vals] = {}
         kwstar: Vals | None = None
         for a in e.args:
             if isinstance(a, ast.Starred):
-                star = (star or EMPTY) | self.state.deref(self.eval(a.value))
+                star = (star or EMPTY) | self.state.elements(self.eval(a.value))
             elif star is not None:
                 star |= self.eval(a)
             else:
@@ -77,9 +105,14 @@ class ExprLayer(AttributeLayer):
                 kwstar = (kwstar or EMPTY) | self.state.deref(v)
             else:
                 kws[k.arg] = kws.get(k.arg, EMPTY) | v
-        out = self.apply(callee, pos, star, kws, kwstar, make_site(self.info.id, e))
-        if not callee and recv is not None and isinstance(e.func, ast.Attribute):
-            out |= self._mutate_container(e.func.value, recv, e.func.attr, pos, star, kws, kwstar)
+        out = self.apply(callee, pos, star, kws, kwstar, make_site(self.info.id, e), exact=exact)
+        if recv is not None and isinstance(e.func, ast.Attribute):
+            kinds = MUTATOR_KINDS.get(e.func.attr, ())
+            if kinds:  # an instance of a container subclass stands for its boxes
+                recv |= self.container_boxes(recv, e.func.attr)
+            if not callee or holds_box(recv, kinds):
+                out |= self._mutate_container(e.func.value, recv, e.func.attr, pos, star, kws,
+                                              kwstar)
         return out
 
     def _mutate_container(self, target: ast.expr, recv: Vals, method: str, pos: Sequence[Vals],
@@ -88,8 +121,10 @@ class ExprLayer(AttributeLayer):
         """Record the values a container method stores into `recv`, and return the call's result.
 
         Handles `append`, `add`, `extend`, `insert`, `setdefault` and `update`; the stored
-        values are joined into the containers with `store`. Only `setdefault` returns something:
-        the container's elements plus the default. Any other method returns `EMPTY`.
+        values are joined into the containers with `store`, and a dict's new keys into its keys
+        (`State.add_dict_keys`): those of a mapping, or the items of pairs, which `update` may
+        take. Only `setdefault` returns something: the container's elements plus the default.
+        Any other method returns `EMPTY`.
 
         target  the receiver expression, widened when the container has no `Box`
         """
@@ -98,18 +133,24 @@ class ExprLayer(AttributeLayer):
         if method in ("append", "appendleft", "add"):
             added = (pos[0] if pos else EMPTY) | (star or EMPTY)
         elif method in ("extend", "extendleft"):  # takes an iterable: its elements
-            added = d((pos[0] if pos else EMPTY) | (star or EMPTY))
+            added = self.state.elements((pos[0] if pos else EMPTY) | (star or EMPTY))
         elif method == "insert":
             added = (pos[1] if len(pos) > 1 else EMPTY) | (star or EMPTY)
         elif method == "setdefault":
             added = ((pos[1] if len(pos) > 1 else EMPTY)
                      | kws.get("default", EMPTY) | (star or EMPTY) | (kwstar or EMPTY))
             self.store(target, recv, added)
+            self.state.add_dict_keys(recv, (pos[0] if pos else EMPTY) | (star or EMPTY))
             return d(recv) | added
         elif method in ("update", "symmetric_difference_update"):
-            added = d((pos[0] if pos else EMPTY) | (star or EMPTY) | (kwstar or EMPTY))
+            src = (pos[0] if pos else EMPTY) | (star or EMPTY) | (kwstar or EMPTY)
+            added = d(src)
             for v in kws.values():
                 added |= v
+            keys = self.state.dict_keys(src)
+            self.state.add_dict_keys(recv, added | keys)
+            if keys:  # a set takes the keys of a dict
+                self.store(target, frozenset(boxes_of(recv, "set")), keys, fallback=False)
         else:
             return EMPTY
         self.store(target, recv, added)
@@ -162,19 +203,27 @@ class ExprLayer(AttributeLayer):
         return self._union(e.elts)
 
     def e_Dict(self, e: ast.Dict) -> Vals:
-        """Evaluate a dict display: its values, the contents of `**other`, and a new `Box`."""
-        out = self.new_box("dict", e)
+        """Evaluate a dict display: its values, the contents of `**other`, and a new `Box`.
+
+        The keys, and those of `**other`, are stored as the box's keys (`State.add_dict_keys`).
+        """
+        box = self.new_box("dict", e)
+        out = box
+        keys = EMPTY
         for k, v in zip(e.keys, e.values):
             if k is None:  # {**other}
-                out |= self.state.deref(self.eval(v))
+                other = self.eval(v)
+                out |= self.state.deref(other)
+                keys |= self.state.dict_keys(other)
             else:
-                self.eval(k)
+                keys |= self.eval(k)
                 out |= self.eval(v)
+        self.state.add_dict_keys(box, keys)
         return out
 
     def e_Starred(self, e: ast.Starred) -> Vals:  # [*xs]: the elements of xs
-        """Evaluate `*xs` in a display: the elements of `xs`."""
-        return self.state.deref(self.eval(e.value))
+        """Evaluate `*xs` in a display: the elements of `xs` (`State.elements`)."""
+        return self.state.elements(self.eval(e.value))
 
     def e_Await(self, e: ast.Await) -> Vals:
         """Evaluate `await x`: call `__await__` if defined, otherwise return `x` itself."""
@@ -189,47 +238,36 @@ class ExprLayer(AttributeLayer):
         expression itself, the value sent in, is `EMPTY`.
         """
         v = self.eval(e.value)
-        self.ret |= self.state.deref(v) if isinstance(e, ast.YieldFrom) else v
+        self.ret |= self.state.elements(v) if isinstance(e, ast.YieldFrom) else v
         return EMPTY
 
     e_YieldFrom: Final = e_Yield
 
-    def _end_comp(self, saved: dict[str, Vals | None]) -> None:
-        """Restore the variables a comprehension rebound, since its targets have their own scope."""
-        for name, vals in saved.items():
-            if vals is None:
-                self.env.pop(name, None)
-            else:
-                self.env[name] = vals
+    def _end_comp(self, frame: dict[str, str]) -> None:
+        """Drop the variables of a finished comprehension from `env`, as they have their own scope.
 
-    def _run_comp(self, gens: list[ast.comprehension], body: Callable[[], Vals]) -> Vals:
-        """Run comprehension generators and `body`, iterating to a local fixpoint in flow mode.
-
-        The outermost iterable runs once before the loop; target bindings, `if` filters, inner
-        generators and `body` repeat while the enclosing environment grows (e.g. via `:=` or
-        side-effecting calls), then comprehension targets are restored to their prior bindings.
+        In flow-insensitive mode, the variables a lambda reads (`FuncInfo.comp_captured`) stay,
+        since `env` is then the summary that the lambda reads them from.
         """
+        for key in frame.values():
+            if self.flow or key not in self.info.comp_captured:
+                self.env.pop(key, None)
+
+    def _run_comp(self, e: CompNode, body: Callable[[], Vals]) -> Vals:
+        """Run comprehension `e`'s generators and `body`, iterating to a local fixpoint in flow mode.
+
+        The outermost iterable runs once before the loop, in the enclosing scope; then the
+        comprehension's variables are bound under their keys (`FuncInfo.comps`), and target
+        bindings, `if` filters, inner generators and `body` repeat while the enclosing
+        environment grows (e.g. via `:=` or side-effecting calls). At the end the variables
+        are dropped (`_end_comp`).
+        """
+        gens = e.generators
         first_elems = self._iter_expr(gens[0].iter, is_async=bool(gens[0].is_async))
-        if not self.flow:
-            self.assign(gens[0].target, first_elems)
-            for c in gens[0].ifs:
-                self.eval(c)
-            for g in gens[1:]:
-                self.assign(g.target, self._iter_expr(g.iter, is_async=bool(g.is_async)))
-                for c in g.ifs:
-                    self.eval(c)
-            return body()
-        saved: dict[str, Vals | None] = {}
-        for g in gens:
-            for n in ast.walk(g.target):
-                if isinstance(n, ast.Name):
-                    saved.setdefault(n.id, self.env.get(n.id))
-        out = EMPTY
-        head = dict(self.env)
-        while True:
-            self.env = dict(head)
-            self._weak_depth += 1
-            try:
+        frame = self.info.comps[(e.lineno, e.col_offset)]
+        self.comp_stack.append(frame)
+        try:
+            if not self.flow:
                 self.assign(gens[0].target, first_elems)
                 for c in gens[0].ifs:
                     self.eval(c)
@@ -237,20 +275,38 @@ class ExprLayer(AttributeLayer):
                     self.assign(g.target, self._iter_expr(g.iter, is_async=bool(g.is_async)))
                     for c in g.ifs:
                         self.eval(c)
-                out |= body()
-            finally:
-                self._weak_depth -= 1
-            self._end_comp(saved)
-            grown = join_envs([head, self.env])
-            if grown == head:
-                break
-            head = grown
-        self.env = head
-        return out
+                out = body()
+                self._end_comp(frame)
+                return out
+            out = EMPTY
+            head = dict(self.env)
+            while True:
+                self.env = dict(head)
+                self._weak_depth += 1
+                try:
+                    self.assign(gens[0].target, first_elems)
+                    for c in gens[0].ifs:
+                        self.eval(c)
+                    for g in gens[1:]:
+                        self.assign(g.target, self._iter_expr(g.iter, is_async=bool(g.is_async)))
+                        for c in g.ifs:
+                            self.eval(c)
+                    out |= body()
+                finally:
+                    self._weak_depth -= 1
+                self._end_comp(frame)
+                grown = join_envs([head, self.env])
+                if grown == head:
+                    break
+                head = grown
+            self.env = head
+            return out
+        finally:
+            self.comp_stack.pop()
 
     def e_GeneratorExp(self, e: ast.ListComp | ast.SetComp | ast.GeneratorExp) -> Vals:
         """Evaluate a generator expression, or a list or set comprehension's body: its elements."""
-        return self._run_comp(e.generators, lambda: self.eval(e.elt))
+        return self._run_comp(e, lambda: self.eval(e.elt))
 
     def e_ListComp(self, e: ast.ListComp) -> Vals:
         """Evaluate a list comprehension: its elements plus a new list `Box`."""
@@ -261,10 +317,12 @@ class ExprLayer(AttributeLayer):
         return self.e_GeneratorExp(e) | self.new_box("set", e)
 
     def e_DictComp(self, e: ast.DictComp) -> Vals:
-        """Evaluate a dict comprehension: its values plus a new dict `Box`."""
+        """Evaluate a dict comprehension: its values plus a new dict `Box`, which gets the keys."""
+        box = self.new_box("dict", e)
+
         def body() -> Vals:
-            """Evaluate the key for its calls and return the value's tokens."""
-            self.eval(e.key)
+            """Store the key as one of the box's keys and return the value's tokens."""
+            self.state.add_dict_keys(box, self.eval(e.key))
             return self.eval(e.value)
 
-        return self._run_comp(e.generators, body) | self.new_box("dict", e)
+        return self._run_comp(e, body) | box

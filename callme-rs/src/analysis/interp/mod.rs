@@ -26,7 +26,7 @@
 //!
 //! `Interp` is one struct; the Python version's layers are its `impl` blocks, one per module:
 //! `base`, `names`, `modules`, `calls`, `attributes`, `expressions`, `operators`,
-//! `statements`, `definitions` and `flow`.
+//! `statements`, `definitions`, `patterns` and `flow`.
 
 pub mod attributes;
 pub mod base;
@@ -37,6 +37,7 @@ pub mod flow;
 pub mod modules;
 pub mod names;
 pub mod operators;
+pub mod patterns;
 pub mod statements;
 
 use std::sync::Arc;
@@ -60,12 +61,23 @@ use super::state::{DepKey, Env, State, join_envs};
 /// returns the same result.
 ///
 /// Side effects: new callee contexts are registered in `state` (`State::resolve`), and widened
-/// contexts may grow their entry state. The class and instance attribute tables, the heap and
-/// `extern_` (writes through `global` and `nonlocal`) may grow too. The environment, return
+/// contexts may grow their entry state. The class and instance attribute tables, the heap, the
+/// closures' default values and `extern_` (writes through `global` and `nonlocal`) may grow too. The environment, return
 /// value and edges are not written back; `solver::step` joins them.
 ///
-/// env  environment to start from and join; defaults to the one stored for `node` in `state`
-pub fn analyze(node: NodeId, state: &mut State, prog: &Program, env: Option<Env>) -> (Env, Vals, Calls) {
+/// ```text
+/// env   environment to start from and join; defaults to the one stored for `node` in `state`
+/// nest  the depth to visit each `fresh` callee at as soon as it is found, after the
+///       environment so far is joined into `state.envs[node]` (`Interp::visit_fresh`);
+///       `solver::visit_at` passes one, and None nests nothing
+/// ```
+pub fn analyze(
+    node: NodeId,
+    state: &mut State,
+    prog: &Program,
+    env: Option<Env>,
+    nest: Option<usize>,
+) -> (Env, Vals, Calls) {
     let ctx = state.ctx_of(node).clone();
     let func = state.values.node_func(node);
     state.read(DepKey::Entry(node));
@@ -84,7 +96,8 @@ pub fn analyze(node: NodeId, state: &mut State, prog: &Program, env: Option<Env>
     if state.flow {
         // callee writes are applied at call sites; `known` only joins the summary
         let summary = join_envs(&mut state.values, [&start, &ext, &known]);
-        let mut it = Interp::new(prog, state, Some(node), false, None);
+        let mut it = Interp::new(prog, state, node);
+        it.nest = nest;
         it.env = start;
         it.summary = summary;
         it.run();
@@ -97,7 +110,8 @@ pub fn analyze(node: NodeId, state: &mut State, prog: &Program, env: Option<Env>
         }
         return (summary, ret, calls);
     }
-    let mut it = Interp::new(prog, state, Some(node), false, None);
+    let mut it = Interp::new(prog, state, node);
+    it.nest = nest;
     it.env = start;
     for (&name, &vals) in ext.iter().chain(known.iter()) {
         // global / nonlocal writes, then what is already known
@@ -111,11 +125,15 @@ pub fn analyze(node: NodeId, state: &mut State, prog: &Program, env: Option<Env>
         it.run();
         if it.env == snapshot {
             let pending: Vec<Site> = it.empty_decos.iter().copied().collect();
+            let defaults = std::mem::take(&mut it.pending_defaults);
             let (env, ret, calls) = (std::mem::take(&mut it.env), it.ret, std::mem::take(&mut it.calls));
             for site in pending {
                 if !state.unknown_decos.contains(&(node, site)) {
                     state.pending_decos.insert((node, site));
                 }
+            }
+            for (tok, env) in &defaults {
+                state.add_defaults(*tok, env);
             }
             return (env, ret, calls);
         }
@@ -123,12 +141,12 @@ pub fn analyze(node: NodeId, state: &mut State, prog: &Program, env: Option<Env>
 }
 
 impl Host for Interp<'_> {
-    fn info(&self) -> &FuncInfo {
-        self.info
+    fn prog(&self) -> &Program {
+        self.prog
     }
 
-    fn readonly(&self) -> bool {
-        self.readonly
+    fn info(&self) -> &FuncInfo {
+        self.info
     }
 
     fn state(&mut self) -> &mut dyn HostState {
@@ -179,6 +197,14 @@ impl Host for Interp<'_> {
         Interp::iterate(self, iterable, site, is_async)
     }
 
+    fn iter_split(&mut self, iterable: Vals, site: Site) -> (Vals, Vals) {
+        Interp::iter_split(self, iterable, site, false)
+    }
+
+    fn iter_step(&mut self, vals: Vals, name: Name, site: Site) -> (Vals, Vals) {
+        Interp::iter_step(self, vals, name, site)
+    }
+
     fn import_any(&mut self) -> Vals {
         Interp::import_any(self)
     }
@@ -199,16 +225,28 @@ impl HostState for State {
         self.class_attrs.get(cls).is_some_and(|e| e.contains_key(&name))
     }
 
+    fn surely_has_own_class_attr(&mut self, cls: ClassId, name: Name) -> bool {
+        State::surely_has_own_class_attr(self, cls, name)
+    }
+
     fn mro(&mut self, cls: ClassId) -> Arc<[ClassId]> {
         State::mro(self, cls)
     }
 
-    fn add_class_attr(&mut self, cls: ClassId, name: Name, vals: Vals) {
-        State::add_class_attr(self, cls, name, vals);
+    fn mros(&mut self, cls: ClassId) -> Vec<Arc<[ClassId]>> {
+        State::mros(self, cls)
+    }
+
+    fn add_class_attr(&mut self, cls: ClassId, name: Name, vals: Vals, must: bool) {
+        State::add_class_attr(self, cls, name, vals, must);
     }
 
     fn add_inst_attr(&mut self, inst: TokId, name: Name, vals: Vals) {
         State::add_inst_attr(self, inst, name, vals);
+    }
+
+    fn inst_attr(&mut self, inst: TokId, name: Name) -> Vals {
+        State::inst_attr(self, inst, name)
     }
 
     fn add_heap(&mut self, b: TokId, vals: Vals) {
@@ -217,6 +255,18 @@ impl HostState for State {
 
     fn deref(&mut self, vals: Vals) -> Vals {
         State::deref(self, vals)
+    }
+
+    fn dict_keys(&mut self, vals: Vals) -> Vals {
+        State::dict_keys(self, vals)
+    }
+
+    fn add_dict_keys(&mut self, recv: Vals, keys: Vals) {
+        State::add_dict_keys(self, recv, keys);
+    }
+
+    fn container_kinds(&mut self, cls: ClassId) -> Arc<[Name]> {
+        State::container_kinds(self, cls)
     }
 
     fn lookup_class_attr(&mut self, cls: ClassId, name: Name, after: Option<ClassId>) -> Vals {

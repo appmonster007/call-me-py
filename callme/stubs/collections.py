@@ -2,28 +2,42 @@
 ChainMap and namedtuple."""
 from __future__ import annotations
 
+from typing import Final
+
 from ..model import EMPTY, Alloc, Box, Builtin, Site, Vals
+from .containers import new_dict
 from .registry import Args, Host, boxes_of, call, shallow, stub, union
+
+# the name of the hook a defaultdict's value holds, which models `d[k]`; it stands only for a
+# defaultdict, so it is never a dict key (`State.add_dict_keys`)
+DEFAULTDICT_HOOK: Final = "<defaultdict>"
 
 
 @stub("collections.defaultdict")
 def _defaultdict(it: Host, a: Args, site: Site) -> Vals:
-    """Model `collections.defaultdict(default_factory=None, ...)`: dict box plus factory hook."""
-    box = Box("dict", Alloc.of(site))
+    """Model `collections.defaultdict(default_factory=None, ...)`: dict box plus factory hook.
+
+    The other arguments fill it as they fill a `dict` (`new_dict`).
+    """
+    box, vals = new_dict(it, a.rest(1), site)
     factory = shallow(it, a.pos[0] if a.pos else (a.star or EMPTY), site)
-    elems = it.iterate(a.rest(1), site) | union(a.kws.values()) | (a.kwstar or EMPTY)
+    elems = vals | union(a.kws.values()) | (a.kwstar or EMPTY)
     if factory:
-        return elems | frozenset([box, Builtin("<defaultdict>", (factory, frozenset([box])))])
+        return elems | frozenset([box, Builtin(DEFAULTDICT_HOOK, (factory, frozenset([box])))])
     return elems | frozenset([box])
 
 
 @stub("<defaultdict>.__getitem__")
 def _defaultdict_getitem(it: Host, a: Args, site: Site) -> Vals:
-    """Model `d[k]` on a `defaultdict`: call `default_factory()`, store the result, return it."""
+    """Model `d[k]` on a `defaultdict`: call `default_factory()`, store the result, return it.
+
+    `k` becomes one of the keys, as a missing key is inserted.
+    """
     res = call(it, a.pos[0], [], site)
-    if res and not it.readonly:
+    if res:
         for b in boxes_of(a.pos[1], "dict"):
             it.state.add_heap(b, res)
+    it.state.add_dict_keys(a.pos[1], a.get(2))
     return res
 
 
@@ -41,8 +55,9 @@ def _deque(it: Host, a: Args, site: Site) -> Vals:
 
 @stub("collections.OrderedDict", "collections.Counter", "collections.UserDict")
 def _dict_like(it: Host, a: Args, site: Site) -> Vals:
-    """Model dict-like classes in `collections`: elements plus a mutable dict box."""
-    return it.iterate(a.all(), site) | frozenset([Box("dict", Alloc.of(site))])
+    """Model dict-like classes in `collections`: a mutable dict box filled as `dict` does."""
+    box, vals = new_dict(it, a.all(), site)
+    return vals | frozenset([box])
 
 
 @stub("collections.UserList")

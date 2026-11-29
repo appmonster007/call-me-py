@@ -1,6 +1,7 @@
 """Step 2: abstract interpretation of every (function, context) node to a global fixpoint.
 
-The modules: `state` (`State`, the global tables), `interp` (`Interp`, which runs one node,
+The modules: `state` (`State`, the global tables), `mro` (the MROs a class may have, used by
+`State`), `interp` (`Interp`, which runs one node,
 and `analyze`), `pipeline` (the generic multi-pass driver), `solver` (the call graph pass,
 `solve`, round by round), `worklist` (the same fixpoint, visiting only the nodes whose inputs
 changed) and `deps` (the worklist's dependency keys). Import the names from this package.

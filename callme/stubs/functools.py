@@ -17,13 +17,14 @@ from .registry import (
     shallow,
     stub,
     union,
+    with_keys,
 )
 
 
 @stub("functools.reduce")
 def _reduce(it: Host, a: Args, site: Site) -> Vals:
     """Model `functools.reduce(f, xs, initial)`: fold `f` over the elements (see `fold`)."""
-    elems = a.get(1)
+    elems = with_keys(it, a.get(1))
     return fold(it, a.get(0), elems | a.get(2, "initial"), elems, site)
 
 
@@ -108,8 +109,7 @@ def make_partial(it: Host, fn_vals: Vals, pos: Sequence[Vals], star: Vals | None
             emit(frozenset([t]), list(rest), dict(kw_map), False, EMPTY)
     if deep_fns:
         box = Box("widen:fn", Alloc.of(site))
-        if not it.readonly:
-            it.state.add_heap(box, frozenset(deep_fns))
+        it.state.add_heap(box, frozenset(deep_fns))
         emit(frozenset([box]), list(rest), dict(kw_map), False, EMPTY)
     return frozenset(out)
 
@@ -196,7 +196,7 @@ def _make_singledispatch(it: Host, a: Args, site: Site, kind: str) -> Vals:
     """Allocate a `singledispatch` registry box holding the default function, and return `kind`."""
     box = Box("singledispatch", Alloc.of(site))
     fn = a.get(0)
-    if fn and not it.readonly:
+    if fn:
         it.state.add_heap(box, fn)
     return frozenset([Builtin(kind, (frozenset([box]),))])
 
@@ -225,15 +225,14 @@ def _singledispatch_register(it: Host, a: Args, _site: Site) -> Vals:
     boxes = boxes_of(a.pos[0], "singledispatch")
     if len(a.pos) >= 3 or "func" in a.kws:
         impl = a.get(2, "func")
-        if impl and not it.readonly:
+        if impl:
             for b in boxes:
                 it.state.add_heap(b, impl)
         return impl
     arg = a.get(1)
     if _is_dispatch_fn(arg):
-        if not it.readonly:
-            for b in boxes:
-                it.state.add_heap(b, arg)
+        for b in boxes:
+            it.state.add_heap(b, arg)
         return arg
     return frozenset([Builtin("<singledispatch_deco>", (frozenset(boxes),))])
 
@@ -242,7 +241,7 @@ def _singledispatch_register(it: Host, a: Args, _site: Site) -> Vals:
 def _singledispatch_deco(it: Host, a: Args, _site: Site) -> Vals:
     """Model applying `@fn.register(cls)` to an implementation function: store and return it."""
     impl = a.get(1)
-    if impl and not it.readonly:
+    if impl:
         for b in boxes_of(a.pos[0], "singledispatch"):
             it.state.add_heap(b, impl)
     return impl

@@ -142,8 +142,10 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; margin-
   <section class="card" aria-labelledby="h-work">
     <h2 id="h-work">Work done</h2>
     <p class="note">A <em>visit</em> is one call of <code>solver.visit</code>, which analyses one node: one
-      function in one context. Both solvers stop after a full round that changes nothing. The worklist
-      solver also runs again in the pipeline's last round, which starts with every node queued.</p>
+      function in one context. A callee that has never been analysed is visited at once, nested in the
+      visit that calls it, so its return value is known at the call. Both solvers stop after a full round
+      that changes nothing. The worklist solver also runs again in the pipeline's last round, which
+      starts with every node queued.</p>
     <table class="stats" id="stats"></table>
   </section>
 
@@ -206,6 +208,7 @@ const WASH = {rounds: '--w1', worklist: '--w2'};
 const KIND = {
   ret: 'return value of', env: 'environment of', entry: 'entry state of', writes: 'writes of',
   contexts: 'contexts of', func_env: 'environments of', extern: 'writes from outside into',
+  defaults: 'default values of',
   class: 'attributes of class', hierarchy: 'class hierarchy', inst: 'attributes of', heap: 'contents of',
 };
 const FROM_QUEUE = new Set(['queue', 'decorators', 'requeue']);
@@ -225,14 +228,18 @@ const sv = (tag, attrs) => {
   return e;
 };
 
-// ---- derived data: visit = [node, phase, changed, grew, new, edges, queued] ----
+// ---- derived data: visit = [node, phase, changed, grew, new, edges, queued, depth] ----
 const runs = T.solvers.map(S => {
   const V = S.visits, n = V.length;
   const m = {edges: new Int32Array(n + 1), nodes: new Int32Array(n + 1), growth: new Int32Array(n + 1)};
   m.nodes[0] = S.roots.length;
-  let last = 0, useful = 0;
+  let last = 0, useful = 0, nested = 0;
+  const parent = new Int32Array(n).fill(-1), open = [];  // the visit each nested one runs in
   for (let i = 0; i < n; i++) {
     const v = V[i];
+    open.length = v[7];
+    if (v[7]) { parent[i] = open[v[7] - 1]; nested++; }
+    open.push(i);
     m.edges[i + 1] = m.edges[i] + v[5];
     m.nodes[i + 1] = m.nodes[i] + v[4].length;
     m.growth[i + 1] = m.growth[i] + v[3].length;
@@ -246,7 +253,8 @@ const runs = T.solvers.map(S => {
   const seen = new Int32Array(N).fill(-1);  // visits done when the node first exists
   S.roots.forEach(x => { seen[x] = 0; });
   V.forEach((v, i) => v[4].forEach(x => { if (seen[x] < 0) seen[x] = i + 1; }));
-  return {...S, n, m, last, useful, seen, runsTotal: Math.max(0, ...S.phases.map(p => p.run))};
+  return {...S, n, m, last, useful, nested, parent, seen,
+          runsTotal: Math.max(0, ...S.phases.map(p => p.run))};
 });
 const maxVisits = Math.max(1, ...runs.map(r => r.n));
 
@@ -297,7 +305,8 @@ function listText(items, max) {
 }
 function visitLines(r, i) {
   const v = r.visits[i], out = [];
-  if (!v[2]) return {node: T.nodes[v[0]][0], lines: ['Changed nothing.'], changed: false};
+  if (v[7]) out.push(`Nested in the visit of ${T.nodes[r.visits[r.parent[i]][0]][0]}, which calls it.`);
+  if (!v[2]) return {node: T.nodes[v[0]][0], lines: [...out, 'Changed nothing.'], changed: false};
   // new contexts are listed below; a function's environments grow with a node's environment
   const parts = v[3].filter(k => !['contexts', 'func_env'].includes(T.keys[k][0])).map(keyText);
   if (parts.length) out.push('Grew: ' + listText(parts, 5) + '.');
@@ -342,6 +351,7 @@ function queuedLine(r, i) {
   const ms = s => s == null ? 'not measured' : s < 1 ? `${(s * 1000).toFixed(1)} ms` : `${s.toFixed(2)} s`;
   const rows = [
     ['Node visits', r => fmt(r.n)],
+    ['Nested in another visit', r => `${fmt(r.nested)} (${pct(r.nested, r.n)})`],
     ['Visits that changed something', r => `${fmt(r.useful)} (${pct(r.useful, r.n)})`],
     ['Visits until the last change', r => fmt(r.last)],
     ['Visits after it, only confirming', r => fmt(r.n - r.last)],
@@ -514,7 +524,7 @@ const maps = runs.map(r => {
       t.appendChild(el('div', 'head', `visit ${fmt(i + 1)} · ${phaseLabel(p)}`));
       t.appendChild(el('div', 'val mono', d.node));
       for (const s of d.lines) t.appendChild(el('div', 'dim', s));
-      if (FROM_QUEUE.has(p.kind)) t.appendChild(el('div', 'dim', queuedLine(r, i)));
+      if (FROM_QUEUE.has(p.kind) && !v[7]) t.appendChild(el('div', 'dim', queuedLine(r, i)));
     });
   });
   canvas.addEventListener('pointerleave', hideTip);
@@ -613,7 +623,7 @@ function stateAt(r, k) {
   for (let i = 0; i < k; i++) {
     const v = r.visits[i], p = r.phases[v[1]];
     if (p.start === i) q.push(...p.queued);
-    if (FROM_QUEUE.has(p.kind)) head++;
+    if (FROM_QUEUE.has(p.kind) && !v[7]) head++;
     q.push(...v[6]);
   }
   return q.slice(head);
@@ -635,7 +645,7 @@ function renderPanel(P) {
     what.append(document.createTextNode('Analysed '), el('code', '', d.node));
     const ul = el('ul');
     for (const s of d.lines) ul.appendChild(el('li', '', s));
-    if (FROM_QUEUE.has(p.kind)) ul.appendChild(el('li', '', queuedLine(r, i)));
+    if (FROM_QUEUE.has(p.kind) && !cur[7]) ul.appendChild(el('li', '', queuedLine(r, i)));
     P.ev.append(what, ul);
   }
   let queued = new Set();

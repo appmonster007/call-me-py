@@ -25,6 +25,8 @@ pub enum DepKey {
     FuncEnv(FuncId),
     /// the writes from other scopes into a function
     Extern(FuncId),
+    /// the default values of a closure token
+    Defaults(TokId),
     /// the attributes defined on a class itself
     Class(ClassId),
     /// every base and metaclass relation, which the MROs follow
@@ -46,6 +48,7 @@ impl DepKey {
             DepKey::Contexts(_) => "contexts",
             DepKey::FuncEnv(_) => "func_env",
             DepKey::Extern(_) => "extern",
+            DepKey::Defaults(_) => "defaults",
             DepKey::Class(_) => "class",
             DepKey::Hierarchy => "hierarchy",
             DepKey::Inst(_) => "inst",
@@ -57,7 +60,7 @@ impl DepKey {
 /// What the worklist solver tracks while it runs: who read which key, and what grew.
 #[derive(Clone, Default, Debug)]
 pub struct Deps {
-    /// the node being analysed, whose reads are recorded
+    /// the node being analysed, whose reads are recorded (set by `solver::visit_at`)
     pub current: Option<NodeId>,
     /// the nodes that read each key
     pub readers: FxHashMap<DepKey, FxHashSet<NodeId>>,

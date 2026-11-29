@@ -1,9 +1,12 @@
 //! Layer 4 of the interpreter: attribute reads. Methods and binding, descriptors and
 //! properties, `__getattr__`, `super()`, module attributes and stub methods.
 
-use crate::model::{Alloc, ClassId, EMPTY, SiteKind, TokId, Token, Vals};
+use crate::model::{Alloc, ClassId, EMPTY, Site, SiteKind, TokId, Token, Vals};
 use crate::name;
-use crate::stubs::{BUILTIN_NAMES, Kws, METHOD_STUBS, STUB_MODULES, STUB_PACKAGES, STUBS, shallow};
+use crate::stubs::{
+    BUILTIN_NAMES, CONTAINER_DUNDERS, Kws, METHOD_KINDS, METHOD_STUBS, STUB_MODULES, STUB_PACKAGES, STUBS, holds_box,
+    shallow,
+};
 use crate::syntax::Name;
 use crate::syntax::ast::{Attribute, Expr};
 
@@ -20,7 +23,7 @@ impl Interp<'_> {
     fn has_instance_attr(&mut self, inst: TokId, cls: ClassId, attr: Name) -> bool {
         self.state.read(DepKey::Inst(inst));
         if self.state.inst_attrs.get(inst).is_some_and(|a| a.contains_key(&attr))
-            || self.state.has_class_attr(cls, attr)
+            || self.state.surely_has_class_attr(cls, attr)
         {
             return true;
         }
@@ -37,7 +40,16 @@ impl Interp<'_> {
         self.attribute(v, outer, e)
     }
 
-    /// Return the value of `<receiver>.attr` for the already evaluated receiver values `v`.
+    /// Return the value of attribute expression `outer` (`e`) for the evaluated receiver
+    /// values `v`.
+    ///
+    /// The implicit calls are made at `outer`'s "attr" site (`attr_value`).
+    pub fn attribute(&mut self, v: Vals, outer: &Expr, e: &Attribute) -> Vals {
+        let site = self.site(outer, SiteKind::Attr);
+        self.attr_value(v, e.attr, site)
+    }
+
+    /// Return the value of attribute `attr` of the already evaluated receiver values `v`.
     ///
     /// Follows Python's attribute rules on each token. On a class: descriptor `__get__`,
     /// classmethod and staticmethod binding, then metaclass attributes. On an instance: its own
@@ -45,13 +57,15 @@ impl Interp<'_> {
     /// `__get__`, then `__getattr__` when nothing else defines the name. On `super()`: the MRO
     /// after the start class, for classes and for metaclasses. On a module: its global or
     /// submodule of that name (`module_attr`). Builtin method names in `METHOD_STUBS` become
-    /// their stub, bound to the receiver, when nothing else matched.
+    /// their stub, bound to the receiver, when the receiver holds a container of a kind that has
+    /// the method (`METHOD_KINDS`), or when nothing else matched. An instance of a container
+    /// subclass, or `super()` in one, counts as the boxes it stands for (`container_boxes`),
+    /// and `super()` there also reaches the container's `__init__`, `__setitem__`,
+    /// `__getitem__`, `__iter__` and `__new__` (`CONTAINER_DUNDERS`, `<container_new>`).
     ///
-    /// outer  the attribute expression itself, which names the implicit call site
+    /// site  where the property getters, `__get__` and `__getattr__` it calls are called from
     #[allow(clippy::too_many_lines)]
-    pub fn attribute(&mut self, v: Vals, outer: &Expr, e: &Attribute) -> Vals {
-        let site = self.site(outer, SiteKind::Attr);
-        let attr = e.attr;
+    pub fn attr_value(&mut self, v: Vals, attr: Name, site: Site) -> Vals {
         let mut out: Vec<TokId> = Vec::new();
         self.weak_depth += 1;
         for &t in self.toks(v).iter() {
@@ -155,7 +169,7 @@ impl Interp<'_> {
                         let b = self.bind_one(attr_tok, cls, t);
                         out.extend(self.toks(b).iter());
                     }
-                    if !self.state.has_class_attr(cls, attr) {
+                    if !self.state.surely_has_class_attr(cls, attr) {
                         for m in self.state.get_metaclasses(cls) {
                             let found = self.state.lookup_class_attr(m, attr, None);
                             for &attr_tok in self.toks(found).iter() {
@@ -253,12 +267,29 @@ impl Interp<'_> {
                         }
                     } else {
                         let found = self.state.lookup_class_attr(recv_cls, attr, Some(start));
+                        let boxes = if found == EMPTY && CONTAINER_DUNDERS.contains_key(&attr) {
+                            let sup = self.single(t);
+                            self.container_boxes(sup, attr)
+                        } else {
+                            EMPTY
+                        };
                         if found != EMPTY {
                             let b = self.bind_all(found, recv_cls, receiver);
                             out.extend(self.toks(b).iter());
-                        } else if &*attr == "__new__" {
+                        } else if boxes != EMPTY {
                             out.push(self.state.values.tok(Token::Builtin {
-                                name: name!("object.__new__"),
+                                name: CONTAINER_DUNDERS[&attr],
+                                bound: vec![boxes].into(),
+                                bound_kw: Vec::new().into(),
+                            }));
+                        } else if &*attr == "__new__" {
+                            let n = if self.state.container_kinds(recv_cls).is_empty() {
+                                name!("object.__new__")
+                            } else {
+                                name!("<container_new>")
+                            };
+                            out.push(self.state.values.tok(Token::Builtin {
+                                name: n,
                                 bound: Vec::new().into(),
                                 bound_kw: Vec::new().into(),
                             }));
@@ -276,16 +307,22 @@ impl Interp<'_> {
             }
         }
         self.weak_depth -= 1;
-        if out.is_empty()
-            && let Some(&stub) = METHOD_STUBS.get(&attr)
-        {
-            // xs.sort(key=...), d.get(k, default)
-            let recv = shallow(self, v, site);
-            out.push(self.state.values.tok(Token::Builtin {
-                name: stub,
-                bound: vec![recv].into(),
-                bound_kw: Vec::new().into(),
-            }));
+        // xs.sort(key=...), d.get(k, default): on a container, or when nothing else matched
+        if let Some(&stub) = METHOD_STUBS.get(&attr) {
+            let mut recv = v;
+            let boxes = self.container_boxes(v, attr); // container subclass instances, super()
+            if boxes != EMPTY {
+                let plain = self.state.values.filter(v, |vs, t| !matches!(vs.get(t), Token::Super { .. }));
+                recv = self.u(plain, boxes);
+            }
+            if out.is_empty() || holds_box(&self.state.values, recv, &METHOD_KINDS[&attr]) {
+                let recv = shallow(self, recv, site);
+                out.push(self.state.values.tok(Token::Builtin {
+                    name: stub,
+                    bound: vec![recv].into(),
+                    bound_kw: Vec::new().into(),
+                }));
+            }
         }
         self.state.values.of(out)
     }

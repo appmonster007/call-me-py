@@ -74,9 +74,10 @@ def test_conflicting_flow_sensitivity_rejected() -> None:
 # ------------------------------------------------------------ program identity
 from callme import CallGraphPass, analyze_file, run_passes
 from callme.__main__ import main as cli
+import callme.analysis.solver as solver_mod
 from callme.analysis import Facts, PassState, State, init_state
 from callme.frontend import Program
-from callme.model import FuncId
+from callme.model import Closure, FuncId
 from callme.output import (build_callgraph, facts_from_dict, facts_to_dict, icfg_from_state,
                            load_state, save_state, state_from_dict, state_to_dict)
 
@@ -177,6 +178,52 @@ def test_analyze_only_registers_contexts() -> None:
     analyze(s.order[0], s, prog)
     assert len(s.order) == 2  # f[g={h}] registered ...
     assert not s.envs and not s.ret and not s.edges  # ... but nothing written back
+
+
+# ------------------------------------------------------------ nested first visits
+STALE = "def make():\n    return g\ndef g(): pass\ndef use(cb):\n    cb()\nuse(make())\n"
+
+
+def _cb_contexts(prog: Program, flow: bool) -> set[frozenset[str]]:
+    """Return, per context of `use` after solving, the functions its `cb` holds."""
+    s = solve(prog, flow_sensitive=flow)
+    return {frozenset(t.func.qualname for t in dict(n.ctx.params).get("cb", ()) if isinstance(t, Closure))
+            for n in s.order if n.func.qualname == "use"}
+
+
+@pytest.mark.parametrize("flow", [True, False], ids=["flow", "fi"])
+def test_fresh_callee_is_analysed_before_its_caller_goes_on(flow: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`make()` is visited nested, so `use` is entered once, with `cb={g}`, and not first with nothing."""
+    prog = build_program(STALE, "t.py")
+    assert _cb_contexts(prog, flow) == {frozenset({"g"})}
+    monkeypatch.setattr(solver_mod, "MAX_NEST", 0)  # without nesting the stale context stays
+    assert _cb_contexts(prog, flow) == {frozenset(), frozenset({"g"})}
+
+
+@pytest.mark.parametrize("path", CASES, ids=lambda p: p.stem)
+def test_function_edges_do_not_depend_on_the_nesting_cap(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stale contexts are extra contexts, not extra function edges, on the cases: a difference
+    means a nested visit lost or invented a call."""
+    prog = parse_file(path)
+
+    def edges() -> set[tuple[FuncId, FuncId]]:
+        return {(e.caller.func, e.callee.func) for e in solve(prog, include_unreachable=True).edges}
+
+    nested = edges()
+    for cap in (0, 1):
+        monkeypatch.setattr(solver_mod, "MAX_NEST", cap)
+        assert edges() == nested, cap
+
+
+def test_fresh_holds_the_nodes_not_analysed_yet(tmp_path: Path) -> None:
+    prog = build_program(STALE, "t.py")
+    s = init_state(prog, include_unreachable=True)
+    assert s.fresh == set(s.order) and s.copy().fresh == s.fresh
+    solved = solve(prog, s)
+    assert not solved.fresh
+    analyze(s.order[0], s, prog)  # analyze alone visits nothing, so what it registers stays fresh
+    assert s.fresh == set(s.order)
+    assert not state_from_dict(prog, json.loads(json.dumps(state_to_dict(solved)))).fresh
 
 
 # ------------------------------------------------------------ pipeline

@@ -8,7 +8,7 @@ use crate::syntax::Name;
 use super::objects::property_fn;
 use super::registry::{
     Args, Host, Kws, MAX_PARTIAL_ARGS, MAX_PARTIAL_DEPTH, Registry, boxes_of, builtin, builtin_val, call, fold,
-    shallow, shallow_kind,
+    shallow, shallow_kind, with_keys,
 };
 
 /// Register this module's stubs, in the Python version's order.
@@ -47,8 +47,9 @@ pub fn register(r: &mut Registry) {
 
 /// Model `functools.reduce(f, xs, initial)`: fold `f` over the elements (see `fold`).
 fn reduce(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let elems = a.get(it.values(), 1, None);
+    let elems = with_keys(it, elems);
     let v = it.values();
-    let elems = a.get(v, 1, None);
     let initial = a.get(v, 2, Some(name!("initial")));
     let acc = v.union(elems, initial);
     let f = a.get(v, 0, None);
@@ -179,9 +180,7 @@ pub fn make_partial(
             let dv = v.of(deep_fns);
             (b, dv)
         };
-        if !it.readonly() {
-            it.state().add_heap(b, deep_vals);
-        }
+        it.state().add_heap(b, deep_vals);
         let v = it.values();
         let f = v.single(b);
         emit(v, &mut out, f, rest, kw_map, false, EMPTY);
@@ -292,7 +291,7 @@ fn make_singledispatch(it: &mut dyn Host, a: &Args, site: Site, kind: Name) -> V
     let v = it.values();
     let b = v.tok(Token::Box { kind: name!("singledispatch"), alloc: Alloc::of(&site) });
     let f = a.get(v, 0, None);
-    if f != EMPTY && !it.readonly() {
+    if f != EMPTY {
         it.state().add_heap(b, f);
     }
     let v = it.values();
@@ -315,9 +314,9 @@ fn call_singledispatch(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     it.apply(a.p(0), a.from(1), a.star, &a.kws, a.kwstar, site)
 }
 
-/// Join `impl_` into every registry box in `boxes`, unless in read-only mode.
+/// Join `impl_` into every registry box in `boxes`.
 fn store_impl(it: &mut dyn Host, boxes: &[TokId], impl_: Vals) {
-    if impl_ != EMPTY && !it.readonly() {
+    if impl_ != EMPTY {
         for &b in boxes {
             it.state().add_heap(b, impl_);
         }

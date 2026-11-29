@@ -158,7 +158,7 @@ impl<'p> Tables<'p> {
             }
             DepKey::Contexts(f) | DepKey::FuncEnv(f) | DepKey::Extern(f) => (Target::Func(f), self.func(f)),
             DepKey::Class(c) => (Target::Class(c), self.prog.class_sym(c).render(self.style).to_owned()),
-            DepKey::Inst(t) | DepKey::Heap(t) => {
+            DepKey::Inst(t) | DepKey::Heap(t) | DepKey::Defaults(t) => {
                 (Target::Tok(tok_key(r.values, t)), r.values.label(self.prog, t, self.style))
             }
             DepKey::Hierarchy => (Target::None, String::new()),
@@ -197,6 +197,7 @@ impl<'p> Tables<'p> {
                     self.node_list(&mut r, &v.new),
                     v.edges.into(),
                     self.node_list(&mut r, &v.queued),
+                    v.depth.into(),
                 ])
             })
             .collect();

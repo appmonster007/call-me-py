@@ -100,7 +100,7 @@ def _store_callback(it: Host, boxes: Sequence[Box], fn: Vals, pos: Sequence[Vals
                     star: Vals | None, kws: Mapping[str, Vals], kwstar: Vals | None,
                     site: Site) -> Vals:
     """Store callback `fn` (wrapped as a partial if arguments are given) into `boxes`."""
-    if not fn or it.readonly:
+    if not fn:
         return fn
     stored = (make_partial(it, fn, pos, star, kws, kwstar, site)
               if (pos or star is not None or kws or kwstar is not None) else fn)
@@ -112,7 +112,7 @@ def _store_callback(it: Host, boxes: Sequence[Box], fn: Vals, pos: Sequence[Vals
 def _push_exit(it: Host, cb_boxes: Sequence[Box], cm_boxes: Sequence[Box],
                obj: Vals, dunder: str, site: Site) -> Vals:
     """Store `obj` into `cm_boxes` (if it defines `dunder`) and/or `cb_boxes` (as 3-arg exit fn)."""
-    if not obj or it.readonly:
+    if not obj:
         return obj
     cms: set[object] = set()
     cbs: set[object] = set()
@@ -166,7 +166,7 @@ def _exit_stack_enter_context(it: Host, a: Args, site: Site) -> Vals:
     """Model `stack.enter_context(cm)`: call `cm.__enter__`, remember `cm` for `__exit__`."""
     cm = a.get(2)
     found, entered = it.invoke_dunder(cm, "__enter__", [], site)
-    if cm and not it.readonly:
+    if cm:
         for b in boxes_of(a.pos[1], "exit_cm"):
             it.state.add_heap(b, cm)
     return entered if found else cm
@@ -230,7 +230,7 @@ def _aexit_stack_enter_context(it: Host, a: Args, site: Site) -> Vals:
     """Model `AsyncExitStack.enter_context(cm)`: call `__enter__` and remember `cm`."""
     cm = a.get(4)
     found, entered = it.invoke_dunder(cm, "__enter__", [], site)
-    if cm and not it.readonly:
+    if cm:
         for b in boxes_of(a.pos[1], "exit_cm"):
             it.state.add_heap(b, cm)
     return entered if found else cm
@@ -241,7 +241,7 @@ def _aexit_stack_enter_async_context(it: Host, a: Args, site: Site) -> Vals:
     """Model `AsyncExitStack.enter_async_context(cm)`: call `__aenter__` and remember `cm`."""
     cm = a.get(4)
     found, entered = it.invoke_dunder(cm, "__aenter__", [], site)
-    if cm and not it.readonly:
+    if cm:
         for b in boxes_of(a.pos[3], "aexit_cm"):
             it.state.add_heap(b, cm)
     return entered if found else cm

@@ -143,7 +143,7 @@ fn store_callback(
     kwstar: Option<Vals>,
     site: Site,
 ) -> Vals {
-    if fun == EMPTY || it.readonly() {
+    if fun == EMPTY {
         return fun;
     }
     let stored = if !pos.is_empty() || star.is_some() || !kws.is_empty() || kwstar.is_some() {
@@ -160,7 +160,7 @@ fn store_callback(
 /// Store `obj` into `cm_boxes` (the tokens that define `dunder`) and the rest into `cb_boxes`
 /// (as 3-argument exit functions).
 fn push_exit(it: &mut dyn Host, cb_boxes: &[TokId], cm_boxes: &[TokId], obj: Vals, dunder: Name, site: Site) -> Vals {
-    if obj == EMPTY || it.readonly() {
+    if obj == EMPTY {
         return obj;
     }
     let mut cms = Vec::new();
@@ -259,7 +259,7 @@ fn exit_stack_callback(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 /// Call `enter` on context manager `cm` and remember `cm` in the `kind` boxes of argument `at`.
 fn enter_context(it: &mut dyn Host, a: &Args, site: Site, cm: Vals, enter: Name, at: usize, kind: Name) -> Vals {
     let (found, entered) = it.invoke_dunder(cm, enter, &[], site);
-    if cm != EMPTY && !it.readonly() {
+    if cm != EMPTY {
         for b in boxes_of(it.values(), a.p(at), kind) {
             it.state().add_heap(b, cm);
         }

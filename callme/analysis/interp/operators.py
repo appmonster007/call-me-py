@@ -118,7 +118,8 @@ class OperatorLayer(ExprLayer):
                          | (self.state.deref(right) if include_right else EMPTY))
                 in_heap = {t for b in top_boxes for t in self.state.heap.get(b, EMPTY)}
                 new_boxes = frozenset(Box(b.kind, Alloc.of(site)) for b in top_boxes)
-                out |= (elems - (top_boxes - in_heap)) | new_boxes
+                out |= (elems - top_boxes.difference(in_heap)) | new_boxes
+                self.state.add_dict_keys(new_boxes, self.state.dict_keys(src))  # d1 | d2
             elif not found:
                 out |= (self.state.deref(left)
                         | (self.state.deref(right) if include_right else EMPTY))
@@ -197,8 +198,10 @@ class OperatorLayer(ExprLayer):
 
         Evaluates the target's subexpressions once before reading its value and writing back.
         `+=` and `|=` also store the value's elements into the target's containers, since lists,
-        sets and dicts are mutated in place. In flow mode the target keeps its old value too,
-        because it still refers to the same container.
+        sets and dicts are mutated in place: `xs += d` the keys of a dict (`State.elements`),
+        and `d |= e` its values, while `e`'s keys, or the items of pairs, become `d`'s keys. In
+        flow mode the target keeps its old value too, because it still refers to the same
+        container.
         """
         obj = EMPTY
         slc = EMPTY
@@ -223,8 +226,12 @@ class OperatorLayer(ExprLayer):
                 found, res = self.invoke_dunder(lhs, spec[0], [rhs], site)
             if not found:
                 _, res = self.invoke_dunder(rhs, spec[1], [lhs], site)
-        if isinstance(s.op, (ast.Add, ast.BitOr)):  # xs += ys / s |= t / d |= e mutate in place
-            self.store(s.target, lhs, self.state.deref(rhs), fallback=False)
+        if isinstance(s.op, ast.Add):  # xs += ys mutates in place
+            self.store(s.target, lhs, self.state.elements(rhs), fallback=False)
+        elif isinstance(s.op, ast.BitOr):  # s |= t / d |= e mutate in place
+            rd = self.state.deref(rhs)
+            self.store(s.target, lhs, rd, fallback=False)
+            self.state.add_dict_keys(lhs, rd | self.state.dict_keys(rhs))
         # flow mode keeps lhs: `xs += ys` rebinds xs to the same (mutated) container
         new_val = (lhs if self.flow else EMPTY) | res | rhs
         if isinstance(s.target, ast.Name):
@@ -234,6 +241,8 @@ class OperatorLayer(ExprLayer):
         elif isinstance(s.target, ast.Subscript):
             found, _ = self.invoke_dunder(obj, "__setitem__", [slc, new_val],
                                           make_site(self.info.id, s.target, "op"))
-            self.store(s.target.value, obj, new_val, fallback=not found)
+            boxes = obj | self.container_boxes(obj, "__setitem__")
+            self.store(s.target.value, boxes, new_val, fallback=not found)
+            self.state.add_dict_keys(boxes, slc)
         else:
             self.assign(s.target, new_val)

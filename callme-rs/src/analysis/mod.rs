@@ -9,6 +9,7 @@
 pub mod compare;
 pub mod deps;
 pub mod interp;
+pub mod mro;
 pub mod pipeline;
 pub mod solver;
 pub mod state;

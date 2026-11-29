@@ -2,21 +2,15 @@
 //! lambdas, calls, literals and containers, conditional and boolean expressions, `await`,
 //! `yield` and comprehensions live here.
 
-use indexmap::IndexMap;
-use rustc_hash::FxBuildHasher;
-
-use crate::model::{EMPTY, SiteKind, Vals};
+use crate::model::{EMPTY, FuncId, SiteKind, TokId, Vals};
 use crate::name;
-use crate::stubs::Kws;
+use crate::stubs::{Kws, MUTATOR_KINDS, boxes_of, holds_box};
 use crate::syntax::Name;
-use crate::syntax::ast::{Call, Comprehension, Ctx, Expr, Lambda};
-use crate::syntax::walk::{NodeRef, walk};
+use crate::syntax::ast::{Call, Comprehension, Ctx, Expr, Lambda, Pos};
+use crate::syntax::walk::NodeRef;
 
 use super::base::Interp;
-use crate::analysis::state::{State, join_envs, mk_closure};
-
-/// The values that comprehension targets had before the comprehension rebound them.
-type Saved = IndexMap<Name, Option<Vals>, FxBuildHasher>;
+use crate::analysis::state::{Env, State, join_envs, mk_closure};
 
 impl<'a> Interp<'a> {
     /// Evaluate expression `e` by dispatching on its kind (`e_<Expr>` in the Python version).
@@ -75,27 +69,34 @@ impl<'a> Interp<'a> {
             }
             Expr::Tuple(x) => self.union_of(&x.elts), // immutable: no Box needed
             Expr::Dict(d) => {
-                let mut out = self.new_box(name!("dict"), e);
+                // the keys, and those of **other, become the box's keys
+                let bx = self.new_box(name!("dict"), e);
+                let mut out = bx;
+                let mut keys = EMPTY;
                 for (k, v) in d.keys.iter().zip(&d.values) {
                     let r = match k {
                         None => {
                             // {**other}
                             let x = self.eval(v);
+                            let ks = self.state.dict_keys(x);
+                            keys = self.u(keys, ks);
                             self.state.deref(x)
                         }
                         Some(k) => {
-                            self.eval(k);
+                            let ks = self.eval(k);
+                            keys = self.u(keys, ks);
                             self.eval(v)
                         }
                     };
                     out = self.u(out, r);
                 }
+                self.state.add_dict_keys(bx, keys);
                 out
             }
             Expr::Starred(s) => {
                 // [*xs]: the elements of xs
                 let v = self.eval(&s.value);
-                self.state.deref(v)
+                self.state.elements(v)
             }
             Expr::Await(a) => {
                 let v = self.eval(&a.value);
@@ -113,27 +114,28 @@ impl<'a> Interp<'a> {
             }
             Expr::YieldFrom(y) => {
                 let v = self.eval(&y.value);
-                let d = self.state.deref(v);
+                let d = self.state.elements(v);
                 self.ret = self.u(self.ret, d);
                 EMPTY
             }
-            Expr::GeneratorExp(c) => self.e_comp_elements(&c.generators, &c.elt),
+            Expr::GeneratorExp(c) => self.e_comp_elements(c.pos, &c.generators, &c.elt),
             Expr::ListComp(c) => {
-                let out = self.e_comp_elements(&c.generators, &c.elt);
+                let out = self.e_comp_elements(c.pos, &c.generators, &c.elt);
                 let b = self.new_box(name!("list"), e);
                 self.u(out, b)
             }
             Expr::SetComp(c) => {
-                let out = self.e_comp_elements(&c.generators, &c.elt);
+                let out = self.e_comp_elements(c.pos, &c.generators, &c.elt);
                 let b = self.new_box(name!("set"), e);
                 self.u(out, b)
             }
             Expr::DictComp(c) => {
-                let out = self.run_comp(&c.generators, |it| {
-                    it.eval(&c.key);
+                let b = self.new_box(name!("dict"), e);
+                let out = self.run_comp(c.pos, &c.generators, |it| {
+                    let k = it.eval(&c.key);
+                    it.state.add_dict_keys(b, k);
                     it.eval(&c.value)
                 });
-                let b = self.new_box(name!("dict"), e);
                 self.u(out, b)
             }
             Expr::Attribute(a) => self.e_attribute(e, a),
@@ -161,30 +163,64 @@ impl<'a> Interp<'a> {
         EMPTY
     }
 
-    /// Evaluate a lambda's default values, then return its closure token.
-    fn e_lambda(&mut self, l: &Lambda) -> Vals {
-        let fid = self.prog.by_node[&l.key];
-        for d in l.args.defaults.iter().chain(l.args.kw_defaults.iter().flatten()) {
-            self.eval(d);
+    /// Evaluate the default values of function `func`, record them, and return its closure token.
+    ///
+    /// They are evaluated in source order, positional ones first, in the scope that runs the
+    /// def or lambda (its class body, comprehension and flow state included), and joined into
+    /// `State.defaults` under the closure token made here, where `bind_args` reads them. In
+    /// flow-insensitive mode the body re-runs until its environment is stable, so they are kept
+    /// in `pending_defaults` until then (`analyze`): the values of the earlier runs are partial.
+    pub fn closure_with_defaults(&mut self, func: FuncId) -> TokId {
+        let info = self.prog.func(func);
+        let mut found = Env::default();
+        for &(name, d) in &info.sig.defaults {
+            let vals = self.eval(info.default_expr(d));
+            if vals != EMPTY {
+                found.insert(name, vals);
+            }
         }
-        let c = mk_closure(&mut self.state.values, fid, self.node);
+        let tok = mk_closure(&mut self.state.values, func, Some(self.node));
+        if found.is_empty() {
+            return tok;
+        }
+        if self.flow {
+            self.state.add_defaults(tok, &found);
+            return tok;
+        }
+        let acc = self.pending_defaults.entry(tok).or_default();
+        for (name, vals) in found {
+            State::join_into(&mut self.state.values, acc, name, vals);
+        }
+        tok
+    }
+
+    /// Return the closure token of a lambda, after recording its default values.
+    fn e_lambda(&mut self, l: &Lambda) -> Vals {
+        let c = self.closure_with_defaults(self.prog.by_node[&l.key]);
         self.single(c)
     }
 
     /// Evaluate a call: the callee, then the arguments, then the call itself through `apply`.
     ///
-    /// For a method call `recv.m(...)` the receiver is evaluated once. If `m` resolves to
-    /// nothing, the call may be a container method such as `xs.append(f)`, and
-    /// `mutate_container` records what it stores.
+    /// For a method call `recv.m(...)` the receiver is evaluated once. If the receiver holds a
+    /// container of a kind that has `m` (`MUTATOR_KINDS`), or `m` resolves to nothing, the call
+    /// may be a container method such as `xs.append(f)`, and `mutate_container` records what
+    /// it stores. An instance of a container subclass counts as its boxes, unless a user class
+    /// defines `m` (`container_boxes`).
     fn e_call(&mut self, e: &Expr, c: &Call) -> Vals {
         let mut recv: Option<Vals> = None; // receiver of a method call, evaluated once
+        let mut exact = false;
         let callee = match &*c.func {
             Expr::Attribute(a) => {
                 let r = self.eval(&a.value);
                 recv = Some(r);
                 self.attribute(r, &c.func, a)
             }
-            other => self.eval(other),
+            other => {
+                let v = self.eval(other);
+                exact = matches!(other, Expr::Name(n) if self.holds_its_def(n.id));
+                v
+            }
         };
         let mut pos: Vec<Vals> = Vec::new();
         let mut star: Option<Vals> = None; // None = no */** at the call
@@ -193,7 +229,7 @@ impl<'a> Interp<'a> {
         for a in &c.args {
             if let Expr::Starred(s) = a {
                 let v = self.eval(&s.value);
-                let d = self.state.deref(v);
+                let d = self.state.elements(v);
                 star = Some(self.u(star.unwrap_or(EMPTY), d));
             } else if let Some(prev) = star {
                 let v = self.eval(a);
@@ -216,12 +252,18 @@ impl<'a> Interp<'a> {
             }
         }
         let site = self.site(e, SiteKind::Call);
-        let mut out = self.apply(callee, &pos, star, &kws, kwstar, site);
-        if callee == EMPTY
-            && let (Some(recv), Expr::Attribute(a)) = (recv, &*c.func)
-        {
-            let m = self.mutate_container(&a.value, recv, a.attr, &pos, star, &kws, kwstar);
-            out = self.u(out, m);
+        let mut out = self.apply_exact(callee, &pos, star, &kws, kwstar, site, exact);
+        if let (Some(mut recv), Expr::Attribute(a)) = (recv, &*c.func) {
+            let kinds = MUTATOR_KINDS.get(&a.attr);
+            if kinds.is_some() {
+                // an instance of a container subclass stands for its boxes
+                let boxes = self.container_boxes(recv, a.attr);
+                recv = self.u(recv, boxes);
+            }
+            if callee == EMPTY || kinds.is_some_and(|k| holds_box(&self.state.values, recv, k)) {
+                let m = self.mutate_container(&a.value, recv, a.attr, &pos, star, &kws, kwstar);
+                out = self.u(out, m);
+            }
         }
         out
     }
@@ -229,8 +271,10 @@ impl<'a> Interp<'a> {
     /// Record the values a container method stores into `recv`, and return the call's result.
     ///
     /// Handles `append`, `add`, `extend`, `insert`, `setdefault` and `update`; the stored values
-    /// are joined into the containers with `store`. Only `setdefault` returns something: the
-    /// container's elements plus the default. Any other method returns `EMPTY`.
+    /// are joined into the containers with `store`, and a dict's new keys into its keys
+    /// (`State::add_dict_keys`): those of a mapping, or the items of pairs, which `update` may
+    /// take. Only `setdefault` returns something: the container's elements plus the default.
+    /// Any other method returns `EMPTY`.
     ///
     /// target  the receiver expression, widened when the container has no `Box`
     #[allow(clippy::too_many_arguments)]
@@ -251,7 +295,7 @@ impl<'a> Interp<'a> {
             "extend" | "extendleft" => {
                 // takes an iterable: its elements
                 let x = self.u(p(0), star);
-                self.state.deref(x)
+                self.state.elements(x)
             }
             "insert" => self.u(p(1), star),
             "setdefault" => {
@@ -260,15 +304,26 @@ impl<'a> Interp<'a> {
                 let b = self.u(a, star);
                 let added = self.u(b, kwstar.unwrap_or(EMPTY));
                 self.store(target, recv, added, true);
+                let key = self.u(p(0), star);
+                self.state.add_dict_keys(recv, key);
                 let elems = self.state.deref(recv);
                 return self.u(elems, added);
             }
             "update" | "symmetric_difference_update" => {
                 let a = self.u(p(0), star);
-                let b = self.u(a, kwstar.unwrap_or(EMPTY));
-                let mut added = self.state.deref(b);
+                let src = self.u(a, kwstar.unwrap_or(EMPTY));
+                let mut added = self.state.deref(src);
                 for &v in kws.values() {
                     added = self.u(added, v);
+                }
+                let keys = self.state.dict_keys(src);
+                let all = self.u(added, keys);
+                self.state.add_dict_keys(recv, all);
+                if keys != EMPTY {
+                    // a set takes the keys of a dict
+                    let sets = boxes_of(&self.state.values, recv, name!("set"));
+                    let sets = self.state.values.of(sets);
+                    self.store(target, sets, keys, false);
                 }
                 added
             }
@@ -288,28 +343,60 @@ impl<'a> Interp<'a> {
         out
     }
 
-    /// Restore the variables a comprehension rebound, since its targets have their own scope.
-    pub fn end_comp(&mut self, saved: &Saved) {
-        for (&name, &vals) in saved {
-            match vals {
-                None => {
-                    self.env.shift_remove(&name);
-                }
-                Some(v) => {
-                    self.env.insert(name, v);
-                }
+    /// Drop the variables of a finished comprehension from `env`, as they have their own scope.
+    ///
+    /// In flow-insensitive mode, the variables a lambda reads (`FuncInfo.comp_captured`) stay,
+    /// since `env` is then the summary that the lambda reads them from.
+    pub fn end_comp(&mut self, frame: &[(Name, Name)]) {
+        for (_, key) in frame {
+            if self.flow || !self.info.comp_captured.contains(key) {
+                self.env.shift_remove(key);
             }
         }
     }
 
-    /// Run comprehension generators and `body`, iterating to a local fixpoint in flow mode.
+    /// Run the comprehension at `pos`: its generators and `body`, iterating to a local fixpoint
+    /// in flow mode.
     ///
-    /// The outermost iterable runs once before the loop; target bindings, `if` filters, inner
-    /// generators and `body` repeat while the enclosing environment grows (e.g. via `:=` or
-    /// side-effecting calls), then comprehension targets are restored to their prior bindings.
-    fn run_comp(&mut self, gens: &[Comprehension], mut body: impl FnMut(&mut Interp<'a>) -> Vals) -> Vals {
+    /// The outermost iterable runs once before the loop, in the enclosing scope; then the
+    /// comprehension's variables are bound under their keys (`FuncInfo.comps`), and target
+    /// bindings, `if` filters, inner generators and `body` repeat while the enclosing
+    /// environment grows (e.g. via `:=` or side-effecting calls). At the end the variables are
+    /// dropped (`end_comp`).
+    fn run_comp(&mut self, pos: Pos, gens: &[Comprehension], mut body: impl FnMut(&mut Interp<'a>) -> Vals) -> Vals {
         let first_elems = self.iter_expr(&gens[0].iter, gens[0].is_async);
-        if !self.flow {
+        let frame: &'a [(Name, Name)] = &self.info.comps[&pos];
+        self.comp_stack.push(frame);
+        let out = if self.flow {
+            let mut out = EMPTY;
+            let mut head = self.env.clone();
+            loop {
+                self.env = head.clone();
+                let r = self.weakly(|it| {
+                    it.assign(&gens[0].target, first_elems);
+                    for c in &gens[0].ifs {
+                        it.eval(c);
+                    }
+                    for g in &gens[1..] {
+                        let elems = it.iter_expr(&g.iter, g.is_async);
+                        it.assign(&g.target, elems);
+                        for c in &g.ifs {
+                            it.eval(c);
+                        }
+                    }
+                    body(it)
+                });
+                out = self.u(out, r);
+                self.end_comp(frame);
+                let grown = join_envs(&mut self.state.values, [&head, &self.env]);
+                if grown == head {
+                    break;
+                }
+                head = grown;
+            }
+            self.env = head;
+            out
+        } else {
             self.assign(&gens[0].target, first_elems);
             for c in &gens[0].ifs {
                 self.eval(c);
@@ -321,49 +408,16 @@ impl<'a> Interp<'a> {
                     self.eval(c);
                 }
             }
-            return body(self);
-        }
-        let mut saved = Saved::default();
-        for g in gens {
-            for n in walk(NodeRef::Expr(&g.target)) {
-                if let NodeRef::Expr(Expr::Name(x)) = n {
-                    let cur = self.env.get(&x.id).copied();
-                    saved.entry(x.id).or_insert(cur);
-                }
-            }
-        }
-        let mut out = EMPTY;
-        let mut head = self.env.clone();
-        loop {
-            self.env = head.clone();
-            let r = self.weakly(|it| {
-                it.assign(&gens[0].target, first_elems);
-                for c in &gens[0].ifs {
-                    it.eval(c);
-                }
-                for g in &gens[1..] {
-                    let elems = it.iter_expr(&g.iter, g.is_async);
-                    it.assign(&g.target, elems);
-                    for c in &g.ifs {
-                        it.eval(c);
-                    }
-                }
-                body(it)
-            });
-            out = self.u(out, r);
-            self.end_comp(&saved);
-            let grown = join_envs(&mut self.state.values, [&head, &self.env]);
-            if grown == head {
-                break;
-            }
-            head = grown;
-        }
-        self.env = head;
+            let out = body(self);
+            self.end_comp(frame);
+            out
+        };
+        self.comp_stack.pop();
         out
     }
 
     /// Evaluate a generator expression, or a list or set comprehension's body: its elements.
-    fn e_comp_elements(&mut self, gens: &[Comprehension], elt: &Expr) -> Vals {
-        self.run_comp(gens, |it| it.eval(elt))
+    fn e_comp_elements(&mut self, pos: Pos, gens: &[Comprehension], elt: &Expr) -> Vals {
+        self.run_comp(pos, gens, |it| it.eval(elt))
     }
 }

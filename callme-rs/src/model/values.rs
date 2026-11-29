@@ -148,6 +148,14 @@ pub fn is_widen_box(v: &Values, t: TokId) -> bool {
     matches!(v.get(t), Token::Box { kind, .. } if is_widen_kind(kind))
 }
 
+/// Return the heap box that holds the keys of the dict `Box` created at `alloc`.
+///
+/// No value holds it, so `State::deref`, and with it `d[k]`, `get`, `values` and `pop`, never
+/// sees the keys; iteration reads them (`State::dict_keys`).
+pub fn keys_box(alloc: Alloc) -> Token {
+    Token::Box { kind: crate::name!("dict:keys"), alloc }
+}
+
 /// A context: the abstract entry state a function is analysed under.
 ///
 /// ```text

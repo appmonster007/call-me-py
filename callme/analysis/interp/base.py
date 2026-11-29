@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import final
 
 from ...frontend import FuncInfo, Program
@@ -16,7 +16,6 @@ from ...model import (
     ClassMethod,
     ClassObj,
     Closure,
-    FuncId,
     Instance,
     Node,
     Site,
@@ -71,58 +70,85 @@ class BaseLayer(ABC):
     """The interpreter's fields, and the two methods that lower layers call before they are defined.
 
     The interpreter is a chain of layers, one class per module, each subclassing the one below:
-    names, modules, calls, attributes, expressions, operators, statements, definitions and flow.
-    A layer may call any method of the layers below it. Evaluating an expression and calling a
-    value are needed everywhere, so `eval` (`ExprLayer`) and `apply` (`CallLayer`) are declared
-    here as abstract methods; the layers below `ExprLayer` are therefore abstract too. `Interp`
-    is the top of the chain.
+    names, modules, calls, attributes, expressions, operators, statements, definitions, patterns
+    and flow. A layer may call any method of the layers below it. Evaluating an expression and
+    calling a value are needed everywhere, so `eval` (`ExprLayer`) and `apply` (`CallLayer`)
+    are declared here as abstract methods; the layers below `ExprLayer` are therefore abstract
+    too. `Interp` is the top of the chain.
     """
 
     prog: Program
     state: State
-    node: Node | None
-    readonly: bool
+    node: Node
     info: FuncInfo
     env: Env  # flow mode: the locals at the current program point
     ret: Vals
     calls: Calls
     class_stack: list[tuple[ClassId, Env]]
+    comp_stack: list[dict[str, str]]  # comprehensions being run, innermost last: name -> key
     flow: bool
     summary: Env  # flow mode: every value each local takes anywhere (what State.envs stores)
     live: bool  # flow mode: False after return / raise / break / continue (until a live path joins)
     loops: list[LoopFrame]  # enclosing loops, innermost last
     tries: list[Env]  # enclosing try / with bodies: union of every state seen inside (may raise)
     empty_decos: set[Site]  # decorator sites that evaluated to EMPTY in this run
+    pending_defaults: dict[Closure, Env]  # fi mode: defaults kept until the body is stable
+    nest: Callable[[Node], None] | None  # analyses a fresh callee at once (`analyze`'s `nest`)
     _weak_depth: int  # > 0 inside conditional expressions, stubs, or implicit calls: no strong kills
     _active_apply: set[Token]  # wrapper tokens currently being dispatched in `apply` (cycle guard)
     _widened_apply: set[Token]  # wrapper tokens that already ran a widened cycle-breaking pass
 
-    def __init__(self, prog: Program, state: State, node: Node | None, *,
-                 readonly: bool = False, func: FuncId | None = None) -> None:
-        """Prepare to interpret `node`, or function `func` with no context.
-
-        readonly  evaluate without writing to `state`; used for default values, which run in
-                  the defining scope and are read by every context
-        func      the function to use when `node` is None; locals then read the union over all
-                  of its contexts
-        """
-        self.prog, self.state, self.node, self.readonly = prog, state, node, readonly
-        fid = node.func if node is not None else func
-        assert fid is not None, "Interp needs a node or a function"
-        self.info = prog.funcs[fid]
+    def __init__(self, prog: Program, state: State, node: Node) -> None:
+        """Prepare to interpret `node`, a function body under one context, against `state`."""
+        self.prog, self.state, self.node = prog, state, node
+        self.info = prog.funcs[node.func]
         self.env = {}
         self.ret = EMPTY
         self.calls = []
         self.class_stack = []
+        self.comp_stack = []
         self.flow = state.flow
         self.summary = {}
         self.live = True
         self.loops = []
         self.tries = []
         self.empty_decos = set()
+        self.pending_defaults = {}
+        self.nest = None
         self._weak_depth = 0
         self._active_apply = set()
         self._widened_apply = set()
+
+    def visit_fresh(self, node: Node) -> None:
+        """Have `nest` analyse callee `node` now if it was never analysed, so its results show here.
+
+        A caller run before its callees would otherwise call further functions with partial
+        values, and the contexts made from those stay for good. First the environment so far,
+        the summary in flow mode, is joined into `State.envs` for this node, where a closure
+        defined here reads it. Every value in it is one the finished run reports too: in
+        flow-insensitive mode, the variables of the comprehensions being run are left out
+        unless a lambda reads them (`_end_comp` drops those). The callers further out need no
+        such join, since they are paused at their own calls.
+        """
+        st = self.state
+        if self.nest is None or node not in st.fresh:
+            return
+        src = self.summary if self.flow else self.env
+        dropped = {k for f in self.comp_stack for k in f.values()
+                   if k not in self.info.comp_captured} if not self.flow else ()
+        old = st.envs.get(self.node, {})
+        new: Env | None = None
+        for k, v in src.items():
+            o = old.get(k, EMPTY)
+            if not v <= o and k not in dropped:
+                if new is None:
+                    new = dict(old)
+                new[k] = o | v
+        if new is not None:
+            st.envs[self.node] = new
+            st.grew(("env", self.node))
+            st.grew(("func_env", self.node.func))
+        self.nest(node)
 
     def unwrap_widen(self, tok: Token) -> Vals:
         """Return the tokens widened into `tok` if it is a widening `Box`, else `{tok}`."""
@@ -147,5 +173,6 @@ class BaseLayer(ABC):
 
     @abstractmethod
     def apply(self, callee: Vals, pos: Sequence[Vals], star: Vals | None,
-              kws: Mapping[str, Vals], kwstar: Vals | None, site: Site) -> Vals:
+              kws: Mapping[str, Vals], kwstar: Vals | None, site: Site, *,
+              exact: bool = False) -> Vals:
         """Call every callable in `callee` at `site`; return the results (`CallLayer.apply`)."""

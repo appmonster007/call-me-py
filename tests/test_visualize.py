@@ -66,13 +66,16 @@ def _check_run(run: dict[str, Any]) -> None:
     ends = [p["start"] for p in phases[1:]] + [len(visits)]
     for k, (p, end) in enumerate(zip(phases, ends)):
         if p["kind"] in ("round", "confirm"):  # a full round visits every node known at its start
-            assert end - p["start"] == known, (k, p)
+            assert sum(not visits[i][7] for i in range(p["start"], end)) == known, (k, p)
         for i in range(p["start"], end):
             v = visits[i]
             assert v[1] == k
+            assert v[7] <= (visits[i - 1][7] + 1 if i else 0), "a nested visit follows its parent"
             if i == p["start"]:
                 queue += p["queued"]
-            if p["kind"] in FROM_QUEUE:
+            if v[7]:
+                assert not v[6], "a nested visit queues nothing itself"
+            elif p["kind"] in FROM_QUEUE:
                 assert queue[head] == v[0], f"visit {i} is not the front of the replayed queue"
                 head += 1
             queue += v[6]

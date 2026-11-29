@@ -1,13 +1,18 @@
-//! Layer 9 of the interpreter: control flow. Branches, loops, `break` / `continue`, `try`,
+//! Layer 10 of the interpreter: control flow. Branches, loops, `break` / `continue`, `try`,
 //! `match` and `with`, each joining the environments of its paths in flow mode.
+
+use indexmap::IndexSet;
+use rustc_hash::FxBuildHasher;
 
 use crate::frontend::pattern_names;
 use crate::model::{EMPTY, SiteKind, Vals};
 use crate::name;
+use crate::syntax::Name;
 use crate::syntax::ast::{Expr, For, If, Match, Stmt, Try, While, With};
 use crate::syntax::walk::{NodeRef, walk};
 
 use super::base::{End, Interp, LoopFrame};
+use super::patterns::Binds;
 use crate::analysis::state::{Env, join_envs};
 
 impl Interp<'_> {
@@ -166,14 +171,15 @@ impl Interp<'_> {
         self.live = self.live && has_normal;
     }
 
-    /// Run `match`, binding each case's captures to the subject's value.
+    /// Run `match`, binding each case's captures to what their part of the pattern matches.
     ///
-    /// In flow mode the cases are alternatives. A case that does not match falls through to the
+    /// `match_pattern` gives the values: a keyword of a class pattern captures that attribute
+    /// of the instances of the class, a sequence pattern its elements, and so on. In flow mode
+    /// the cases are alternatives. A case that does not match falls through to the
     /// next one with whatever its pattern and guard already bound. The path where no case
     /// matches meets the ends of the cases.
     pub fn s_match(&mut self, x: &Match) {
         let subject = self.eval(&x.subject);
-        let captured = self.state.deref(subject);
         let mut tried = self.env.clone(); // state when the next case is tried
         let mut ends: Vec<End> = Vec::new();
         for case in &x.cases {
@@ -181,13 +187,15 @@ impl Interp<'_> {
                 self.env = tried.clone();
                 self.live = true;
             }
+            let mut binds = Binds::default();
+            self.match_pattern(&case.pattern, subject, &mut binds);
+            let mut names: IndexSet<Name, FxBuildHasher> = IndexSet::default();
             for n in walk(NodeRef::Pattern(&case.pattern)) {
-                if let NodeRef::Expr(e) = n {
-                    self.eval(e); // value patterns, class names
-                }
-                for name in pattern_names(n) {
-                    self.bind(name, captured, false); // captures: some part of the subject
-                }
+                names.extend(pattern_names(n));
+            }
+            for name in names {
+                let v = binds.get(&name).copied().unwrap_or(EMPTY);
+                self.bind(name, v, false);
             }
             self.eval_opt(case.guard.as_ref());
             if self.flow {

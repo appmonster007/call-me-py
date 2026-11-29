@@ -1,9 +1,10 @@
 //! The global solver state: every table the analysis fills, and the joins that grow them.
 //!
 //! `State` holds the value table, contexts, environments, return values, call edges, the
-//! class and instance attribute tables, the heap and the writes to other scopes. `mk_closure`
-//! makes the closure token for a `def` or `lambda`, widening its parent past `MAX_DEPTH`
-//! nested contexts.
+//! class and instance attribute tables, the heap and the writes to other scopes. An instance
+//! of a class with a builtin container base, such as `class L(list)`, stands for a container
+//! `Box` of that kind allocated with it (`State::container_kinds`). `mk_closure` makes the
+//! closure token for a `def` or `lambda`, widening its parent past `MAX_DEPTH` nested contexts.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -12,8 +13,14 @@ use indexmap::{IndexMap, IndexSet};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 pub use super::deps::{DepKey, Deps};
+use super::mro::{Mro, Slot, compute_mro};
 use super::trace::SolveTrace;
-use crate::model::{ClassId, CtxData, EMPTY, Edge, FuncId, NodeId, Site, TokId, Token, Vals, Values, is_widen_kind};
+use crate::frontend::NameSet;
+use crate::model::{
+    ClassId, CtxData, EMPTY, Edge, FuncId, NodeId, Site, TokId, Token, Vals, Values, is_widen_kind, keys_box,
+};
+use crate::name;
+use crate::stubs::defaultdict_hook;
 use crate::syntax::Name;
 
 /// Variable name -> values, in insertion order.
@@ -146,8 +153,12 @@ pub struct State {
     pub edges: FxHashSet<Edge>,
     /// entry states of widened contexts
     pub entry: Table<NodeId, Env>,
+    /// default values per closure token, evaluated where its def or lambda ran
+    pub defaults: Table<TokId, Env>,
     /// class namespace per class: methods, class attributes, attributes set on the class
     pub class_attrs: Table<ClassId, Env>,
+    /// per class, the attributes its body binds on every path, which hide the bases'
+    pub class_must: Table<ClassId, NameSet>,
     /// attributes of each abstract object (an `Instance` token)
     pub inst_attrs: Table<TokId, Env>,
     /// what was stored into each container (a `Box` token) after its creation
@@ -156,18 +167,26 @@ pub struct State {
     pub extern_: Table<FuncId, Env>,
     /// per-node `global` / `nonlocal` / module-attribute writes, its callees' included
     pub writes: Table<NodeId, Writes>,
-    /// direct user base classes per class
-    pub bases: Table<ClassId, Vec<ClassId>>,
+    /// per class and base expression, the classes it may be (`mro::Slot`)
+    pub bases: Table<ClassId, Vec<Slot>>,
     /// direct user metaclasses per class
     pub metaclasses: Table<ClassId, IndexSet<ClassId, FxBuildHasher>>,
+    /// per class, the box kinds of its builtin container bases
+    pub builtin_bases: Table<ClassId, NameSet>,
     /// decorator sites confirmed unresolved after convergence, treated as the identity
     pub unknown_decos: FxHashSet<(NodeId, Site)>,
     /// transient: empty decorator sites seen in the current round
     pub pending_decos: FxHashSet<(NodeId, Site)>,
+    /// registered nodes not analysed yet (`solver::visit_at` analyses them nested); copied,
+    /// but neither saved nor compared
+    pub fresh: FxHashSet<NodeId>,
     /// memoised MROs, cleared when bases change
-    mro_cache: FxHashMap<ClassId, Arc<[ClassId]>>,
-    /// memoised `deref` results with the boxes they read, cleared when the heap grows
-    deref_cache: FxHashMap<Vals, (Vals, Arc<[TokId]>)>,
+    mro_cache: FxHashMap<ClassId, Arc<Mro>>,
+    /// memoised `container_kinds`, cleared when the hierarchy changes
+    kinds_cache: FxHashMap<ClassId, Arc<[Name]>>,
+    /// memoised `deref` results with the boxes they read and whether they read the hierarchy,
+    /// cleared when the heap grows or the container classes change
+    deref_cache: FxHashMap<Vals, (Vals, Arc<[TokId]>, bool)>,
     /// set by any write that grew something
     pub changed: bool,
     /// dependency tracking, while the worklist solver runs
@@ -191,16 +210,21 @@ impl State {
             ret: Table::default(),
             edges: FxHashSet::default(),
             entry: Table::default(),
+            defaults: Table::default(),
             class_attrs: Table::default(),
+            class_must: Table::default(),
             inst_attrs: Table::default(),
             heap: Table::default(),
             extern_: Table::default(),
             writes: Table::default(),
             bases: Table::default(),
             metaclasses: Table::default(),
+            builtin_bases: Table::default(),
             unknown_decos: FxHashSet::default(),
             pending_decos: FxHashSet::default(),
+            fresh: FxHashSet::default(),
             mro_cache: FxHashMap::default(),
+            kinds_cache: FxHashMap::default(),
             deref_cache: FxHashMap::default(),
             changed: false,
             deps: None,
@@ -262,9 +286,18 @@ impl State {
     }
 
     /// Join `vals` into attribute `name` of class `cls`, setting `changed` if it grew.
-    pub fn add_class_attr(&mut self, cls: ClassId, name: Name, vals: Vals) {
+    ///
+    /// ```text
+    /// must  the class body binds `name` on every path through it, or a decorator always
+    ///       sets it, so it hides the attribute of the same name on the bases
+    /// ```
+    pub fn add_class_attr(&mut self, cls: ClassId, name: Name, vals: Vals, must: bool) {
         let env = self.class_attrs.entry(cls);
-        if State::join_into(&mut self.values, env, name, vals) {
+        let mut grown = State::join_into(&mut self.values, env, name, vals);
+        if must && self.class_must.entry(cls).insert(name) {
+            grown = true;
+        }
+        if grown {
             self.grew(DepKey::Class(cls));
         }
     }
@@ -275,6 +308,28 @@ impl State {
         if State::join_into(&mut self.values, env, name, vals) {
             self.grew(DepKey::Inst(inst));
         }
+    }
+
+    /// Join `env`, default values by parameter name, into those of closure token `tok`.
+    ///
+    /// A def or lambda records the values its default expressions had when it ran; calls that
+    /// leave the parameter open bind them (`Interp::bind_args`). Closures whose parent was
+    /// widened away share one token, so their defaults are joined.
+    pub fn add_defaults(&mut self, tok: TokId, env: &Env) {
+        let own = self.defaults.entry(tok);
+        let mut grown = false;
+        for (&name, &vals) in env {
+            grown |= State::join_into(&mut self.values, own, name, vals);
+        }
+        if grown {
+            self.grew(DepKey::Defaults(tok));
+        }
+    }
+
+    /// Return what has been stored into attribute `name` of instance token `inst` itself.
+    pub fn inst_attr(&mut self, inst: TokId, name: Name) -> Vals {
+        self.read(DepKey::Inst(inst));
+        self.inst_attrs.get(inst).and_then(|e| e.get(&name)).copied().unwrap_or(EMPTY)
     }
 
     /// Join `vals` into what is stored in container token `b`, setting `changed` if it grew.
@@ -321,14 +376,18 @@ impl State {
     /// Return `vals` plus everything stored into the containers it holds, transitively.
     ///
     /// Containers found among the stored values are read too, so a list of lists yields the
-    /// elements of both. Internal widening boxes (`is_widen_kind`) are expanded and stripped
-    /// from the result so they do not leak into user values or contexts. Results are memoised
-    /// until the heap next grows.
+    /// elements of both. An instance of a container subclass adds the boxes it stands for
+    /// (`backing_boxes`) and their contents. Internal widening boxes (`is_widen_kind`) are
+    /// expanded and stripped from the result so they do not leak into user values or
+    /// contexts. Results are memoised until the heap or the hierarchy next grows.
     pub fn deref(&mut self, vals: Vals) -> Vals {
         if vals == EMPTY {
             return EMPTY;
         }
-        if let Some((out, read)) = self.deref_cache.get(&vals).cloned() {
+        if let Some((out, read, hier)) = self.deref_cache.get(&vals).cloned() {
+            if hier {
+                self.read(DepKey::Hierarchy);
+            }
             for &b in read.iter() {
                 self.read(DepKey::Heap(b));
             }
@@ -344,7 +403,16 @@ impl State {
                 }
             }
         }
-        if todo.is_empty() || (self.heap.is_empty() && self.deps.is_none() && !has_widen) {
+        let mut backing: Vec<TokId> = Vec::new();
+        let mut hier = false;
+        if !self.builtin_bases.is_empty() || self.deps.is_some() {
+            hier = self.values.slice(vals).iter().any(|&t| matches!(self.values.get(t), Token::Instance { .. }));
+            if hier {
+                backing = self.backing_boxes(vals);
+                todo.extend_from_slice(&backing);
+            }
+        }
+        if todo.is_empty() || (self.heap.is_empty() && self.deps.is_none() && !has_widen && backing.is_empty()) {
             return vals;
         }
         let mut seen: Vec<TokId> = Vec::new();
@@ -353,6 +421,10 @@ impl State {
         } else {
             vals
         };
+        if !backing.is_empty() {
+            let extra = self.values.of(backing);
+            out = self.values.union(out, extra);
+        }
         while let Some(b) = todo.pop() {
             if seen.contains(&b) {
                 continue;
@@ -382,24 +454,182 @@ impl State {
         for &b in &seen {
             self.read(DepKey::Heap(b));
         }
-        self.deref_cache.insert(vals, (out, Arc::from(seen)));
+        self.deref_cache.insert(vals, (out, Arc::from(seen), hier));
         out
     }
 
-    /// Append new direct base classes to those of `cls`, in order, and clear the MRO cache.
-    pub fn add_bases(&mut self, cls: ClassId, new_bases: &[ClassId]) {
+    /// Return the keys stored into the dicts in `vals`, as iterating them yields.
+    ///
+    /// The dicts are its dict boxes and those its instances of dict subclasses stand for
+    /// (`backing_boxes`). Their contents are not looked into: a dict held by a list is an
+    /// element of the list, and iterating the list yields the dict itself. Each keys box looked
+    /// at is recorded as read.
+    pub fn dict_keys(&mut self, vals: Vals) -> Vals {
+        let mut out = EMPTY;
+        let subclasses = !self.builtin_bases.is_empty() || self.deps.is_some();
+        let dict = name!("dict");
+        for i in 0..self.values.slice(vals).len() {
+            let t = self.values.slice(vals)[i];
+            let alloc = match *self.values.get(t) {
+                Token::Box { kind, alloc } if kind == dict => alloc,
+                Token::Instance { cls, alloc: Some(alloc) } if subclasses => {
+                    if !self.container_kinds(cls).contains(&dict) {
+                        continue;
+                    }
+                    alloc // keys_box of its backing dict box
+                }
+                _ => continue,
+            };
+            let kb = self.values.tok(keys_box(alloc));
+            self.read(DepKey::Heap(kb));
+            if let Some(&keys) = self.heap.get(kb) {
+                out = self.values.union(out, keys);
+            }
+        }
+        out
+    }
+
+    /// Return what iterating `vals` may yield: `deref(vals)` and its dicts' keys, dereferenced.
+    ///
+    /// A collapsed container stands for its elements, but a dict's elements are its keys,
+    /// which only this adds (`dict_keys`).
+    pub fn elements(&mut self, vals: Vals) -> Vals {
+        let out = self.deref(vals);
+        let keys = self.dict_keys(vals);
+        if keys == EMPTY {
+            return out;
+        }
+        let keys = self.deref(keys);
+        self.values.union(out, keys)
+    }
+
+    /// Join `keys` into the keys of every dict `Box` in `recv` (`keys_box`).
+    ///
+    /// A defaultdict's hook (`stubs::defaultdict_hook`) is left out of `keys`. It stands only
+    /// for a defaultdict, which is unhashable, and the collapse puts it in values such as
+    /// `sorted(d)`, whose elements would then yield it and call its factory. Unlike `add_heap`,
+    /// this keeps the `deref` cache, which never reads a keys box.
+    pub fn add_dict_keys(&mut self, recv: Vals, keys: Vals) {
+        let hook = defaultdict_hook();
+        let is_hook = |t: &Token| matches!(t, Token::Builtin { name, .. } if *name == hook);
+        let mut keys = keys;
+        if self.values.slice(keys).iter().any(|&t| is_hook(self.values.get(t))) {
+            let kept: Vec<TokId> =
+                self.values.slice(keys).iter().copied().filter(|&t| !is_hook(self.values.get(t))).collect();
+            keys = self.values.of(kept);
+        }
+        if keys == EMPTY {
+            return;
+        }
+        let dict = name!("dict");
+        for i in 0..self.values.slice(recv).len() {
+            let t = self.values.slice(recv)[i];
+            if let Token::Box { kind, alloc } = *self.values.get(t)
+                && kind == dict
+            {
+                let kb = self.values.tok(keys_box(alloc));
+                let old = self.heap.get(kb).copied().unwrap_or(EMPTY);
+                if !self.values.subset(keys, old) {
+                    let new = self.values.union(old, keys);
+                    self.heap.insert(kb, new);
+                    self.grew(DepKey::Heap(kb));
+                }
+            }
+        }
+    }
+
+    /// Return the container boxes that the instances in `vals` stand for.
+    ///
+    /// An instance of a class with builtin container bases (`container_kinds`) stands for one
+    /// `Box` of each kind, allocated where the instance was; one with no known allocation site
+    /// stands for none. Reads the hierarchy.
+    pub fn backing_boxes(&mut self, vals: Vals) -> Vec<TokId> {
+        self.read(DepKey::Hierarchy);
+        let mut out = Vec::new();
+        if self.builtin_bases.is_empty() {
+            return out;
+        }
+        for i in 0..self.values.slice(vals).len() {
+            let t = self.values.slice(vals)[i];
+            if let Token::Instance { cls, alloc: Some(alloc) } = *self.values.get(t) {
+                for &kind in self.container_kinds(cls).iter() {
+                    out.push(self.values.tok(Token::Box { kind, alloc }));
+                }
+            }
+        }
+        out
+    }
+
+    /// Join the alternatives of each base slot of `cls` into those known, and clear the MRO cache.
+    ///
+    /// ```text
+    /// slots  per base expression, in order, the classes it may evaluate to; None stands for a
+    ///        value that is no user class (`object`, say), so the slot may add no base
+    /// ```
+    pub fn add_bases(&mut self, cls: ClassId, slots: &[Slot]) {
         let old = self.bases.get(cls).cloned().unwrap_or_default();
         let mut merged = old.clone();
-        for &b in new_bases {
-            if b != cls && !merged.contains(&b) {
-                merged.push(b);
+        if merged.len() < slots.len() {
+            merged.resize(slots.len(), Vec::new());
+        }
+        for (alts, slot) in merged.iter_mut().zip(slots) {
+            for &b in slot {
+                if b != Some(cls) && !alts.contains(&b) {
+                    alts.push(b);
+                }
             }
         }
         if merged != old {
             self.bases.insert(cls, merged);
             self.mro_cache.clear();
+            self.kinds_cache.clear();
+            if !self.builtin_bases.is_empty() {
+                self.deref_cache.clear();
+            }
             self.grew(DepKey::Hierarchy);
         }
+    }
+
+    /// Record that `cls` has builtin container bases, by the `Box` kinds their instances hold.
+    ///
+    /// Clears the caches that depend on the hierarchy, since instances of `cls` and of its
+    /// subclasses now stand for containers (`backing_boxes`).
+    pub fn add_builtin_bases(&mut self, cls: ClassId, kinds: &[Name]) {
+        let own = self.builtin_bases.entry(cls);
+        let mut grown = false;
+        for &k in kinds {
+            grown |= own.insert(k);
+        }
+        if grown {
+            self.kinds_cache.clear();
+            self.deref_cache.clear();
+            self.grew(DepKey::Hierarchy);
+        }
+    }
+
+    /// Return the `Box` kinds of the builtin containers that `cls` may inherit from.
+    ///
+    /// These are the `builtin_bases` of every class that may be in its MRO; usually there are
+    /// none. Reads the hierarchy, and is cached until it grows.
+    pub fn container_kinds(&mut self, cls: ClassId) -> Arc<[Name]> {
+        self.read(DepKey::Hierarchy);
+        if let Some(k) = self.kinds_cache.get(&cls) {
+            return k.clone();
+        }
+        let mut found: Vec<Name> = Vec::new();
+        if !self.builtin_bases.is_empty() {
+            let merged = self.mro(cls);
+            for &c in merged.iter() {
+                for &k in self.builtin_bases.get(c).into_iter().flatten() {
+                    if !found.contains(&k) {
+                        found.push(k);
+                    }
+                }
+            }
+        }
+        let k: Arc<[Name]> = Arc::from(found);
+        self.kinds_cache.insert(cls, k.clone());
+        k
     }
 
     /// Record `meta` as a metaclass of `cls`; a class is never its own metaclass.
@@ -412,125 +642,203 @@ impl State {
         }
     }
 
-    /// Return the metaclasses of `cls`: those of the first class in its MRO that has any.
+    /// Return the metaclasses of `cls`: in each MRO, those of the first class that has any.
     pub fn get_metaclasses(&mut self, cls: ClassId) -> Vec<ClassId> {
-        for &c in self.mro(cls).iter() {
-            if let Some(ms) = self.metaclasses.get(c)
-                && !ms.is_empty()
-            {
-                return ms.iter().copied().collect();
+        let m = self.mro_info(cls);
+        let mut out: Vec<ClassId> = Vec::new();
+        for order in &m.orders {
+            for &c in order.iter() {
+                if let Some(ms) = self.metaclasses.get(c)
+                    && !ms.is_empty()
+                {
+                    for &x in ms {
+                        if !out.contains(&x) {
+                            out.push(x);
+                        }
+                    }
+                    if m.exact {
+                        break;
+                    }
+                }
             }
         }
-        Vec::new()
+        out
     }
 
-    /// Return the C3 method resolution order of `cls`, starting with `cls` (cached).
-    pub fn mro(&mut self, cls: ClassId) -> Arc<[ClassId]> {
-        self.read(DepKey::Hierarchy);
+    /// Return the MROs of `cls` from the bases known so far (cached until the bases grow).
+    fn mro_info(&mut self, cls: ClassId) -> Arc<Mro> {
         self.cache_mro(cls);
         self.mro_cache[&cls].clone()
     }
 
-    /// Compute and cache the MRO of `cls` if it is not cached yet.
+    /// Record that the hierarchy is read, and compute and cache the MROs of `cls` if needed.
+    #[inline]
     fn cache_mro(&mut self, cls: ClassId) {
+        self.read(DepKey::Hierarchy);
         if !self.mro_cache.contains_key(&cls) {
-            let res: Arc<[ClassId]> = Arc::from(self.compute_mro(cls, &mut Vec::new()));
-            self.mro_cache.insert(cls, res);
+            let m = Arc::new(compute_mro(cls, &self.bases));
+            self.mro_cache.insert(cls, m);
         }
     }
 
-    /// Compute the C3 linearisation of `cls` from the base classes known so far.
+    /// Return every class that may be in the MRO of `cls`, `cls` first, each once.
     ///
-    /// `visiting` holds the classes on the current path, so a cyclic hierarchy ends instead of
-    /// recursing forever. When C3 finds no consistent order, it takes the next class depth first
-    /// instead of failing.
-    fn compute_mro(&self, cls: ClassId, visiting: &mut Vec<ClassId>) -> Vec<ClassId> {
-        if visiting.contains(&cls) {
-            return Vec::new();
-        }
-        let bases: Vec<ClassId> = self
-            .bases
-            .get(cls)
-            .map(|b| b.iter().copied().filter(|b| !visiting.contains(b)).collect())
-            .unwrap_or_default();
-        if bases.is_empty() {
-            return vec![cls];
-        }
-        visiting.push(cls);
-        let mut seqs: Vec<Vec<ClassId>> = bases.iter().map(|&b| self.compute_mro(b, visiting)).collect();
-        visiting.pop();
-        seqs.push(bases);
-        let mut out = vec![cls];
-        loop {
-            seqs.retain(|s| !s.is_empty());
-            if seqs.is_empty() {
-                return out;
-            }
-            let cand = seqs
-                .iter()
-                .map(|s| s[0])
-                .find(|h| !seqs.iter().any(|other| other[1..].contains(h)))
-                .unwrap_or(seqs[0][0]); // inconsistent hierarchy: safe DFS fallback
-            if !out.contains(&cand) {
-                out.push(cand);
-            }
-            for s in &mut seqs {
-                if s.first() == Some(&cand) {
-                    s.remove(0);
-                }
-            }
-        }
+    /// This is the C3 linearisation, unless a base expression may be one of several classes:
+    /// then it merges the MROs of `mros`. It suits membership tests.
+    pub fn mro(&mut self, cls: ClassId) -> Arc<[ClassId]> {
+        self.cache_mro(cls);
+        self.mro_cache[&cls].merged.clone()
     }
 
-    /// Return attribute `name` from the first class in `cls`'s MRO that defines it, or `EMPTY`.
+    /// Return false if `cls` would have more than `mro::MAX_ORDERS` MROs.
+    ///
+    /// `mros` then gives the merged order, in which a class does not hide the classes after it.
+    pub fn mro_exact(&mut self, cls: ClassId) -> bool {
+        self.mro_info(cls).exact
+    }
+
+    /// Return the C3 MROs that `cls` may have, one per choice among alternative bases.
+    ///
+    /// An ordinary class has one. When there would be more than `mro::MAX_ORDERS`, this is the
+    /// merged order of `mro`.
+    pub fn mros(&mut self, cls: ClassId) -> Vec<Arc<[ClassId]>> {
+        self.mro_info(cls).orders.clone()
+    }
+
+    /// Return the values that attribute `name` of class `cls` may have, or `EMPTY`.
+    ///
+    /// Along each MRO, the classes that define `name` are joined up to the first that binds
+    /// it on every path through its body (`ClassInfo::must_attrs`), which hides the others.
+    /// The results of all MROs are joined. Each class looked at is recorded as read.
     ///
     /// ```text
-    /// after  start the search after this class, as `super()` does; returns `EMPTY` when it is
-    ///        not in the MRO
+    /// after  search each MRO after this class, as `super()` does; an MRO without it gives
+    ///        `EMPTY`
     /// ```
     pub fn lookup_class_attr(&mut self, cls: ClassId, name: Name, after: Option<ClassId>) -> Vals {
-        self.read(DepKey::Hierarchy);
         self.cache_mro(cls);
-        let order = &self.mro_cache[&cls];
-        let start = match after {
-            None => 0,
-            Some(a) => match order.iter().position(|&c| c == a) {
-                Some(i) => i + 1,
-                None => return EMPTY,
-            },
-        };
-        let mut found = EMPTY;
+        if after.is_none()
+            && let Some(order) = self.mro_cache[&cls].single()
+        {
+            // the common case, without cloning the cached orders
+            let mut out: Option<Vals> = None;
+            let mut end = order.len();
+            for (i, &c) in order.iter().enumerate() {
+                if let Some(&v) = self.class_attrs.get(c).and_then(|attrs| attrs.get(&name)) {
+                    out = Some(match out {
+                        None => v,
+                        Some(o) => self.values.union(o, v),
+                    });
+                    if self.class_must.get(c).is_some_and(|m| m.contains(&name)) {
+                        end = i + 1;
+                        break;
+                    }
+                }
+            }
+            if self.deps.is_some() {
+                let looked: Vec<ClassId> = order[..end].to_vec();
+                for c in looked {
+                    self.read(DepKey::Class(c));
+                }
+            }
+            return out.unwrap_or(EMPTY);
+        }
+        let m = self.mro_cache[&cls].clone();
+        let mut out = EMPTY;
+        for order in &m.orders {
+            let found = match after {
+                None => self.lookup_in(order, name, m.exact),
+                Some(a) => {
+                    let Some(i) = order.iter().position(|&c| c == a) else { continue };
+                    if m.exact {
+                        self.lookup_in(&order[i + 1..], name, true)
+                    } else {
+                        // in the merged order, any other class but `cls` may come after it
+                        let rest: Vec<ClassId> = order.iter().copied().filter(|&c| c != a && c != cls).collect();
+                        self.lookup_in(&rest, name, false)
+                    }
+                }
+            };
+            out = self.values.union(out, found);
+        }
+        out
+    }
+
+    /// Return the values of `name` on the classes of `order`, up to one that surely binds it.
+    ///
+    /// ```text
+    /// hide  stop at a class that binds `name` on every path; false joins every class
+    /// ```
+    fn lookup_in(&mut self, order: &[ClassId], name: Name, hide: bool) -> Vals {
+        let mut out: Option<Vals> = None;
         let mut end = order.len();
-        for (i, &c) in order.iter().enumerate().skip(start) {
-            if let Some(v) = self.class_attrs.get(c).and_then(|attrs| attrs.get(&name)) {
-                found = *v;
-                end = i + 1;
-                break;
+        for (i, &c) in order.iter().enumerate() {
+            if let Some(&v) = self.class_attrs.get(c).and_then(|attrs| attrs.get(&name)) {
+                out = Some(match out {
+                    None => v,
+                    Some(o) => self.values.union(o, v),
+                });
+                if hide && self.class_must.get(c).is_some_and(|m| m.contains(&name)) {
+                    end = i + 1;
+                    break;
+                }
             }
         }
         if self.deps.is_some() {
             // the result depends on every class looked at
-            let looked: Vec<ClassId> = order[start..end].to_vec();
-            for c in looked {
+            for &c in &order[..end] {
                 self.read(DepKey::Class(c));
             }
         }
-        found
+        out.unwrap_or(EMPTY)
     }
 
-    /// Return True if any class in `cls`'s MRO defines attribute `name`.
-    pub fn has_class_attr(&mut self, cls: ClassId, name: Name) -> bool {
-        self.read(DepKey::Hierarchy);
+    /// Return True if every lookup of `name` on `cls` finds it on a class.
+    ///
+    /// That is the case when each MRO has a class that binds `name` on every path through its
+    /// body. Every class looked at, up to that one, is recorded as read.
+    pub fn surely_has_class_attr(&mut self, cls: ClassId, name: Name) -> bool {
         self.cache_mro(cls);
-        let order = &self.mro_cache[&cls];
-        let pos = order.iter().position(|&c| self.class_attrs.get(c).is_some_and(|a| a.contains_key(&name)));
-        if self.deps.is_some() {
-            let looked: Vec<ClassId> = order[..pos.map_or(order.len(), |i| i + 1)].to_vec();
-            for c in looked {
-                self.read(DepKey::Class(c));
+        if let Some(order) = self.mro_cache[&cls].single() {
+            let pos = order.iter().position(|&c| self.class_must.get(c).is_some_and(|s| s.contains(&name)));
+            if self.deps.is_some() {
+                let looked: Vec<ClassId> = order[..pos.map_or(order.len(), |i| i + 1)].to_vec();
+                for c in looked {
+                    self.read(DepKey::Class(c));
+                }
+            }
+            return pos.is_some();
+        }
+        let m = self.mro_cache[&cls].clone();
+        let own: [Arc<[ClassId]>; 1];
+        let orders: &[Arc<[ClassId]>] = if m.exact {
+            &m.orders
+        } else {
+            own = [Arc::from([cls])];
+            &own
+        };
+        let mut looked: Vec<ClassId> = Vec::new();
+        let mut sure = true;
+        for order in orders {
+            let pos = order.iter().position(|&c| self.class_must.get(c).is_some_and(|s| s.contains(&name)));
+            if self.deps.is_some() {
+                looked.extend_from_slice(&order[..pos.map_or(order.len(), |i| i + 1)]);
+            }
+            if pos.is_none() {
+                sure = false;
+                break;
             }
         }
-        pos.is_some()
+        for c in looked {
+            self.read(DepKey::Class(c));
+        }
+        sure
+    }
+
+    /// Return True if class `cls` itself binds attribute `name` on every path through its body.
+    pub fn surely_has_own_class_attr(&mut self, cls: ClassId, name: Name) -> bool {
+        self.read(DepKey::Class(cls));
+        self.class_must.get(cls).is_some_and(|s| s.contains(&name))
     }
 
     // ------------------------------------------------------------ nodes
@@ -542,12 +850,16 @@ impl State {
     }
 
     /// Add `node` to the nodes to analyse, if it is new, and set `changed`.
+    ///
+    /// A new node is `fresh` until its first analysis. While the worklist solver runs, it is
+    /// also queued.
     pub fn register(&mut self, node: NodeId) {
         let func = self.values.node_func(node);
         let group = self.by_func.entry(func);
         if !group.contains(&node) {
             group.push(node);
             self.order.push(node);
+            self.fresh.insert(node);
             self.grew(DepKey::Contexts(func));
             if let Some(d) = self.deps.as_deref_mut() {
                 d.registered.push(node);

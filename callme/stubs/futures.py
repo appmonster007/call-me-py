@@ -3,7 +3,7 @@ and `as_completed` and `wait` of both modules."""
 from __future__ import annotations
 
 from ..model import EMPTY, Alloc, Box, Builtin, Site, Vals
-from .registry import Args, Host, boxes_of, call, stub
+from .registry import Args, Host, boxes_of, call, stub, with_keys
 
 
 def new_future(it: Host, site: Site, result: Vals = EMPTY) -> Vals:
@@ -11,7 +11,7 @@ def new_future(it: Host, site: Site, result: Vals = EMPTY) -> Vals:
     alloc = Alloc.of(site)
     res_box = Box("future_res", alloc)
     cb_box = Box("future_cb", alloc)
-    if result and not it.readonly:
+    if result:
         it.state.add_heap(res_box, result)
     return frozenset([Builtin("<future>", (frozenset([res_box]), frozenset([cb_box])))])
 
@@ -34,7 +34,7 @@ def _future_set_result(it: Host, a: Args, site: Site) -> Vals:
     res_boxes = boxes_of(a.pos[0], "future_res")
     cb_boxes = boxes_of(a.pos[1], "future_cb")
     val = a.get(2)
-    if val and not it.readonly:
+    if val:
         for b in res_boxes:
             it.state.add_heap(b, val)
     fut = frozenset([Builtin("<future>", (frozenset(res_boxes), frozenset(cb_boxes)))])
@@ -48,7 +48,7 @@ def _future_add_done_callback(it: Host, a: Args, site: Site) -> Vals:
     res_boxes = boxes_of(a.pos[0], "future_res")
     cb_boxes = boxes_of(a.pos[1], "future_cb")
     cb = a.get(2)
-    if cb and not it.readonly:
+    if cb:
         for b in cb_boxes:
             it.state.add_heap(b, cb)
     fut = frozenset([Builtin("<future>", (frozenset(res_boxes), frozenset(cb_boxes)))])
@@ -97,8 +97,8 @@ def _executor_map(it: Host, a: Args, site: Site) -> Vals:
     """Model `ex.map(fn, *iterables, timeout=..., chunksize=...)`: call `fn` on each iterable."""
     f = a.get(0)
     if a.star is not None:
-        return call(it, f, [], site, star=a.rest(1))
-    return call(it, f, a.pos[1:], site)
+        return call(it, f, [], site, star=with_keys(it, a.rest(1)))
+    return call(it, f, [with_keys(it, v) for v in a.pos[1:]], site)
 
 
 @stub("concurrent.futures.as_completed", "concurrent.futures.wait",

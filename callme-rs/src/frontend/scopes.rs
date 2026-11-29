@@ -3,16 +3,24 @@
 //! Everything here reads syntax only. `walk_scope` visits a scope's own nodes without entering
 //! nested functions or classes, and the other functions are built on it.
 
-use crate::syntax::Name;
-use crate::syntax::ast::{Arguments, Ctx, Expr, Pattern, Stmt};
-use crate::syntax::walk::NodeRef;
+use indexmap::IndexMap;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 
-use super::program::{DefaultRef, NameSet, Sig};
+use crate::name;
+use crate::syntax::Name;
+use crate::syntax::ast::{
+    Arguments, Comprehension, Const, Constant, Ctx, Expr, FunctionDef, NameExpr, Pattern, Pos, Stmt,
+};
+use crate::syntax::walk::{NodeRef, walk};
+
+use super::program::{CompFrame, DataField, DefNames, DefaultRef, NameSet, Sig};
 
 /// Return the parts of a def, lambda or class that run in the enclosing scope.
 ///
-/// These are the decorators, default values, base classes and class keywords: they are
-/// evaluated where the definition is, not inside it. Other nodes have none.
+/// These are the decorators, default values and annotations (`def_annotations`), the base
+/// classes and class keywords: they are evaluated where the definition is, not inside it.
+/// Annotations are included even when `from __future__ import annotations` keeps them from
+/// running, so a lambda in one is always registered. Other nodes have none.
 pub fn outer_parts(n: NodeRef<'_>) -> Vec<NodeRef<'_>> {
     let mut out = Vec::new();
     match n {
@@ -24,6 +32,7 @@ pub fn outer_parts(n: NodeRef<'_>) -> Vec<NodeRef<'_>> {
         NodeRef::Stmt(Stmt::FunctionDef(d)) => {
             out.extend(d.decorator_list.iter().map(NodeRef::Expr));
             defaults(&d.args, &mut out);
+            out.extend(def_annotations(d).into_iter().map(NodeRef::Expr));
         }
         NodeRef::Expr(Expr::Lambda(l)) => defaults(&l.args, &mut out),
         _ => {}
@@ -35,6 +44,17 @@ pub fn outer_parts(n: NodeRef<'_>) -> Vec<NodeRef<'_>> {
 fn defaults<'a>(a: &'a Arguments, out: &mut Vec<NodeRef<'a>>) {
     out.extend(a.defaults.iter().map(NodeRef::Expr));
     out.extend(a.kw_defaults.iter().flatten().map(NodeRef::Expr));
+}
+
+/// Return the annotations of def `d` in the order CPython evaluates them.
+///
+/// That is the plain parameters, then the positional-only ones, `*args`, the keyword-only
+/// ones, `**kwargs`, and the return annotation. They run after the default values, in the
+/// enclosing scope, unless the module has `from __future__ import annotations`.
+pub fn def_annotations(d: &FunctionDef) -> Vec<&Expr> {
+    let a = &d.args;
+    let params = a.args.iter().chain(&a.posonlyargs).chain(&a.vararg).chain(&a.kwonlyargs).chain(&a.kwarg);
+    params.filter_map(|p| p.annotation.as_deref()).chain(d.returns.as_deref()).collect()
 }
 
 /// Return True for a def, lambda or class (a node that opens a scope).
@@ -123,17 +143,50 @@ pub fn alias_binding(name: Name, asname: Option<Name>) -> Name {
     })
 }
 
+/// Return the variables of a comprehension at `pos`, each with the key it is stored under.
+///
+/// The variables are the names its `for` targets bind, in every generator; `:=` targets are
+/// not among them, since they bind in the enclosing scope. The key is `name@line:col`, with
+/// the comprehension's position, so it cannot clash with an identifier or with the same name
+/// in another comprehension.
+pub fn comp_frame(pos: Pos, gens: &[Comprehension]) -> CompFrame {
+    let mut out = CompFrame::new();
+    for g in gens {
+        for n in walk(NodeRef::Expr(&g.target)) {
+            if let NodeRef::Expr(Expr::Name(x)) = n
+                && matches!(x.ctx, Ctx::Store)
+                && !out.iter().any(|(m, _)| *m == x.id)
+            {
+                out.push((x.id, Name::new(&format!("{}@{}:{}", x.id, pos.line, pos.col))));
+            }
+        }
+    }
+    out
+}
+
 /// Return the names local to one scope: its parameters and every name the scope binds.
 ///
 /// Assignments, deletions, defs, classes, imports, `except ... as` and `match` captures
-/// count; names declared `global` or `nonlocal` are removed.
+/// count; names declared `global` or `nonlocal` are removed. A comprehension's `for` targets
+/// do not count, because they are local to the comprehension (`comp_frame`).
 pub fn scope_locals<'a>(body: impl IntoIterator<Item = NodeRef<'a>>, params: &[Name]) -> NameSet {
     let mut names: NameSet = params.iter().copied().collect();
     let mut declared = NameSet::default();
+    // the Name nodes that comprehension targets bind (a comprehension is visited before them)
+    let mut comp_targets: FxHashSet<*const NameExpr> = FxHashSet::default();
     for n in walk_scope(body) {
         match n {
+            NodeRef::Comprehension(c) => {
+                for t in walk(NodeRef::Expr(&c.target)) {
+                    if let NodeRef::Expr(Expr::Name(x)) = t {
+                        comp_targets.insert(std::ptr::from_ref(x));
+                    }
+                }
+            }
             NodeRef::Expr(Expr::Name(x)) if matches!(x.ctx, Ctx::Store | Ctx::Del) => {
-                names.insert(x.id);
+                if !comp_targets.contains(&std::ptr::from_ref(x)) {
+                    names.insert(x.id);
+                }
             }
             NodeRef::Stmt(Stmt::FunctionDef(d)) => {
                 names.insert(d.name);
@@ -159,6 +212,29 @@ pub fn scope_locals<'a>(body: impl IntoIterator<Item = NodeRef<'a>>, params: &[N
     }
     names.retain(|n| !declared.contains(n));
     names
+}
+
+/// Return the locals of a scope that an undecorated plain `def` in that scope binds.
+///
+/// Only these names can hold a closure the analysis knows exactly: the one value is the def's
+/// own closure until something else rebinds the name. Defs inside nested classes bind class
+/// attributes and are not counted. Each name comes with its marker key, `"\0" + name`.
+///
+/// ```text
+/// locals  the scope's locals (`scope_locals`); `global` / `nonlocal` names are not included
+/// ```
+pub fn scope_def_names<'a>(body: impl IntoIterator<Item = NodeRef<'a>>, locals: &NameSet) -> DefNames {
+    let mut out = DefNames::default();
+    for n in walk_scope(body) {
+        if let NodeRef::Stmt(Stmt::FunctionDef(d)) = n
+            && !d.is_async
+            && d.decorator_list.is_empty()
+            && locals.contains(&d.name)
+        {
+            out.entry(d.name).or_insert_with(|| Name::new(&format!("\0{}", d.name)));
+        }
+    }
+    out
 }
 
 /// Return the names declared `global` and those declared `nonlocal` in one scope.
@@ -280,8 +356,8 @@ fn minus(a: &NameSet, b: &NameSet) -> NameSet {
     a.iter().filter(|n| !b.contains(*n)).copied().collect()
 }
 
-/// The state of `scope_must_writes`: the must-written sets at each `return`, and at each
-/// `break` of the enclosing loops.
+/// The state of `must_assigned`: the must-written sets at each `return`, and at each `break`
+/// of the enclosing loops.
 struct MustWrites<'t> {
     /// the names whose writes are tracked
     tracked: &'t NameSet,
@@ -417,9 +493,7 @@ impl MustWrites<'_> {
 /// path.
 ///
 /// Only a plain (not async) def counts, and not a generator, because calling those does not
-/// run their body right away. Loops, `with` blocks and `try` handlers are treated
-/// conservatively, so the result is always a sound under-approximation of the guaranteed
-/// writes.
+/// run their body right away.
 ///
 /// is_plain_def  True for a def that is not async
 pub fn scope_must_writes(is_plain_def: bool, body: &[Stmt], tracked: &NameSet) -> NameSet {
@@ -431,13 +505,158 @@ pub fn scope_must_writes(is_plain_def: bool, body: &[Stmt], tracked: &NameSet) -
     if yields {
         return NameSet::default();
     }
+    must_assigned(body, tracked)
+}
+
+/// Return the class attributes that a class body binds on every path through it.
+///
+/// Such an attribute hides the bases' attributes of the same name; one bound under an `if`,
+/// in a loop, or deleted again, does not (`State::lookup_class_attr`). Names declared `global`
+/// or `nonlocal` are not class attributes.
+pub fn class_must_attrs(body: &[Stmt]) -> NameSet {
+    must_assigned(body, &scope_locals(body.iter().map(NodeRef::Stmt), &[]))
+}
+
+/// Return the names in `tracked` that `stmts` assign on every path that ends normally.
+///
+/// A path ends normally at a `return` or by falling off the end; one that raises does not
+/// count. Loops, `with` blocks and `try` handlers are treated conservatively, so the result
+/// is always an under-approximation of the guaranteed writes. A later `del` removes a name.
+pub fn must_assigned(stmts: &[Stmt], tracked: &NameSet) -> NameSet {
     let mut w = MustWrites { tracked, returns: Vec::new(), loop_breaks: Vec::new() };
-    let (end_must, falls_through) = w.walk(body, NameSet::default());
+    let (end_must, falls_through) = w.walk(stmts, NameSet::default());
     let mut exits = w.returns;
     if falls_through {
         exits.push(end_must);
     }
     if exits.is_empty() { NameSet::default() } else { intersect(&exits) }
+}
+
+/// Return the last name of annotation `e` without its subscript, as `dataclasses` matches it.
+///
+/// `ClassVar[int]`, `typing.ClassVar` and the string `"typing.ClassVar[int]"` all give
+/// "ClassVar". Other expressions give None.
+pub fn annotation_head(e: &Expr) -> Option<Name> {
+    match e {
+        Expr::Subscript(s) => annotation_head(&s.value),
+        Expr::Attribute(a) => Some(a.attr),
+        Expr::Name(n) => Some(n.id),
+        Expr::Constant(Constant { value: Const::Str(s), .. }) => string_head(s).map(Name::new),
+        _ => None,
+    }
+}
+
+/// Return the name a string annotation starts with, after an optional `module.` prefix.
+///
+/// This is the match `dataclasses` makes with `^(?:\s*(\w+)\s*\.)?\s*(\w+)`.
+fn string_head(s: &str) -> Option<&str> {
+    fn word(s: &str) -> &str {
+        let end = s.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(s.len());
+        &s[..end]
+    }
+    let s = s.trim_start();
+    let first = word(s);
+    if first.is_empty() {
+        return None;
+    }
+    let rest = s[first.len()..].trim_start();
+    if let Some(after) = rest.strip_prefix('.') {
+        let second = word(after.trim_start());
+        if !second.is_empty() {
+            return Some(second);
+        }
+    }
+    Some(first)
+}
+
+/// Return the dataclass fields that class body `body` declares, in source order.
+///
+/// Every `name: T` of the class scope is a field, as `__annotations__` lists it, except
+/// `ClassVar` ones and the `_: KW_ONLY` marker, which makes the fields after it keyword-only.
+/// A value `field(...)` (or `dataclasses.field(...)`) sets `init` and `kw_only` from literal
+/// keywords; other values leave the defaults. A name annotated twice keeps its first place.
+pub fn class_fields(body: &[Stmt]) -> Vec<DataField> {
+    let mut out: IndexMap<Name, DataField, FxBuildHasher> = IndexMap::default();
+    let mut kw_only = false;
+    for n in walk_scope(body.iter().map(NodeRef::Stmt)) {
+        let NodeRef::Stmt(Stmt::AnnAssign(a)) = n else {
+            continue;
+        };
+        let Expr::Name(target) = &a.target else {
+            continue;
+        };
+        if !a.simple {
+            continue;
+        }
+        let head = annotation_head(&a.annotation);
+        if head == Some(name!("ClassVar")) {
+            continue;
+        }
+        if head == Some(name!("KW_ONLY")) {
+            kw_only = true;
+            continue;
+        }
+        let (mut init, mut kw) = (true, kw_only);
+        if let Some(Expr::Call(c)) = &a.value
+            && annotation_head(&c.func) == Some(name!("field"))
+        {
+            for k in &c.keywords {
+                if let Expr::Constant(Constant { value: Const::Bool(b), .. }) = k.value {
+                    if k.arg == Some(name!("init")) {
+                        init = b;
+                    } else if k.arg == Some(name!("kw_only")) {
+                        kw = b;
+                    }
+                }
+            }
+        }
+        let field = DataField { name: target.id, init, kw_only: kw, initvar: head == Some(name!("InitVar")) };
+        out.insert(target.id, field);
+    }
+    out.into_values().collect()
+}
+
+/// Return the names of the literal `__match_args__` that a class body binds, or None.
+///
+/// The body must bind `__match_args__` once, at its top level, to a tuple or list of string
+/// constants. Any other binding, or none, gives None: the names are then unknown statically.
+pub fn class_match_args(body: &[Stmt]) -> Option<Vec<Name>> {
+    let target = name!("__match_args__");
+    let mut count = 0;
+    for n in walk_scope(body.iter().map(NodeRef::Stmt)) {
+        let binds = match n {
+            NodeRef::Expr(Expr::Name(x)) => x.id == target && x.ctx != Ctx::Load,
+            NodeRef::Stmt(Stmt::FunctionDef(d)) => d.name == target,
+            NodeRef::Stmt(Stmt::ClassDef(c)) => c.name == target,
+            NodeRef::Alias(a) => a.asname.unwrap_or(a.name) == target,
+            _ => false,
+        };
+        if binds {
+            count += 1;
+        }
+    }
+    if count != 1 {
+        return None;
+    }
+    for s in body {
+        let value = match s {
+            Stmt::Assign(a) if matches!(a.targets.as_slice(), [Expr::Name(x)] if x.id == target) => Some(&a.value),
+            Stmt::AnnAssign(a) if matches!(&a.target, Expr::Name(x) if x.id == target) => a.value.as_ref(),
+            _ => None,
+        };
+        if let Some(Expr::Tuple(x) | Expr::List(x)) = value {
+            let names: Vec<Name> = x
+                .elts
+                .iter()
+                .filter_map(|e| match e {
+                    Expr::Constant(Constant { value: Const::Str(s), .. }) => Some(Name::new(s)),
+                    _ => None,
+                })
+                .collect();
+            return (names.len() == x.elts.len()).then_some(names);
+        }
+    }
+    None
 }
 
 /// Return the names annotated in a class body or assigned as `self.<name>` in its methods.

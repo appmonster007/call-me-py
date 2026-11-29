@@ -2,7 +2,7 @@
 
 use crate::model::{FuncId, Site, SiteKind};
 use crate::syntax::Name;
-use crate::syntax::ast::Expr;
+use crate::syntax::ast::{Expr, Pattern};
 use crate::syntax::unparse;
 
 use super::program::Program;
@@ -27,6 +27,13 @@ pub fn make_site(caller: FuncId, node: &Expr, kind: SiteKind) -> Site {
     if kind == SiteKind::Decorator {
         text.insert(0, '@');
     }
+    let pos = node.pos();
+    Site { caller, line: pos.line, col: pos.col, text: Name::new(&cut(&text, 60)), kind }
+}
+
+/// Return the implicit `Site` of `match` pattern `node`, such as its attribute reads ("attr").
+pub fn make_pattern_site(caller: FuncId, node: &Pattern, kind: SiteKind) -> Site {
+    let text = unparse::pattern_prefix(node, 61);
     let pos = node.pos();
     Site { caller, line: pos.line, col: pos.col, text: Name::new(&cut(&text, 60)), kind }
 }

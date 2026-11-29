@@ -174,11 +174,15 @@ fn dump_program(prog: &Program, out: &mut impl Write) -> io::Result<()> {
     for c in &prog.classes {
         writeln!(
             out,
-            "C {} module={} parent={} known={}",
+            "C {} module={} parent={} known={} must={} match={}",
             c.sym.uid(),
             c.sym.module,
             uid(c.parent),
-            sorted(&c.known_attrs)
+            sorted(&c.known_attrs),
+            sorted(&c.must_attrs),
+            c.match_args
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |m| m.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(","))
         )?;
     }
     Ok(())

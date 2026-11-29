@@ -3,7 +3,7 @@
 use crate::model::{Alloc, EMPTY, Site, Token, Vals};
 use crate::name;
 
-use super::registry::{Args, Host, Registry, call};
+use super::registry::{Args, Host, Registry, call, with_keys};
 
 /// Register this module's stubs, in the Python version's order.
 pub fn register(r: &mut Registry) {
@@ -40,14 +40,17 @@ fn map(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     if a.star.is_some() {
         // unknown number of iterables
         let rest = a.rest(it.values(), 1);
+        let rest = with_keys(it, rest);
         return call(it, f, &[], site, Some(rest));
     }
-    call(it, f, a.from(1), site, None)
+    let args: Vec<Vals> = a.from(1).iter().map(|&v| with_keys(it, v)).collect();
+    call(it, f, &args, site, None)
 }
 
 /// Model `filter(f, xs)` and its itertools variants: call `f` on the elements; return them.
 fn filter(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let elems = a.get(it.values(), 1, None);
+    let elems = with_keys(it, elems);
     let f = a.get(it.values(), 0, None);
     call(it, f, &[elems], site, None);
     elems
@@ -68,6 +71,7 @@ fn compare_sorted(it: &mut dyn Host, elems: Vals, key: Vals, site: Site) {
 /// Without a key the elements themselves are compared. Return the elements plus a new list `Box`.
 fn sorted(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let elems = a.get(it.values(), 0, None);
+    let elems = with_keys(it, elems);
     let key = a.kw(it.values(), name!("key"));
     compare_sorted(it, elems, key, site);
     let v = it.values();
@@ -80,7 +84,7 @@ fn sorted(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 /// The elements come from the single iterable argument, or from all positional arguments
 /// when there are several. Return the elements, plus the `default` keyword.
 fn minmax(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
-    let elems = if a.pos.len() == 1 && a.star.is_none() { a.pos[0] } else { a.rest(it.values(), 0) };
+    let elems = if a.pos.len() == 1 && a.star.is_none() { with_keys(it, a.pos[0]) } else { a.rest(it.values(), 0) };
     let key = a.kw(it.values(), name!("key"));
     compare_sorted(it, elems, key, site);
     let default = a.kw(it.values(), name!("default"));
@@ -146,15 +150,16 @@ fn hash(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 
 /// Model `iter(x)` and `iter(callable, sentinel)`.
 ///
-/// The one-argument form returns what `x.__iter__` returns, or `x` itself for non-instances.
-/// The two-argument form calls the callable with no arguments and returns its results.
+/// The one-argument form returns what `x.__iter__` returns, and the values that stand for
+/// their own elements (`Host::iter_step`). The two-argument form calls the callable with no
+/// arguments and returns its results.
 fn iter(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     if a.pos.len() >= 2 {
         return call(it, a.pos[0], &[], site, None);
     }
     let v = a.get(it.values(), 0, None);
-    let (found, out) = it.invoke_dunder(v, name!("__iter__"), &[], site);
-    let mut res = if found { out } else { v };
+    let (out, kept) = it.iter_step(v, name!("__iter__"), site);
+    let mut res = it.values().union(out, kept);
     if a.star.is_some() {
         // `iter(*pair)` may pass (callable, sentinel)
         let called = call(it, v, &[], site, None);
@@ -163,30 +168,33 @@ fn iter(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     res
 }
 
-/// Model `aiter(x)`: return what `x.__aiter__` returns, or `x` itself for non-instances.
+/// Model `aiter(x)`: return what `x.__aiter__` returns, and what stands for its elements.
 fn aiter(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let v = a.get(it.values(), 0, None);
-    let (found, out) = it.invoke_dunder(v, name!("__aiter__"), &[], site);
-    if found { out } else { v }
+    let (out, kept) = it.iter_step(v, name!("__aiter__"), site);
+    it.values().union(out, kept)
 }
 
 /// Model `next(it, default)`: return what `it.__next__` returns, plus `default`.
 ///
 /// Values without `__next__`, such as collapsed containers, stand for their own elements and
-/// are returned as they are.
+/// are returned as they are (`Host::iter_step`), with the keys of dicts (`with_keys`).
 fn next(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let v = a.get(it.values(), 0, None);
     let default = a.get(it.values(), 1, None);
-    let (found, out) = it.invoke_dunder(v, name!("__next__"), &[], site);
-    it.values().union(if found { out } else { v }, default)
+    let (out, kept) = it.iter_step(v, name!("__next__"), site);
+    let kept = with_keys(it, kept);
+    let r = it.values().union(out, kept);
+    it.values().union(r, default)
 }
 
 /// Model `anext(it, default)`: return what `it.__anext__` returns, plus `default`.
 fn anext(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let v = a.get(it.values(), 0, None);
     let default = a.get(it.values(), 1, None);
-    let (found, out) = it.invoke_dunder(v, name!("__anext__"), &[], site);
-    it.values().union(if found { out } else { v }, default)
+    let (out, kept) = it.iter_step(v, name!("__anext__"), site);
+    let r = it.values().union(out, kept);
+    it.values().union(r, default)
 }
 
 /// Model `any(xs)` and `all(xs)`: iterate `xs` and test truthiness of each element.
@@ -252,14 +260,16 @@ fn bytes(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 
 /// Model `reversed(x)`: call `x.__reversed__` and the `__next__` of what it returns.
 ///
-/// Return the elements that `__next__` yields, or the reversed iterator when it yields
-/// nothing known. Without `__reversed__`, return the elements of iterating `x`.
+/// Return the elements that `__next__` yields, and what stands for its own elements
+/// (`Host::iter_step`). Values without `__reversed__` give the elements of iterating them.
 fn reversed(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let v = a.get(it.values(), 0, None);
-    let (found, out) = it.invoke_dunder(v, name!("__reversed__"), &[], site);
-    if found {
-        let (_, elem) = it.invoke_dunder(out, name!("__next__"), &[], site);
-        return if elem == EMPTY { out } else { elem };
+    let (out, kept) = it.iter_step(v, name!("__reversed__"), site);
+    let (elem, kept_too) = it.iter_step(out, name!("__next__"), site);
+    let mut res = it.values().union(elem, kept_too);
+    if kept != EMPTY {
+        let more = it.iterate(kept, site, false);
+        res = it.values().union(res, more);
     }
-    it.iterate(v, site, false)
+    res
 }

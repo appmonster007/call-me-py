@@ -79,6 +79,10 @@ read side by side. Packages only use the packages before them:
   with one `impl` block per layer, in files of the same names. Dispatch on node kinds is a
   `match`. Stubs are plain functions `fn(&mut dyn Host, &Args, Site) -> Vals`. `Host` is a
   trait in `stubs/` that `Interp` implements, so `stubs` never depends on `analysis`.
+- **Nested first visits.** Python's `solver.visit` hands `analyze` a `nest` callback, which
+  visits a fresh callee at once. Here `analyze` takes the depth to nest at instead, and
+  `Interp::visit_fresh` calls `solver::visit_at` itself. The callees, the order and the
+  `MAX_NEST` cap are the same, so the results stay identical.
 - **The worklist solver** (`analysis/worklist.rs`, `--solver worklist`):
   - While a node is analysed, `State` records which keys it reads (`DepKey`): return values,
     summaries, a function's contexts, class and instance attributes, the heap, the class
@@ -99,7 +103,7 @@ the Rust solvers visit by visit. The Python visualizer wraps the solver function
 `SolveTrace`, the solvers record their trace themselves. `analysis/trace.rs` holds the
 recorder:
 
-- `solver::visit` records each visit.
+- `solver::visit_at` records each visit, a nested one with its depth.
 - `State::grew` records the keys that grow during a visit.
 - `CallGraphPass::step` records the pipeline rounds and the round solver's phases.
 - `solve_worklist` records its phases and the nodes it queues.

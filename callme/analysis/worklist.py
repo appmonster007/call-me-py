@@ -5,7 +5,8 @@ graph settled long ago still pays for all its nodes each time one value grows. T
 keeps a queue instead. While a node is analysed, the `State` records which parts of the
 state it reads (`deps.DepKey`: return values, summaries, class and instance attributes, the
 heap, ...). When a join grows one of those parts, the nodes that read it are queued again,
-and newly registered nodes are queued too.
+and newly registered nodes are queued too, unless `solver.visit` already analysed them
+nested (their reads are recorded like any other's).
 
 When the queue is empty, the decorator sites that are still unresolved are confirmed as the
 identity (as `solver.step` does after a quiet round), which queues their nodes. Last, one
@@ -56,16 +57,15 @@ def solve_worklist(prog: Program, state: State) -> State:
             # only the decorator sites of the node's latest run are pending
             state.pending_decos = {d for d in state.pending_decos if d[0] != n}
             state.changed = False
-            deps.current = n
             grew = visit(prog, state, n)
             any_change = any_change or grew or state.changed
-            deps.current = None
             for key in deps.dirty:
                 for r in deps.readers.get(key, ()):
                     enqueue(r)
             deps.dirty.clear()
             for r in deps.registered:
-                enqueue(r)
+                if r in state.fresh:  # not analysed nested yet
+                    enqueue(r)
             deps.registered.clear()
         # the queue is empty: confirm the decorator sites that are still unresolved
         new = state.pending_decos - state.unknown_decos

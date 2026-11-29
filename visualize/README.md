@@ -102,7 +102,9 @@ solvers         one per solver:
   seconds         untraced wall time, or null
   roots           nodes known before the first visit
   visits          [node, phase, changed (0/1), grew (key indices), new nodes, new call
-                  edges, nodes queued after this visit]
+                  edges, nodes queued after this visit, depth]; a visit with depth d > 0
+                  was nested in the last visit before it of depth d - 1, and its counts
+                  leave out its own nested visits
   phases          {kind, run, start, queued, decos}; a phase runs until the next one starts
   final           {nodes, edges, function_edges}
 compare         same (identical results), function_edges (same function-level graph),

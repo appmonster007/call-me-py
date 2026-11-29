@@ -3,7 +3,7 @@
 use crate::model::{EMPTY, Site, Vals};
 use crate::name;
 
-use super::registry::{Args, Host, Registry, call, fold};
+use super::registry::{Args, Host, Registry, call, fold, with_keys};
 
 /// Register this module's stubs, in the Python version's order.
 pub fn register(r: &mut Registry) {
@@ -31,8 +31,9 @@ pub fn register(r: &mut Registry) {
 
 /// Model `itertools.accumulate(xs, func, initial=...)`: fold `func` over the elements.
 fn accumulate(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
+    let elems = a.get(it.values(), 0, None);
+    let elems = with_keys(it, elems);
     let v = it.values();
-    let elems = a.get(v, 0, None);
     let initial = a.kw(v, name!("initial"));
     let acc = v.union(elems, initial);
     let f = a.get(v, 1, Some(name!("func")));
@@ -43,12 +44,14 @@ fn accumulate(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
 fn starmap(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let f = a.get(it.values(), 0, None);
     let xs = a.get(it.values(), 1, None);
+    let xs = with_keys(it, xs);
     call(it, f, &[], site, Some(xs))
 }
 
 /// Model `itertools.groupby(xs, key)`: call `key` on the elements; return elements and keys.
 fn groupby(it: &mut dyn Host, a: &Args, site: Site) -> Vals {
     let elems = a.get(it.values(), 0, None);
+    let elems = with_keys(it, elems);
     let key = a.get(it.values(), 1, Some(name!("key")));
     let keys = call(it, key, &[elems], site, None);
     it.values().union(elems, keys)

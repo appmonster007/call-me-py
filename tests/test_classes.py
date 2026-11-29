@@ -1023,8 +1023,8 @@ c.my()
     st = State()
     ca = ClassId("A", "t.py", 1, 0)
     cb = ClassId("B", "t.py", 2, 0)
-    st.add_bases(ca, [cb])
-    st.add_bases(cb, [ca])
+    st.add_bases(ca, [[cb]])
+    st.add_bases(cb, [[ca]])
     assert set(st.mro(ca)) == {ca, cb}
     st.add_metaclass(ca, ca)
     assert ca not in st.metaclasses

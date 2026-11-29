@@ -267,6 +267,15 @@ def is_widen_box(tok: Token) -> bool:
     return isinstance(tok, Box) and is_widen_kind(tok.kind)
 
 
+def keys_box(box: Box) -> Box:
+    """Return the heap box that holds the keys of dict `box`.
+
+    No value holds it, so `State.deref`, and with it `d[k]`, `get`, `values` and `pop`, never
+    sees the keys; iteration reads them (`State.dict_keys`).
+    """
+    return Box("dict:keys", box.alloc)
+
+
 def token_label(tok: Token, style: str = "full") -> str:
     """Return the printable name of a token, with ids rendered in `style`.
 

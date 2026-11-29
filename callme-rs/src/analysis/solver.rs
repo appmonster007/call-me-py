@@ -26,6 +26,8 @@ use super::trace::{PhaseKind, record_visit, round_phase};
 
 /// Contexts per function before calls are widened, unless a state says otherwise.
 pub const DEFAULT_MAX_CONTEXTS: usize = 16;
+/// Fresh callees analysed nested inside one another, at most (see `visit_at`).
+pub const MAX_NEST: usize = 16;
 
 /// Which fixpoint algorithm `solve` uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -146,24 +148,47 @@ fn trace_enabled() -> bool {
 }
 
 /// Analyse node `node` once and join its environment, return value and call edges into
-/// `state`; return True if any of them grew.
-///
-/// When `state.trace` is set, the visit is also recorded there (`trace::record_visit`).
+/// `state`; return True if any of them grew (`visit_at`, not nested in another visit).
 pub fn visit(prog: &Program, state: &mut State, node: crate::model::NodeId) -> bool {
-    if state.trace.is_some() {
-        return record_visit(state, node, |s| join_visit(prog, s, node));
-    }
-    join_visit(prog, state, node)
+    visit_at(prog, state, node, 0)
 }
 
-/// `visit` without the trace: analyse `node` and join the results into `state`.
-fn join_visit(prog: &Program, state: &mut State, node: crate::model::NodeId) -> bool {
+/// Analyse node `node` once, nested in `depth` other visits, and join its environment, return
+/// value and call edges into `state`; return True if any of them grew, and then also set
+/// `state.changed`.
+///
+/// What `analyze` writes directly (contexts, attribute tables, the heap, ...) sets
+/// `state.changed` but does not count here. A grown environment or return value is reported to
+/// the worklist solver through `State::grew`, and the reads are recorded for `node`
+/// (`Deps.current`). When `state.trace` is set, the visit is also recorded there
+/// (`trace::record_visit`).
+///
+/// A callee that is still `fresh` when the analysis reaches its call is visited at once,
+/// nested in this visit, so its return value is known at the call. Its caller would otherwise
+/// go on with partial values, and the contexts it makes from them stay for good. At most
+/// `MAX_NEST` visits are nested inside one another; deeper fresh callees wait for the solver.
+pub fn visit_at(prog: &Program, state: &mut State, node: crate::model::NodeId, depth: usize) -> bool {
+    if state.trace.is_some() {
+        return record_visit(state, node, |s| join_visit(prog, s, node, depth));
+    }
+    join_visit(prog, state, node, depth)
+}
+
+/// `visit_at` without the trace: analyse `node` and join the results into `state`.
+fn join_visit(prog: &Program, state: &mut State, node: crate::model::NodeId, depth: usize) -> bool {
+    state.fresh.remove(&node);
+    let outer = state.deps.as_deref_mut().map(|d| d.current.replace(node));
     let started = trace_enabled().then(std::time::Instant::now);
     if started.is_some() {
         let label = crate::output::node_label(&state.values, prog, node, crate::model::Style::Module);
         eprintln!("callme: visiting {label}");
     }
-    let (env, ret, calls) = analyze(node, state, prog, None);
+    let (env, ret, calls) = analyze(node, state, prog, None, (depth < MAX_NEST).then_some(depth + 1));
+    if let Some(d) = state.deps.as_deref_mut()
+        && let Some(o) = outer
+    {
+        d.current = o;
+    }
     if let Some(t) = started {
         let label = crate::output::node_label(&state.values, prog, node, crate::model::Style::Module);
         eprintln!("callme: visited {label} in {:.3}s", t.elapsed().as_secs_f64());
@@ -191,6 +216,9 @@ fn join_visit(prog: &Program, state: &mut State, node: crate::model::NodeId) -> 
         if state.edges.insert(Edge { caller: node, site, callee }) {
             changed = true;
         }
+    }
+    if changed {
+        state.changed = true;
     }
     changed
 }
