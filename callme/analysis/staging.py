@@ -52,6 +52,9 @@ class FlatAcc[K]:
             return True
         if vals is old or vals <= old:
             return False
+        if old <= vals:
+            table[key] = vals
+            return True
         if len(old) >= self.promote_at:
             s = set(old)
             s.update(vals)
@@ -60,6 +63,35 @@ class FlatAcc[K]:
         else:
             table[key] = old | vals
         return True
+
+    def join_diff(self, table: dict[K, Vals], key: K, vals: Vals) -> Vals | set[Token] | None:
+        """Join non-empty `vals` into `table[key]` and return only the newly added tokens, or None."""
+        if not vals:
+            return None
+        if self.sets:
+            s = self.sets.get(key)
+            if s is not None:
+                if vals <= s:
+                    return None
+                diff = set(vals - s)
+                s.update(diff)
+                self.dirty.add(key)
+                return diff
+        old = table.get(key)
+        if old is None:
+            table[key] = vals
+            return vals
+        if vals is old or vals <= old:
+            return None
+        diff = set(vals - old)
+        if len(old) >= self.promote_at:
+            s = set(old)
+            s.update(diff)
+            self.sets[key] = s
+            self.dirty.add(key)
+        else:
+            table[key] = old | vals
+        return diff
 
     def get(self, table: dict[K, Vals], key: K) -> Vals:
         """Materialise `table[key]` if dirty and return it (`EMPTY` when absent)."""
@@ -126,6 +158,9 @@ class EnvAcc[K]:
             return True
         if not vals or vals is old or vals <= old:
             return False
+        if old <= vals:
+            env[name] = vals
+            return True
         if len(old) >= self.promote_at:
             s = set(old)
             s.update(vals)
@@ -212,6 +247,9 @@ class WritesAcc:
             return True
         if vals is old or vals <= old:
             return False
+        if old <= vals:
+            env[name] = vals
+            return True
         if len(old) >= self.promote_at:
             s = set(old)
             s.update(vals)
@@ -287,6 +325,9 @@ class LocalEnv:
             return True
         if vals is old or vals <= old:
             return False
+        if old <= vals:
+            self.env[name] = vals
+            return True
         if len(old) >= PROMOTE_AT:
             s = set(old)
             s.update(vals)

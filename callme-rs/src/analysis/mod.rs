@@ -7,12 +7,15 @@
 //! dependency keys, `compare` the structural comparison of two states, and `trace` the
 //! optional record of every node visit.
 
+pub mod boxgraph;
 pub mod compare;
 pub mod deps;
+pub mod dispatch;
 pub mod interp;
 pub mod mro;
 pub mod pipeline;
 pub mod solver;
+pub mod sparse;
 pub mod staging;
 pub mod state;
 pub mod trace;

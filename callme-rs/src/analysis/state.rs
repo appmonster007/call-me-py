@@ -12,7 +12,9 @@ use std::sync::Arc;
 use indexmap::{IndexMap, IndexSet};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
+use super::boxgraph::BoxGraph;
 pub use super::deps::{DepKey, Deps};
+use super::dispatch::DispatchCache;
 use super::mro::{Mro, Slot, compute_mro};
 use super::staging::{EnvAcc, FlatAcc, LocalEnv, PROMOTE_AT, WritesAcc};
 use super::trace::SolveTrace;
@@ -208,6 +210,10 @@ pub struct State {
     deref_by_hier: FxHashMap<ClassId, Vec<Vals>>,
     /// `deref_cache` keys with allocated instances cached while `builtin_bases` was empty
     deref_has_inst: FxHashSet<Vals>,
+    /// incremental box-inclusion graph with online cycle collapse for `deref`
+    box_graph: BoxGraph,
+    /// boxes whose direct `heap` contents were inspected by `e_binop`
+    direct_heap_boxes: FxHashSet<TokId>,
     /// cached widened `func[*]` node per widened function
     merged_node: Table<FuncId, NodeId>,
     /// deferred mutable staging for widened `entry` slots
@@ -232,6 +238,8 @@ pub struct State {
     pub changed: bool,
     /// dependency tracking, while the worklist solver runs
     pub deps: Option<Box<Deps>>,
+    /// semi-naive call-dispatch cache, while a solver runs; not copied, saved or compared
+    pub dispatch: Option<Box<DispatchCache>>,
     /// a record of every node visit, when the solvers are traced (`analysis::trace`); it is
     /// not part of the result, and `copy` leaves it out
     pub trace: Option<Box<SolveTrace>>,
@@ -270,6 +278,8 @@ impl State {
             deref_by_box: FxHashMap::default(),
             deref_by_hier: FxHashMap::default(),
             deref_has_inst: FxHashSet::default(),
+            box_graph: BoxGraph::new(),
+            direct_heap_boxes: FxHashSet::default(),
             merged_node: Table::default(),
             entry_acc: EnvAcc::new(0), // widened entries grow across many calls
             envs_acc: EnvAcc::new(PROMOTE_AT),
@@ -282,6 +292,7 @@ impl State {
             writes_acc: WritesAcc::new(PROMOTE_AT),
             changed: false,
             deps: None,
+            dispatch: None,
             trace: None,
         }
     }
@@ -322,6 +333,7 @@ impl State {
         s.flush(true);
         s.pending_decos.clear();
         s.trace = None;
+        s.dispatch = None;
         s
     }
 
@@ -426,6 +438,13 @@ impl State {
             grown = true;
         }
         if grown {
+            if let Some(dc) = self.dispatch.as_deref_mut() {
+                if name == name!("__call__") {
+                    dc.invalidate_call(cls);
+                } else if name == name!("__init__") || name == name!("__new__") {
+                    dc.invalidate_init(cls);
+                }
+            }
             self.grew(DepKey::ClassAttr(cls, name));
             if is_new {
                 self.grew(DepKey::Class(cls));
@@ -456,6 +475,9 @@ impl State {
             grown |= self.defaults_acc.join(&mut self.defaults, &mut self.values, tok, name, vals, false);
         }
         if grown {
+            if let Some(dc) = self.dispatch.as_deref_mut() {
+                dc.on_defaults_grew();
+            }
             self.grew(DepKey::Defaults(tok));
         }
     }
@@ -473,11 +495,52 @@ impl State {
         self.inst_attrs.get(inst).and_then(|e| e.get(&name)).copied().unwrap_or(EMPTY)
     }
 
-    /// Join `vals` into what is stored in container token `b`, setting `changed` if it grew.
+    /// Rebuild the incremental box-inclusion graph from `self.heap` and clear `deref` caches.
+    ///
+    /// Called after deserialising `State::heap` directly (e.g. `persist::state_from_json`).
+    pub fn rebuild_box_graph(&mut self) {
+        self.heap_acc.flush_all(&mut self.heap, &mut self.values, false);
+        self.box_graph.rebuild(&self.heap, &self.values);
+        self.deref_cache.clear();
+        self.deref_by_box.clear();
+        self.deref_by_hier.clear();
+        self.deref_has_inst.clear();
+    }
+
+    /// Join `vals` into what is stored in container token `b`, updating the box-inclusion graph.
     pub fn add_heap(&mut self, b: TokId, vals: Vals) {
-        if self.heap_acc.join(&mut self.heap, &mut self.values, b, vals) {
-            self.evict_deref_box(b);
-            self.grew(DepKey::Heap(b));
+        let mut diff: Vec<TokId> = Vec::new();
+        if !self.heap_acc.join_diff(&mut self.heap, &mut self.values, b, vals, &mut diff) {
+            return;
+        }
+        let upd = self.box_graph.add_tokens(b, &diff, &self.values);
+        if !upd.merges.is_empty() {
+            for (old, rep) in upd.merges {
+                if upd.grown_merged.contains(&old) {
+                    self.evict_deref_box(old);
+                    self.grew(DepKey::Heap(old));
+                } else if let Some(aff) = self.deref_by_box.remove(&old) {
+                    let dst = self.deref_by_box.entry(rep).or_default();
+                    for v in aff {
+                        if self.deref_cache.contains_key(&v) && dst.last() != Some(&v) {
+                            dst.push(v);
+                        }
+                    }
+                }
+                if let Some(d) = self.deps.as_deref_mut() {
+                    d.merge_heap(old, rep);
+                }
+            }
+        }
+        for &rep in &upd.grown_reps {
+            self.evict_deref_box(rep);
+            self.grew(DepKey::Heap(rep));
+        }
+        if !self.direct_heap_boxes.is_empty() && self.direct_heap_boxes.contains(&b) {
+            let rep = self.box_graph.find(b);
+            if !upd.grown_reps.contains(&rep) {
+                self.grew(DepKey::Heap(rep));
+            }
         }
     }
 
@@ -485,6 +548,14 @@ impl State {
     #[inline]
     pub fn heap_val(&mut self, b: TokId) -> Vals {
         self.heap_acc.get(&mut self.heap, &mut self.values, b)
+    }
+
+    /// Return direct contents of `b` and record a direct-heap dependency for `b`.
+    pub fn direct_heap_val(&mut self, b: TokId) -> Vals {
+        self.direct_heap_boxes.insert(b);
+        let rep = self.box_graph.find(b);
+        self.read(DepKey::Heap(rep));
+        self.heap_val(b)
     }
 
     /// Join `vals` into the writes to variable `name` of `func` made from other scopes.
@@ -517,13 +588,18 @@ impl State {
     /// or transitively by its callees, so callers in flow mode can apply them at call sites.
     pub fn add_write(&mut self, node: NodeId, func: FuncId, name: Name, vals: Vals) {
         if self.writes_acc.join(&mut self.writes, &mut self.values, node, func, name, vals) {
+            if let Some(dc) = self.dispatch.as_deref_mut() {
+                dc.on_writes_grew(node);
+            }
             self.grew(DepKey::Writes(node));
         }
     }
 
     /// Materialise and return the side-effect writes recorded for `node`.
     pub fn writes_of(&mut self, node: NodeId) -> Option<&Writes> {
-        self.writes_acc.flush_node(&mut self.writes, &mut self.values, node);
+        if self.writes_acc.is_dirty() {
+            self.writes_acc.flush_node(&mut self.writes, &mut self.values, node);
+        }
         self.writes.get(node)
     }
 
@@ -575,7 +651,13 @@ impl State {
 
     /// Join `ret` into `ret[node]`; return True if it grew.
     pub fn join_ret(&mut self, node: NodeId, ret: Vals) -> bool {
-        self.ret_acc.join(&mut self.ret, &mut self.values, node, ret)
+        if self.ret_acc.join(&mut self.ret, &mut self.values, node, ret) {
+            if let Some(dc) = self.dispatch.as_deref_mut() {
+                dc.on_ret_grew(node);
+            }
+            return true;
+        }
+        false
     }
 
     /// Materialise and return the attributes defined on class `cls` itself.
@@ -637,8 +719,14 @@ impl State {
                         d.read_builtin_bases();
                     }
                 }
-                for &b in entry.boxes.iter() {
-                    d.read(DepKey::Heap(b));
+                if self.box_graph.has_collapsed() {
+                    for &b in entry.boxes.iter() {
+                        d.read(DepKey::Heap(self.box_graph.find_ro(b)));
+                    }
+                } else {
+                    for &b in entry.boxes.iter() {
+                        d.read(DepKey::Heap(b));
+                    }
                 }
             }
             return out;
@@ -704,68 +792,100 @@ impl State {
             );
             return vals;
         }
-        let mut seen: Vec<TokId> = Vec::new();
-        let mut seen_set: Option<FxHashSet<TokId>> = None;
-        let mut out = ValBuilder::new();
-        let base = if has_widen {
-            self.values.filter(vals, |v, t| !matches!(v.get(t), Token::Box { kind, .. } if is_widen_kind(kind)))
-        } else {
-            vals
-        };
-        out.push(base);
-        if !backing.is_empty() {
-            let extra = self.values.of(backing);
-            out.push(extra);
-        }
-        while let Some(b) = todo.pop() {
-            let already = match seen_set.as_ref() {
-                Some(s) => s.contains(&b),
-                None => seen.contains(&b),
-            };
-            if already {
-                continue;
-            }
-            seen.push(b);
-            if let Some(s) = seen_set.as_mut() {
-                s.insert(b);
-            } else if seen.len() == 16 {
-                seen_set = Some(seen.iter().copied().collect());
-            }
-            let stored = self.heap_val(b);
-            if stored == EMPTY {
-                continue;
-            }
-            let mut stored_has_widen = false;
-            for &t in self.values.slice(stored) {
-                if let Token::Box { kind, .. } = *self.values.get(t) {
-                    let is_seen = match seen_set.as_ref() {
-                        Some(s) => s.contains(&t),
-                        None => seen.contains(&t),
+        let mut reps: Vec<TokId> = Vec::with_capacity(todo.len());
+        let out = if todo.len() == 1 {
+            let b0 = todo[0];
+            let r = self.box_graph.find(b0);
+            reps.push(r);
+            let pts_vals = self.box_graph.frozen_of(r, &mut self.values);
+            if pts_vals == EMPTY {
+                if !has_widen && backing.is_empty() {
+                    vals
+                } else {
+                    let mut acc = ValBuilder::new();
+                    let base = if has_widen {
+                        self.values.filter(vals, |v, t| {
+                            !matches!(v.get(t), Token::Box { kind, .. } if is_widen_kind(kind))
+                        })
+                    } else {
+                        vals
                     };
-                    if !is_seen {
-                        todo.push(t);
+                    acc.push(base);
+                    if !backing.is_empty() {
+                        let extra = self.values.of(backing);
+                        acc.push(extra);
                     }
-                    if is_widen_kind(&kind) {
-                        stored_has_widen = true;
+                    acc.finish(&mut self.values)
+                }
+            } else if self.values.len(vals) == 1 && backing.is_empty() {
+                if has_widen || self.box_graph.contains_tok(r, b0) {
+                    pts_vals
+                } else {
+                    self.values.union(pts_vals, vals)
+                }
+            } else {
+                let mut acc = ValBuilder::new();
+                let base = if has_widen {
+                    self.values.filter(vals, |v, t| {
+                        !matches!(v.get(t), Token::Box { kind, .. } if is_widen_kind(kind))
+                    })
+                } else {
+                    vals
+                };
+                acc.push(base);
+                if !backing.is_empty() {
+                    let extra = self.values.of(backing);
+                    acc.push(extra);
+                }
+                acc.push(pts_vals);
+                acc.finish(&mut self.values)
+            }
+        } else {
+            let mut rep_set: Option<FxHashSet<TokId>> = None;
+            for b in todo {
+                let r = self.box_graph.find(b);
+                let already = match rep_set.as_ref() {
+                    Some(s) => s.contains(&r),
+                    None => reps.contains(&r),
+                };
+                if !already {
+                    reps.push(r);
+                    if let Some(s) = rep_set.as_mut() {
+                        s.insert(r);
+                    } else if reps.len() == 16 {
+                        rep_set = Some(reps.iter().copied().collect());
                     }
                 }
             }
-            let add = if stored_has_widen {
-                self.values.filter(stored, |v, t| !matches!(v.get(t), Token::Box { kind, .. } if is_widen_kind(kind)))
+            let mut acc = ValBuilder::new();
+            let base = if has_widen {
+                self.values.filter(vals, |v, t| {
+                    !matches!(v.get(t), Token::Box { kind, .. } if is_widen_kind(kind))
+                })
             } else {
-                stored
+                vals
             };
-            out.push(add);
-        }
-        let out = out.finish(&mut self.values);
+            acc.push(base);
+            if !backing.is_empty() {
+                let extra = self.values.of(backing);
+                acc.push(extra);
+            }
+            for &r in &reps {
+                let pts_vals = self.box_graph.frozen_of(r, &mut self.values);
+                if pts_vals != EMPTY {
+                    acc.push(pts_vals);
+                }
+            }
+            acc.finish(&mut self.values)
+        };
         if let Some(d) = self.deps.as_deref_mut() {
-            for &b in &seen {
-                d.read(DepKey::Heap(b));
+            for &r in &reps {
+                d.read(DepKey::Heap(r));
             }
             d.mark_deref_seen(vals);
         }
-        for &b in &seen {
-            let v = self.deref_by_box.entry(b).or_default();
+        for &r in &reps {
+            let v = self.deref_by_box.entry(r).or_default();
             if v.last() != Some(&vals) {
                 v.push(vals);
             }
@@ -784,7 +904,7 @@ impl State {
         }
         self.deref_cache.insert(
             vals,
-            DerefEntry { res: out, boxes: seen.into_boxed_slice(), has_inst, hier_classes: hier_box },
+            DerefEntry { res: out, boxes: reps.into_boxed_slice(), has_inst, hier_classes: hier_box },
         );
         out
     }
@@ -925,6 +1045,9 @@ impl State {
                 d.bump_mro_epoch();
             }
             self.evict_deref_hier(cls);
+            if let Some(dc) = self.dispatch.as_deref_mut() {
+                dc.invalidate_hier(cls);
+            }
             self.grew(DepKey::Hierarchy(cls));
         }
     }
@@ -949,6 +1072,9 @@ impl State {
                 self.evict_deref_has_inst();
             }
             self.evict_deref_hier(cls);
+            if let Some(dc) = self.dispatch.as_deref_mut() {
+                dc.invalidate_hier(cls);
+            }
             if was_empty {
                 self.grew(DepKey::BuiltinBases);
             }
@@ -990,6 +1116,9 @@ impl State {
             return;
         }
         if self.metaclasses.entry(cls).insert(meta) {
+            if let Some(dc) = self.dispatch.as_deref_mut() {
+                dc.invalidate_hier(cls);
+            }
             self.grew(DepKey::Hierarchy(cls));
         }
     }
@@ -1374,5 +1503,138 @@ mod tests {
         st.add_heap(ba, tok2);
         let got = st.deref(via);
         assert!(st.values.subset(tok2, got));
+    }
+
+    #[test]
+    fn box_graph_cycle_collapse_suppression_and_binop() {
+        use super::Deps;
+        use crate::analysis::{SolveOptions, Solver, solve, step};
+        use crate::output::{state_from_json, state_to_json};
+
+        let prog = build_program("def f1(): pass\ndef f2(): pass\n", "bg.py").unwrap();
+        let mut st = State::new(16, Some(prog.fingerprint.clone()), true);
+        st.deps = Some(Box::new(Deps::default()));
+
+        let a = st.values.tok(Token::Box { kind: name!("list"), alloc: Alloc { func: prog.module, line: 1, col: 0 } });
+        let b = st.values.tok(Token::Box { kind: name!("list"), alloc: Alloc { func: prog.module, line: 2, col: 0 } });
+        let c = st.values.tok(Token::Box { kind: name!("list"), alloc: Alloc { func: prog.module, line: 3, col: 0 } });
+        let w = st.values.tok(Token::Box {
+            kind: name!("widen:partial"),
+            alloc: Alloc { func: prog.module, line: 4, col: 0 },
+        });
+        let t1 =
+            st.values.tok(Token::Builtin { name: name!("<t1>"), bound: Vec::new().into(), bound_kw: Vec::new().into() });
+        let t2 =
+            st.values.tok(Token::Builtin { name: name!("<t2>"), bound: Vec::new().into(), bound_kw: Vec::new().into() });
+        let t3 =
+            st.values.tok(Token::Builtin { name: name!("<t3>"), bound: Vec::new().into(), bound_kw: Vec::new().into() });
+        let tw =
+            st.values.tok(Token::Builtin { name: name!("<w>"), bound: Vec::new().into(), bound_kw: Vec::new().into() });
+
+        let vt1 = st.values.single(t1);
+        let vt2 = st.values.single(t2);
+        let vt3 = st.values.single(t3);
+        let vtw = st.values.single(tw);
+        let va = st.values.single(a);
+        let vb = st.values.single(b);
+        let vc = st.values.single(c);
+        let vw = st.values.single(w);
+
+        let ctx_a = st.values.ctx(&[(name!("k"), vt1)], None, false);
+        let ctx_b = st.values.ctx(&[(name!("k"), vt2)], None, false);
+        let n_a = st.values.node(prog.module, ctx_a);
+        let n_b = st.values.node(prog.module, ctx_b);
+
+        let bc = st.values.of(vec![c, t2]);
+        st.add_heap(c, vt1);
+        st.add_heap(b, bc);
+        st.add_heap(a, vb);
+        let exp_a = st.values.of(vec![a, b, c, t1, t2]);
+        assert_eq!(st.deref(va), exp_a);
+
+        // Subscribe n_a to a and n_b to b
+        st.deps.as_deref_mut().unwrap().set_current(Some(n_a));
+        assert_eq!(st.deref(va), exp_a);
+        st.deps.as_deref_mut().unwrap().set_current(Some(n_b));
+        let exp_b = st.values.of(vec![b, c, t1, t2]);
+        assert_eq!(st.deref(vb), exp_b);
+        let mut stale = Vec::new();
+        st.deps.as_deref_mut().unwrap().take_stale(&mut stale);
+
+        // Redundant add: storing t1 directly into a does NOT grow closure(a) -> no wakeup or eviction
+        st.add_heap(a, vt1);
+        st.deps.as_deref_mut().unwrap().take_stale(&mut stale);
+        assert!(stale.is_empty());
+        assert!(st.deref_cache.contains_key(&va));
+
+        // Close cycle c -> a (a -> b -> c -> a): all three collapse to one rep
+        st.add_heap(c, va);
+        let ra = st.box_graph.find(a);
+        assert_eq!(ra, st.box_graph.find(b));
+        assert_eq!(ra, st.box_graph.find(c));
+        assert_eq!(st.deref(va), exp_a);
+        assert_eq!(st.deref(vb), exp_a);
+        assert_eq!(st.deref(vc), exp_a);
+        st.deps.as_deref_mut().unwrap().take_stale(&mut stale);
+        assert!(stale.contains(&n_b));
+
+        // Future growth on c wakes BOTH n_a and n_b (readers merged onto shared rep)
+        st.add_heap(c, vt3);
+        st.deps.as_deref_mut().unwrap().take_stale(&mut stale);
+        assert!(stale.contains(&n_a) && stale.contains(&n_b));
+
+        // Widen box contents propagate upward while widen box itself is stripped
+        st.add_heap(a, vw);
+        st.add_heap(w, vtw);
+        let res = st.deref(vb);
+        assert!(st.values.subset(vtw, res) && !st.values.subset(vw, res));
+
+        // Persist round-trip rebuilds box graph cleanly
+        st.deps = None;
+        let json = state_to_json(&st, &prog);
+        let mut loaded = state_from_json(&prog, &json).unwrap();
+        let lb = loaded
+            .values
+            .tok(Token::Box { kind: name!("list"), alloc: Alloc { func: prog.module, line: 2, col: 0 } });
+        let lvb = loaded.values.single(lb);
+        let lres = loaded.deref(lvb);
+        assert_eq!(loaded.values.len(lres), st.values.len(res));
+
+        // End-to-end cyclic container + BinOp parity with rounds
+        let src = r#"
+def f1(): pass
+def f2(): pass
+
+a = []
+b = []
+a.append(b)
+b.append(a)
+a.append(f1)
+
+def concat():
+    c = a + []
+    for x in c:
+        if callable(x):
+            x()
+    return c
+
+res = concat()
+
+def mutate():
+    a.append(a)
+    b.append(f2)
+
+mutate()
+for x in res:
+    if callable(x):
+        x()
+"#;
+        let prog2 = build_program(src, "cycle_binop.py").unwrap();
+        let wl = solve(&prog2, None, &SolveOptions { solver: Solver::Worklist, ..Default::default() }, None).unwrap();
+        let rd = solve(&prog2, None, &SolveOptions { solver: Solver::Rounds, ..Default::default() }, None).unwrap();
+        let mut recheck = wl.copy();
+        step(&prog2, &mut recheck);
+        assert!(!recheck.changed);
+        assert!(wl.same_result(&rd));
     }
 }

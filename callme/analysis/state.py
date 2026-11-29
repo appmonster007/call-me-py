@@ -31,7 +31,9 @@ from ..model import (
     keys_box,
 )
 from ..stubs import DEFAULTDICT_HOOK
+from .boxgraph import BoxGraph
 from .deps import DepKey, Deps
+from .dispatch import DispatchCache
 from .mro import Mro, Slot, compute_mro
 from .staging import Env, EnvAcc, FlatAcc, Writes, WritesAcc
 
@@ -77,6 +79,8 @@ class State:
     _deref_by_box: dict[Box, set[Vals]]
     _deref_by_hier: dict[ClassId, set[Vals]]
     _deref_has_inst: set[Vals]
+    _box_graph: BoxGraph
+    _direct_heap_boxes: set[Box]
     _merged: dict[FuncId, Node]  # cached widened `func[*]` node per widened function
     _entry_acc: EnvAcc[Node]
     _envs_acc: EnvAcc[Node]
@@ -89,6 +93,7 @@ class State:
     _writes_acc: WritesAcc
     changed: bool
     deps: Deps | None  # dependency tracking, while the worklist solver runs
+    dispatch: DispatchCache | None  # semi-naive call-dispatch cache, while a solver runs
 
     def __init__(self, max_ctx: int = 16, program: str | None = None, flow: bool = True) -> None:
         """Create an empty state.
@@ -125,6 +130,8 @@ class State:
         self._deref_by_box = {}
         self._deref_by_hier = {}
         self._deref_has_inst = set()
+        self._box_graph = BoxGraph()
+        self._direct_heap_boxes = set()
         self._merged = {}
         self._entry_acc = EnvAcc(promote_at=0)  # widened entries grow across many calls
         self._envs_acc = EnvAcc()
@@ -137,6 +144,7 @@ class State:
         self._writes_acc = WritesAcc()
         self.changed = False
         self.deps = None
+        self.dispatch = None
 
     def flush(self, *, clear: bool = False) -> None:
         """Materialise every staged mutable set back into the public `State` tables.
@@ -175,6 +183,8 @@ class State:
         new.builtin_bases = {c: set(k) for c, k in self.builtin_bases.items()}
         new.unknown_decos = set(self.unknown_decos)
         new.fresh = set(self.fresh)
+        new._box_graph = self._box_graph.copy()
+        new._direct_heap_boxes = set(self._direct_heap_boxes)
         return new
 
     def same_result(self, other: State) -> bool:
@@ -253,6 +263,8 @@ class State:
             if self._defaults_acc.join(self.defaults, tok, name, vals):
                 grown = True
         if grown:
+            if self.dispatch is not None:
+                self.dispatch.on_defaults_grew()
             self.grew(("defaults", tok))
 
     def defaults_of(self, tok: Closure) -> Env:
@@ -275,6 +287,11 @@ class State:
                 names.add(name)
                 grown = True
         if grown:
+            if self.dispatch is not None:
+                if name == "__call__":
+                    self.dispatch.invalidate_call(cls)
+                elif name == "__init__" or name == "__new__":
+                    self.dispatch.invalidate_init(cls)
             self.grew(("class_attr", cls, name))
             if is_new:
                 self.grew(("class", cls))
@@ -297,17 +314,62 @@ class State:
             self._inst_acc.flush_name(self.inst_attrs, inst, name)
         return self.inst_attrs.get(inst, _EMPTY_ENV).get(name, EMPTY)
 
+    def rebuild_box_graph(self) -> None:
+        """Rebuild the incremental box-inclusion graph from `self.heap` and clear `deref` caches.
+
+        Called after deserialising `State.heap` directly (e.g. `persist.state_from_dict`).
+        """
+        self._heap_acc.flush_all(self.heap)
+        self._box_graph.rebuild(self.heap)
+        self._deref_cache.clear()
+        self._deref_by_box.clear()
+        self._deref_by_hier.clear()
+        self._deref_has_inst.clear()
+
     def add_heap(self, box: Box, vals: Vals) -> None:
-        """Join `vals` into what is stored in container `box`, setting `changed` if it grew."""
-        if self._heap_acc.join(self.heap, box, vals):
-            self._evict_deref_box(box)
-            self.grew(("heap", box))
+        """Join `vals` into what is stored in container `box`, updating the box-inclusion graph."""
+        diff = self._heap_acc.join_diff(self.heap, box, vals)
+        if diff is None:
+            return
+        grown_reps, merges, grown_merged = self._box_graph.add_tokens(box, diff)
+        if merges:
+            d = self.deps
+            by_box = self._deref_by_box
+            for old, rep in merges:
+                if old in grown_merged:
+                    self._evict_deref_box(old)
+                    self.grew(("heap", old))
+                else:
+                    aff = by_box.pop(old, None)
+                    if aff is not None:
+                        dst = by_box.get(rep)
+                        if dst is None:
+                            by_box[rep] = aff
+                        else:
+                            dst.update(aff)
+                if d is not None:
+                    d.merge_heap(old, rep)
+        for rep in grown_reps:
+            self._evict_deref_box(rep)
+            self.grew(("heap", rep))
+        if self._direct_heap_boxes and box in self._direct_heap_boxes:
+            rep = self._box_graph.find(box)
+            if rep not in grown_reps:
+                self.grew(("heap", rep))
 
     def heap_val(self, box: Box) -> Vals:
         """Return what is stored in container `box`, materialising any staged updates."""
         if self._heap_acc.dirty:
             return self._heap_acc.get(self.heap, box)
         return self.heap.get(box, EMPTY)
+
+    def direct_heap_val(self, box: Box) -> Vals:
+        """Return direct contents of `box` and record a direct-heap dependency for `box`."""
+        self._direct_heap_boxes.add(box)
+        d = self.deps
+        if d is not None:
+            d.read_heap(self._box_graph.find(box))
+        return self.heap_val(box)
 
     def add_extern(self, func: FuncId, name: str, vals: Vals) -> None:
         """Join `vals` into the writes to variable `name` of `func` made from other scopes.
@@ -337,12 +399,15 @@ class State:
         or transitively by its callees, so callers in flow mode can apply them at call sites.
         """
         if self._writes_acc.join(self.writes, node, func, name, vals):
+            if self.dispatch is not None:
+                self.dispatch.on_writes_grew(node)
             self.grew(("writes", node))
 
     def writes_of(self, node: Node) -> Writes | None:
         """Return the materialized side-effect writes recorded for `node`, or None."""
-        self._writes_acc.flush_node(self.writes, node)
-        return self.writes.get(node)
+        if self._writes_acc.dirty:
+            self._writes_acc.flush_node(self.writes, node)
+        return self.writes.get(node) if self.writes else None
 
     def entry_of(self, node: Node) -> Env:
         """Return the materialized widened entry environment of `node`."""
@@ -385,7 +450,11 @@ class State:
 
     def join_ret(self, node: Node, ret: Vals) -> bool:
         """Join `ret` into `ret[node]`; return True if it grew."""
-        return self._ret_acc.join(self.ret, node, ret)
+        if self._ret_acc.join(self.ret, node, ret):
+            if self.dispatch is not None:
+                self.dispatch.on_ret_grew(node)
+            return True
+        return False
 
     def deref(self, vals: Vals) -> Vals:
         """Return `vals` plus everything stored into the containers it holds, transitively.
@@ -394,11 +463,23 @@ class State:
         elements of both. An instance of a container subclass adds the boxes it stands for
         (`backing_boxes`) and their contents. Internal widening boxes (`is_widen_kind`) are
         expanded and stripped from the result so they do not leak into user values or
-        contexts. Every box looked at is recorded as read, even while the heap is still empty.
-        Results are memoised with targeted invalidation by box and by hierarchy class.
+        contexts. Each root container's transitive closure is maintained incrementally in
+        `_box_graph`, and results are memoised with targeted invalidation by representative box
+        and by hierarchy class.
         """
         if not vals:
             return EMPTY
+        if len(vals) == 1:
+            (t,) = vals
+            tt = type(t)
+            if tt is not Box:
+                if tt is not Instance or t.alloc is None:
+                    return vals
+                if not self.builtin_bases:
+                    d = self.deps
+                    if d is not None:
+                        d.read_builtin_bases()
+                    return vals
         cached = self._deref_cache.get(vals)
         if cached is not None:
             res, boxes, has_inst, hier_classes = cached
@@ -411,19 +492,29 @@ class State:
                             d.read_hierarchy(c)
                     elif not self.builtin_bases:
                         d.read_builtin_bases()
-                for b in boxes:
-                    d.read_heap(b)
+                parent = self._box_graph.parent
+                if not parent:
+                    for b in boxes:
+                        d.read_heap(b)
+                else:
+                    find = self._box_graph.find
+                    for b in boxes:
+                        d.read_heap(find(b) if b in parent else b)
             return res
         todo: list[Box] = []
         has_widen = False
         insts: list[Instance] = []
         for t in vals:
-            if isinstance(t, Box):
+            tt = type(t)
+            if tt is Box:
+                assert isinstance(t, Box)
                 todo.append(t)
                 if t.widen:
                     has_widen = True
-            elif isinstance(t, Instance) and t.alloc is not None:
-                insts.append(t)
+            elif tt is Instance:
+                assert isinstance(t, Instance)
+                if t.alloc is not None:
+                    insts.append(t)
         has_inst = bool(insts)
         backing: list[Box] = []
         hier_classes: tuple[ClassId, ...] = ()
@@ -457,33 +548,61 @@ class State:
                 else:
                     self._deref_has_inst.add(vals)
             return vals
-        out = ({t for t in vals if not (isinstance(t, Box) and t.widen)}
-               if has_widen else set(vals))
-        out.update(backing)
-        seen: set[Box] = set()
-        dirty_heap = self._heap_acc.dirty
-        heap = self.heap
-        while todo:
-            box = todo.pop()
-            if box in seen:
-                continue
-            seen.add(box)
-            stored = self.heap_val(box) if dirty_heap else heap.get(box)
-            if not stored:
-                continue
-            stored_has_widen = False
-            for t in stored:
-                if isinstance(t, Box):
-                    if t not in seen:
-                        todo.append(t)
-                    if t.widen:
-                        stored_has_widen = True
-            if stored_has_widen:
-                out.update(t for t in stored if not (isinstance(t, Box) and t.widen))
+        bg = self._box_graph
+        if len(todo) == 1:
+            r = bg.find(todo[0])
+            boxes: tuple[Box, ...] = (r,)
+            pts_r = bg.pts.get(r)
+            if not pts_r:
+                if not has_widen and not backing:
+                    res = vals
+                else:
+                    out = ({t for t in vals if not (type(t) is Box and t.widen)}
+                           if has_widen else set(vals))
+                    if backing:
+                        out.update(backing)
+                    res = frozenset(out)
+            elif len(vals) == 1 and not backing:
+                if has_widen or todo[0] in pts_r:
+                    res = bg.frozen_of(r)
+                else:
+                    res = bg.frozen_of(r) | vals
             else:
-                out.update(stored)
-        res = frozenset(out)
-        boxes = tuple(seen)
+                out = ({t for t in vals if not (type(t) is Box and t.widen)}
+                       if has_widen else set(vals))
+                if backing:
+                    out.update(backing)
+                out.update(pts_r)
+                res = frozenset(out)
+        else:
+            seen_reps: dict[Box, None] = {}
+            parent = bg.parent
+            if not parent:
+                for b in todo:
+                    seen_reps[b] = None
+            else:
+                find = bg.find
+                for b in todo:
+                    seen_reps[find(b) if b in parent else b] = None
+            boxes = tuple(seen_reps)
+            pts_map = bg.pts
+            any_pts = False
+            for r in boxes:
+                if r in pts_map:
+                    any_pts = True
+                    break
+            if not any_pts and not has_widen and not backing:
+                res = vals
+            else:
+                out = ({t for t in vals if not (type(t) is Box and t.widen)}
+                       if has_widen else set(vals))
+                if backing:
+                    out.update(backing)
+                for r in boxes:
+                    p = pts_map.get(r)
+                    if p:
+                        out.update(p)
+                res = frozenset(out)
         d = self.deps
         if d is not None:
             for b in boxes:
@@ -599,6 +718,8 @@ class State:
             if self.deps is not None and self.deps.seen_mro:
                 self.deps.seen_mro.clear()
             self._evict_deref_hier(cls)
+            if self.dispatch is not None:
+                self.dispatch.invalidate_hier(cls)
             self.grew(("hierarchy", cls))
 
     def add_builtin_bases(self, cls: ClassId, kinds: Iterable[str]) -> None:
@@ -619,6 +740,8 @@ class State:
             if was_empty:
                 self._evict_deref_has_inst()
             self._evict_deref_hier(cls)
+            if self.dispatch is not None:
+                self.dispatch.invalidate_hier(cls)
             if was_empty:
                 self.grew(("builtin_bases", None))
             self.grew(("hierarchy", cls))
@@ -650,6 +773,8 @@ class State:
         group = self.metaclasses.setdefault(cls, set())
         if meta not in group:
             group.add(meta)
+            if self.dispatch is not None:
+                self.dispatch.invalidate_hier(cls)
             self.grew(("hierarchy", cls))
 
     def get_metaclasses(self, cls: ClassId) -> frozenset[ClassId]:

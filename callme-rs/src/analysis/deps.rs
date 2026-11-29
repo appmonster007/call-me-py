@@ -6,6 +6,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::model::{ClassId, FuncId, NodeId, TokId, Vals};
 use crate::syntax::Name;
 
+use super::sparse::{SparseCache, StmtSub};
 use super::state::Key;
 
 /// Unseen rank sentinel in `Deps::post_order` and SCC ceiling tables.
@@ -219,6 +220,10 @@ pub struct Deps {
     seen_deref: Vec<u32>,
     /// per-visit direct-mapped cache for repeated composite `(id, name)` reads
     visit_cache: [(u32, DepKey); VISIT_CACHE_LEN],
+    /// optional statement-level sparse re-evaluation cache (flow-sensitive worklist only)
+    pub sparse: Option<Box<SparseCache>>,
+    /// active statement subscriber while executing a tracked top-level statement
+    pub stmt_sub: Option<StmtSub>,
     /// readers of keys that grew since the solver last looked, in deterministic order
     stale_list: Vec<NodeId>,
     /// dense epoch mark for O(1) deduplication of `stale_list`
@@ -275,6 +280,8 @@ impl Default for Deps {
             mro_epoch: 1,
             seen_deref: Vec::new(),
             visit_cache: [(0, DepKey::BuiltinBases); VISIT_CACHE_LEN],
+            sparse: None,
+            stmt_sub: None,
             stale_list: Vec::new(),
             stale_mark: Vec::new(),
             stale_epoch: 1,
@@ -312,7 +319,25 @@ impl Deps {
             self.visit_epoch = 1;
         }
         self.bump_mro_epoch();
+        self.builtin_bases_last = None;
         prev
+    }
+
+    /// Switch the active statement subscriber, bumping per-statement dedup epochs when entering
+    /// a tracked statement so repeated reads across sibling statements are still recorded.
+    #[inline]
+    pub fn set_stmt(&mut self, sub: Option<StmtSub>) {
+        self.stmt_sub = sub;
+        if sub.is_some() {
+            self.visit_epoch = self.visit_epoch.wrapping_add(1);
+            if self.visit_epoch == 0 {
+                self.seen_deref.fill(0);
+                self.visit_cache.fill((0, DepKey::BuiltinBases));
+                self.visit_epoch = 1;
+            }
+            self.bump_mro_epoch();
+            self.builtin_bases_last = None;
+        }
     }
 
     /// Invalidate the per-visit MRO dedup cache (called when `current` changes or `bases` grows).
@@ -382,6 +407,11 @@ impl Deps {
             return;
         }
         self.seen_mro[ci] = self.mro_epoch;
+        if let Some(sub) = self.stmt_sub
+            && let Some(sp) = self.sparse.as_deref_mut()
+        {
+            sp.read_mro(merged, sub);
+        }
         for &c in merged {
             record_dense(&mut self.hierarchy, c, cur);
         }
@@ -397,6 +427,11 @@ impl Deps {
             return;
         }
         self.builtin_bases_last = Some(cur);
+        if let Some(sub) = self.stmt_sub
+            && let Some(sp) = self.sparse.as_deref_mut()
+        {
+            sp.read_builtin_bases(sub);
+        }
         record_slot(&mut self.builtin_bases, cur);
     }
 
@@ -407,17 +442,94 @@ impl Deps {
             return;
         };
         match key {
-            DepKey::Ret(n) => record_dense(&mut self.ret, n, cur),
-            DepKey::Env(n) => record_dense(&mut self.env, n, cur),
-            DepKey::Entry(n) => record_dense(&mut self.entry, n, cur),
-            DepKey::Writes(n) => record_dense(&mut self.writes, n, cur),
-            DepKey::Contexts(f) => record_dense(&mut self.contexts, f, cur),
-            DepKey::Extern(f) => record_dense(&mut self.extern_, f, cur),
-            DepKey::Defaults(t) => record_dense(&mut self.defaults, t, cur),
-            DepKey::Class(c) => record_dense(&mut self.cls_all, c, cur),
-            DepKey::Hierarchy(c) => record_dense(&mut self.hierarchy, c, cur),
-            DepKey::Inst(t) => record_dense(&mut self.inst_all, t, cur),
-            DepKey::Heap(b) => record_dense(&mut self.heap, b, cur),
+            DepKey::Ret(n) => {
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
+                record_dense(&mut self.ret, n, cur);
+            }
+            DepKey::Env(n) => {
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
+                record_dense(&mut self.env, n, cur);
+            }
+            DepKey::Entry(n) => {
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
+                record_dense(&mut self.entry, n, cur);
+            }
+            DepKey::Writes(n) => {
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
+                record_dense(&mut self.writes, n, cur);
+            }
+            DepKey::Contexts(f) => {
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
+                record_dense(&mut self.contexts, f, cur);
+            }
+            DepKey::Extern(f) => {
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
+                record_dense(&mut self.extern_, f, cur);
+            }
+            DepKey::Defaults(t) => {
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
+                record_dense(&mut self.defaults, t, cur);
+            }
+            DepKey::Class(c) => {
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
+                record_dense(&mut self.cls_all, c, cur);
+            }
+            DepKey::Hierarchy(c) => {
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
+                record_dense(&mut self.hierarchy, c, cur);
+            }
+            DepKey::Inst(t) => {
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
+                record_dense(&mut self.inst_all, t, cur);
+            }
+            DepKey::Heap(b) => {
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
+                record_dense(&mut self.heap, b, cur);
+            }
             DepKey::BuiltinBases => self.read_builtin_bases(),
             DepKey::ClassAttr(c, name) => {
                 let s = cache_slot(1, c.0, name);
@@ -425,6 +537,11 @@ impl Deps {
                     return;
                 }
                 self.visit_cache[s] = (self.visit_epoch, key);
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
                 record_named(&mut self.class_attr, c, name, cur);
             }
             DepKey::InstAttr(t, name) => {
@@ -433,6 +550,11 @@ impl Deps {
                     return;
                 }
                 self.visit_cache[s] = (self.visit_epoch, key);
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
                 record_named(&mut self.inst_attr, t, name, cur);
             }
             DepKey::EnvVar(n, name) => {
@@ -441,6 +563,11 @@ impl Deps {
                     return;
                 }
                 self.visit_cache[s] = (self.visit_epoch, key);
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
                 record_named(&mut self.env_var, n, name, cur);
             }
             DepKey::FuncEnv(f, name) => {
@@ -449,6 +576,11 @@ impl Deps {
                     return;
                 }
                 self.visit_cache[s] = (self.visit_epoch, key);
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
                 record_named(&mut self.func_env, f, name, cur);
             }
             DepKey::ExternVar(f, name) => {
@@ -457,12 +589,39 @@ impl Deps {
                     return;
                 }
                 self.visit_cache[s] = (self.visit_epoch, key);
+                if let Some(sub) = self.stmt_sub
+                    && let Some(sp) = self.sparse.as_deref_mut()
+                {
+                    sp.read(key, sub);
+                }
                 record_named(&mut self.extern_var, f, name, cur);
             }
         }
     }
 
-    /// Snapshot every current reader of `key` into the stale list.
+    /// Move all recorded readers of collapsed container `old` onto representative `rep`.
+    pub fn merge_heap(&mut self, old: TokId, rep: TokId) {
+        if let Some(sp) = self.sparse.as_deref_mut() {
+            sp.merge_heap(old, rep);
+        }
+        let Some(slot) = self.heap.get_mut(old.index()).and_then(Option::take) else {
+            return;
+        };
+        let i = rep.index();
+        if i >= self.heap.len() {
+            self.heap.resize(i + 1, None);
+        }
+        match &mut self.heap[i] {
+            None => self.heap[i] = Some(slot),
+            Some(dst) => {
+                for &n in slot.as_slice() {
+                    dst.insert(n);
+                }
+            }
+        }
+    }
+
+    /// Snapshot every current reader of `key` into the stale list and dirty subscribed statements.
     #[inline]
     pub fn mark_grew(&mut self, key: DepKey) {
         let readers = match key {
@@ -497,6 +656,9 @@ impl Deps {
                 self.stale_mark[i] = epoch;
                 self.stale_list.push(r);
             }
+        }
+        if let Some(sp) = self.sparse.as_deref_mut() {
+            sp.mark_grew(key);
         }
     }
 

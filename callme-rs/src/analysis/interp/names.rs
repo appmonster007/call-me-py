@@ -25,6 +25,12 @@ impl Interp<'_> {
 
     /// Bind `name` to `vals` in the current function's (or module's) own environment.
     fn bind_local(&mut self, name: Name, vals: Vals, weak: bool) {
+        if self.stmt_recording {
+            self.stmt_writes.insert(name);
+            if weak || self.stmt_weak_writes || self.weak_depth > 0 {
+                self.stmt_deps.insert(name);
+            }
+        }
         if self.flow && !weak {
             // strong update: this binding replaces the old one
             if vals == EMPTY {
@@ -56,6 +62,12 @@ impl Interp<'_> {
     fn mark_inexact(&mut self, key: Name) {
         let mark = self.inexact();
         self.env.insert(key, mark);
+        if self.stmt_recording {
+            self.stmt_writes.insert(key);
+            if self.stmt_weak_writes || self.weak_depth > 0 {
+                self.stmt_deps.insert(key);
+            }
+        }
         for acc in &mut self.tries {
             acc.set_val(key, mark);
         }
@@ -69,12 +81,21 @@ impl Interp<'_> {
     /// have at runtime, and a call through it may strongly kill what they must write
     /// (`apply_exact`, docs/analysis.md §6). The marker key `"\0" + name` is set while it may
     /// hold anything else; being a key of the environment, it is copied and joined with it.
-    pub fn holds_its_def(&self, name: Name) -> bool {
-        self.flow
+    pub fn holds_its_def(&mut self, name: Name) -> bool {
+        if !(self.flow
             && self.class_stack.is_empty()
-            && self.info.def_names.get(&name).is_some_and(|k| !self.env.contains_key(k))
-            && self.env.contains_key(&name)
-            && (self.comp_stack.is_empty() || self.comp_key(name).is_none())
+            && (self.comp_stack.is_empty() || self.comp_key(name).is_none()))
+        {
+            return false;
+        }
+        let Some(&key) = self.info.def_names.get(&name) else {
+            return false;
+        };
+        if self.stmt_recording {
+            self.stmt_deps.insert(name);
+            self.stmt_deps.insert(key);
+        }
+        self.env.contains_key(&name) && !self.env.contains_key(&key)
     }
 
     /// Return the key of comprehension variable `name` if a running comprehension binds it.
@@ -125,6 +146,9 @@ impl Interp<'_> {
     /// Return the value of module global `name`, falling back to `BUILTIN_NAMES`.
     fn lookup_global(&mut self, name: Name) -> Vals {
         let val = if self.info.kind == FuncKind::Module {
+            if self.stmt_recording {
+                self.stmt_deps.insert(name);
+            }
             self.env.get(&name).copied().unwrap_or(EMPTY)
         } else {
             let mod_id = self.prog.module_body(&self.info.sym);
@@ -254,9 +278,15 @@ impl Interp<'_> {
             return self.lookup_global(name);
         }
         if self.info.locals.contains(&name) {
+            if self.stmt_recording {
+                self.stmt_deps.insert(name);
+            }
             return self.env.get(&name).copied().unwrap_or(EMPTY);
         }
         if self.info.kind == FuncKind::Module {
+            if self.stmt_recording {
+                self.stmt_deps.insert(name);
+            }
             let val = self.env.get(&name).copied().unwrap_or(EMPTY);
             if val != EMPTY {
                 return val;
@@ -667,7 +697,15 @@ impl Interp<'_> {
     pub fn apply_writes(&mut self, writes: &Writes, kills: &NameSet) {
         let own = writes.get(&self.info.id);
         if self.flow {
+            let rec = self.stmt_recording;
+            let weak_ctx = self.stmt_weak_writes || self.weak_depth > 0;
             for &name in kills {
+                if rec {
+                    self.stmt_writes.insert(name);
+                    if weak_ctx {
+                        self.stmt_deps.insert(name);
+                    }
+                }
                 let vals = own.and_then(|o| o.get(&name)).copied().unwrap_or(EMPTY);
                 if vals == EMPTY {
                     self.env.shift_remove(&name);
@@ -679,6 +717,10 @@ impl Interp<'_> {
             if let Some(own) = own {
                 for (&name, &vals) in own {
                     if !kills.contains(&name) && vals != EMPTY {
+                        if rec {
+                            self.stmt_writes.insert(name);
+                            self.stmt_deps.insert(name);
+                        }
                         State::join_into(&mut self.state.values, &mut self.env, name, vals);
                         self.join_summary(name, vals);
                     }

@@ -67,6 +67,12 @@ impl Interp<'_> {
             self.state.read(DepKey::ExternVar(own, s.name));
             if !self.state.extern_.get(own).is_some_and(|e| e.contains_key(&s.name)) {
                 self.env.shift_remove(&key);
+                if self.stmt_recording {
+                    self.stmt_writes.insert(key);
+                    if self.stmt_weak_writes || self.weak_depth > 0 {
+                        self.stmt_deps.insert(key);
+                    }
+                }
             }
         }
     }

@@ -349,6 +349,7 @@ def state_from_dict(prog: Program, d: object) -> State:
     state.class_must = {cls(c): set(m) for c, m in doc["class_must"]}
     state.inst_attrs = {get(i, Instance): env(e) for i, e in doc["inst_attrs"]}
     state.heap = {get(i, Box): toks(ids) for i, ids in doc["heap"]}
+    state.rebuild_box_graph()
     state.extern = {func(f): env(e) for f, e in doc["extern"]}
     state.writes = {get(i, Node): {func(f): env(e) for f, e in ws} for i, ws in doc["writes"]}
     state.bases = {cls(c): tuple(tuple(None if b is None else cls(b) for b in slot) for slot in slots)

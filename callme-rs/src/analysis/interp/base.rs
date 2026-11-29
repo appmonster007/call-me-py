@@ -84,6 +84,18 @@ pub struct Interp<'a> {
     pub active_apply: FxHashSet<TokId>,
     /// wrapper tokens that already ran a widened cycle-breaking pass
     pub widened_apply: FxHashSet<TokId>,
+    /// set by `bind_args_into` when `State::defaults` was consulted
+    pub bind_read_defaults: bool,
+    /// true when `analyze` was called without an explicit `env` override
+    pub allow_sparse: bool,
+    /// true while recording local reads/writes of a tracked top-level statement
+    pub stmt_recording: bool,
+    /// true while recording a compound top-level statement whose writes may merge
+    pub stmt_weak_writes: bool,
+    /// local env keys read or weakly/conditionally updated by the active top-level statement
+    pub stmt_deps: FxHashSet<Name>,
+    /// local env keys written or popped by the active top-level statement
+    pub stmt_writes: FxHashSet<Name>,
 }
 
 impl<'a> Interp<'a> {
@@ -113,6 +125,12 @@ impl<'a> Interp<'a> {
             weak_depth: 0,
             active_apply: FxHashSet::default(),
             widened_apply: FxHashSet::default(),
+            bind_read_defaults: false,
+            allow_sparse: false,
+            stmt_recording: false,
+            stmt_weak_writes: false,
+            stmt_deps: FxHashSet::default(),
+            stmt_writes: FxHashSet::default(),
         }
     }
 

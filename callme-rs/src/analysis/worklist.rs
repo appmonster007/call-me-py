@@ -33,7 +33,9 @@ use crate::frontend::Program;
 use crate::model::NodeId;
 
 use super::deps::UNSEEN_RANK;
+use super::dispatch::DispatchCache;
 use super::solver::visit;
+use super::sparse::SparseCache;
 use super::state::{Deps, State};
 use super::trace::PhaseKind;
 
@@ -207,7 +209,12 @@ fn trace_phase(state: &mut State, kind: PhaseKind, log: &mut Option<Vec<NodeId>>
 /// call on the result changes nothing.
 pub fn solve_worklist(prog: &Program, state: &mut State) {
     let mut any_change = false;
-    state.deps = Some(Box::<Deps>::default());
+    let mut deps = Box::<Deps>::default();
+    if state.flow {
+        deps.sparse = Some(Box::new(SparseCache::default()));
+    }
+    state.deps = Some(deps);
+    state.dispatch = Some(Box::new(DispatchCache::new()));
     state.pending_decos.clear();
     let mut wl = Worklist::new(state.trace.is_some());
     let mut stale_buf: Vec<NodeId> = Vec::new();
@@ -313,6 +320,7 @@ pub fn solve_worklist(prog: &Program, state: &mut State) {
         any_change = true;
     }
     state.deps = None;
+    state.dispatch = None;
     state.pending_decos.clear();
     state.flush(true);
     state.changed = any_change;
@@ -873,5 +881,297 @@ pkw(f1)
             assert!(edges.contains(&pair), "missing edge {pair:?}");
         }
         assert!(!edges.contains(&("pdef", "f1")));
+    }
+
+    #[test]
+    fn semi_naive_dispatch_delta_invalidation_writes_and_kills() {
+        let src = r#"
+from functools import partial
+
+def r1(): pass
+def r2(): pass
+def r3(): pass
+def r4(): pass
+def r5(): pass
+def r6(): pass
+
+G_RET = r1
+G_WR = None
+G_DEF = r1
+
+def late_ret(x):
+    return G_RET
+
+def late_write(x):
+    global G_WR
+    G_WR = r2
+    return x
+
+def make_defaulted():
+    def with_default(x, cb=G_DEF):
+        cb()
+        return x
+    return with_default
+
+class CallableObj:
+    pass
+
+class LateInit:
+    pass
+
+c_inst = CallableObj()
+
+def late_call(self, x):
+    return r3
+
+def late_init(self, x):
+    x()
+
+def p_target(a, b):
+    a()
+    return b
+
+fns = [late_ret, late_write, make_defaulted(), c_inst, LateInit, partial(p_target, r4)]
+
+def dispatch_all(arg):
+    out = None
+    for f in fns:
+        out = f(arg)
+    return out
+
+def kill_test(flag):
+    x = r1
+    if flag:
+        def k():
+            nonlocal x
+            x = r2
+    else:
+        def k():
+            nonlocal x
+            x = r3
+    k()
+    x()
+
+res = dispatch_all(r5)
+res()
+kill_test(True)
+
+def mutate():
+    global G_RET, G_DEF
+    G_RET = r6
+    G_DEF = r6
+    make_defaulted()
+    CallableObj.__call__ = late_call
+    LateInit.__init__ = late_init
+    fns.append(lambda x: r6)
+
+mutate()
+if G_WR:
+    G_WR()
+"#;
+        let prog = build_program(src, "semi_naive.py").unwrap();
+        for flow in [true, false] {
+            let wl = solve(
+                &prog,
+                None,
+                &SolveOptions { solver: Solver::Worklist, flow_sensitive: Some(flow), ..SolveOptions::default() },
+                None,
+            )
+            .unwrap();
+            let rd = solve(
+                &prog,
+                None,
+                &SolveOptions { solver: Solver::Rounds, flow_sensitive: Some(flow), ..SolveOptions::default() },
+                None,
+            )
+            .unwrap();
+            assert!(wl.dispatch.is_none() && rd.dispatch.is_none());
+            let mut wl_chk = wl.copy();
+            step(&prog, &mut wl_chk);
+            assert!(!wl_chk.changed);
+            let mut rd_chk = rd.copy();
+            step(&prog, &mut rd_chk);
+            assert!(!rd_chk.changed);
+            assert!(wl.same_result(&rd));
+            let edges: std::collections::BTreeSet<_> = wl
+                .edges
+                .iter()
+                .map(|e| {
+                    (
+                        prog.func(wl.values.node_func(e.caller)).sym.name(),
+                        prog.func(wl.values.node_func(e.callee)).sym.name(),
+                    )
+                })
+                .collect();
+            for pair in [
+                ("dispatch_all", "late_ret"),
+                ("dispatch_all", "late_write"),
+                ("dispatch_all", "with_default"),
+                ("dispatch_all", "late_call"),
+                ("dispatch_all", "late_init"),
+                ("dispatch_all", "p_target"),
+                ("p_target", "r4"),
+                ("with_default", "r1"),
+                ("with_default", "r6"),
+                ("late_init", "r5"),
+                ("<module>", "r1"),
+                ("<module>", "r2"),
+                ("<module>", "r3"),
+                ("<module>", "r5"),
+                ("<module>", "r6"),
+            ] {
+                assert!(edges.contains(&pair), "missing edge {pair:?} (flow={flow})");
+            }
+            if flow {
+                assert!(!edges.contains(&("kill_test", "r1")));
+                assert!(edges.contains(&("kill_test", "r2")));
+                assert!(edges.contains(&("kill_test", "r3")));
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_statement_incremental_re_eval_corner_cases() {
+        let src = r#"
+import nowhere
+
+def s1(): pass
+def s2(): pass
+def s3(): pass
+def s4(): pass
+def s5(): pass
+def s6(): pass
+def s7(): pass
+def s8(): pass
+
+G_SRC = s1
+G_LATE = None
+G_EXT = None
+
+def get_src():
+    return G_SRC
+
+def weak_writer():
+    global G_EXT
+    if G_LATE:
+        G_EXT = G_LATE
+
+box_a = []
+box_b = []
+
+def big_body(arg, cond):
+    u1 = s1
+    u2 = s2
+    x = get_src()
+    if cond:
+        x = s3
+    x()
+    y = arg
+    del y
+    if cond:
+        y = s4
+    y()
+    z = s5
+    def killer():
+        nonlocal z
+        z = s6
+    killer()
+    z()
+    for item in box_a:
+        item()
+    @nowhere.missing_deco
+    def dec_fn():
+        s7()
+    dec_fn()
+    return x
+
+def trigger_changes():
+    global G_SRC, G_LATE
+    G_SRC = s2
+    G_LATE = s8
+    weak_writer()
+    box_a.append(box_b)
+    box_b.append(box_a)
+    box_b.append(s8)
+
+def call_many():
+    r1 = big_body(s1, True)
+    r2 = big_body(s2, False)
+    r3 = big_body(s3, True)
+    r4 = big_body(s4, False)
+    r1()
+    r2()
+    r3()
+    r4()
+
+m_val = s1
+def m_kill():
+    global m_val
+    m_val = s2
+
+def corrupt_m_kill():
+    global m_kill
+    m_kill = s3
+
+call_many()
+m_kill()
+m_val()
+trigger_changes()
+corrupt_m_kill()
+m_kill()
+"#;
+        let prog = build_program(src, "sparse_corners.py").unwrap();
+        for max_ctx in [2, 16] {
+            let wl = solve(
+                &prog,
+                None,
+                &SolveOptions { solver: Solver::Worklist, max_contexts: Some(max_ctx), ..SolveOptions::default() },
+                None,
+            )
+            .unwrap();
+            let rd = solve(
+                &prog,
+                None,
+                &SolveOptions { solver: Solver::Rounds, max_contexts: Some(max_ctx), ..SolveOptions::default() },
+                None,
+            )
+            .unwrap();
+            assert!(wl.deps.is_none() && wl.pending_decos.is_empty());
+            let mut wl_chk = wl.copy();
+            step(&prog, &mut wl_chk);
+            assert!(!wl_chk.changed, "sparse replay missed a dependency (max_ctx={max_ctx})");
+            assert!(wl.same_result(&rd));
+            let edges: std::collections::BTreeSet<_> = wl
+                .edges
+                .iter()
+                .map(|e| {
+                    (
+                        prog.func(wl.values.node_func(e.caller)).sym.name(),
+                        prog.func(wl.values.node_func(e.callee)).sym.name(),
+                    )
+                })
+                .collect();
+            for pair in [
+                ("big_body", "get_src"),
+                ("big_body", "s1"),
+                ("big_body", "s2"),
+                ("big_body", "s3"),
+                ("big_body", "s4"),
+                ("big_body", "s6"),
+                ("big_body", "dec_fn"),
+                ("big_body", "s8"),
+                ("dec_fn", "s7"),
+                ("<module>", "s1"),
+                ("<module>", "s2"),
+                ("<module>", "s3"),
+            ] {
+                assert!(edges.contains(&pair), "missing edge {pair:?} (max_ctx={max_ctx})");
+            }
+            if max_ctx == 16 {
+                assert!(!edges.contains(&("big_body", "s5")));
+            } else {
+                assert!(edges.contains(&("big_body", "s5")));
+            }
+        }
     }
 }

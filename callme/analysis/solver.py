@@ -20,6 +20,7 @@ from typing import Literal, get_args
 
 from ..frontend import Program
 from ..model import Ctx, Edge, Node
+from .dispatch import DispatchCache
 from .interp import analyze
 from .pipeline import Facts, PassState, run_passes
 from .state import State
@@ -86,7 +87,13 @@ def visit(prog: Program, state: State, node: Node, depth: int = 0) -> bool:
     """
     state.fresh.discard(node)
     deps = state.deps
-    outer = deps.set_current(node) if deps is not None else None
+    if deps is not None:
+        outer = deps.set_current(node)
+        outer_sub = deps.stmt_sub
+        deps.stmt_sub = None
+    else:
+        outer = None
+        outer_sub = None
 
     def nest(callee: Node) -> None:
         """Visit fresh `callee` nested in this visit."""
@@ -96,6 +103,7 @@ def visit(prog: Program, state: State, node: Node, depth: int = 0) -> bool:
     if deps is not None:
         deps.mark_post(node)
         deps.set_current(outer)
+        deps.stmt_sub = outer_sub
     changed = False
     if state.join_env(node, env):
         changed = True
@@ -107,6 +115,8 @@ def visit(prog: Program, state: State, node: Node, depth: int = 0) -> bool:
         if edge not in state.edges:
             state.edges.add(edge)
             changed = True
+    if not state.flow and state.dispatch is not None:
+        state.dispatch.commit_node(node)
     if changed:
         state.changed = True
     return changed
@@ -189,7 +199,15 @@ class CallGraphPass:
         if self.solver == "worklist":
             from .worklist import solve_worklist  # worklist imports this module
             return solve_worklist(prog, state).changed
+        if state.dispatch is None:
+            state.dispatch = DispatchCache()
         return step(prog, state).changed
+
+    def finish(self, facts: Facts) -> None:
+        """Release transient solver caches on the call graph state after `run_passes`."""
+        state = facts.states.get(self.name)
+        if isinstance(state, State):
+            state.dispatch = None
 
 
 def solve(prog: Program, state: State | None = None, *, include_unreachable: bool = False,

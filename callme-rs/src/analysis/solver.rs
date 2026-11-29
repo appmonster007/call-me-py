@@ -19,6 +19,7 @@ use crate::error::{Error, Result};
 use crate::frontend::{FuncKind, Program};
 use crate::model::Edge;
 
+use super::dispatch::DispatchCache;
 use super::interp::analyze;
 use super::pipeline::{Facts, Pass, PassState, run_passes};
 use super::state::{DepKey, State};
@@ -177,7 +178,11 @@ pub fn visit_at(prog: &Program, state: &mut State, node: crate::model::NodeId, d
 /// `visit_at` without the trace: analyse `node` and join the results into `state`.
 fn join_visit(prog: &Program, state: &mut State, node: crate::model::NodeId, depth: usize) -> bool {
     state.fresh.remove(&node);
-    let outer = state.deps.as_deref_mut().map(|d| d.set_current(Some(node)));
+    let outer = state.deps.as_deref_mut().map(|d| {
+        let prev_node = d.set_current(Some(node));
+        let prev_sub = d.stmt_sub.take();
+        (prev_node, prev_sub)
+    });
     let started = trace_enabled().then(std::time::Instant::now);
     if started.is_some() {
         let label = crate::output::node_label(&state.values, prog, node, crate::model::Style::Module);
@@ -185,10 +190,11 @@ fn join_visit(prog: &Program, state: &mut State, node: crate::model::NodeId, dep
     }
     let (env, ret, calls) = analyze(node, state, prog, None, (depth < MAX_NEST).then_some(depth + 1));
     if let Some(d) = state.deps.as_deref_mut()
-        && let Some(o) = outer
+        && let Some((prev_node, prev_sub)) = outer
     {
         d.mark_post(node);
-        d.set_current(o);
+        d.set_current(prev_node);
+        d.stmt_sub = prev_sub;
     }
     if let Some(t) = started {
         let label = crate::output::node_label(&state.values, prog, node, crate::model::Style::Module);
@@ -206,6 +212,11 @@ fn join_visit(prog: &Program, state: &mut State, node: crate::model::NodeId, dep
         if state.edges.insert(Edge { caller: node, site, callee }) {
             changed = true;
         }
+    }
+    if !state.flow
+        && let Some(dc) = state.dispatch.as_deref_mut()
+    {
+        dc.commit_node(node);
     }
     if changed {
         state.changed = true;
@@ -320,7 +331,12 @@ impl Pass for CallGraphPass {
             t.begin_run(&state.order);
         }
         match self.opts.solver {
-            Solver::Rounds => round_phase(state, PhaseKind::Round, |s| step(prog, s)),
+            Solver::Rounds => {
+                if state.dispatch.is_none() {
+                    state.dispatch = Some(Box::new(DispatchCache::new()));
+                }
+                round_phase(state, PhaseKind::Round, |s| step(prog, s));
+            }
             Solver::Worklist => super::worklist::solve_worklist(prog, state),
         }
         Ok(state.changed)
@@ -328,6 +344,12 @@ impl Pass for CallGraphPass {
 
     fn self_fixpoint(&self) -> bool {
         self.opts.solver == Solver::Worklist
+    }
+
+    fn finish(&self, facts: &mut Facts) {
+        if let Ok(state) = facts.get_mut::<State>(&self.name) {
+            state.dispatch = None;
+        }
     }
 }
 

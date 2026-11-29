@@ -59,6 +59,9 @@ pub trait Pass {
     fn self_fixpoint(&self) -> bool {
         false
     }
+
+    /// Release any transient per-solve caches held in `facts` when `run_passes` ends.
+    fn finish(&self, _facts: &mut Facts) {}
 }
 
 /// The states of all passes for one program version, keyed by pass name.
@@ -172,18 +175,27 @@ pub fn run_passes(
         }
     }
     let mut dirty = vec![true; passes.len()];
-    for rnd in 0..max_rounds {
+    let mut step_err: Option<Error> = None;
+    let mut converged = false;
+    'rounds: for rnd in 0..max_rounds {
         for (i, p) in passes.iter().enumerate() {
             if !dirty[i] {
                 continue;
             }
             dirty[i] = false;
-            if p.step(prog, &mut facts)? {
-                let sf = p.self_fixpoint();
-                for (j, d) in dirty.iter_mut().enumerate() {
-                    if j != i || !sf {
-                        *d = true;
+            match p.step(prog, &mut facts) {
+                Ok(true) => {
+                    let sf = p.self_fixpoint();
+                    for (j, d) in dirty.iter_mut().enumerate() {
+                        if j != i || !sf {
+                            *d = true;
+                        }
                     }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    step_err = Some(e);
+                    break 'rounds;
                 }
             }
         }
@@ -191,8 +203,18 @@ pub fn run_passes(
             f(rnd, &facts);
         }
         if !dirty.iter().any(|&d| d) {
-            return Ok(facts);
+            converged = true;
+            break;
         }
+    }
+    for p in passes {
+        p.finish(&mut facts);
+    }
+    if let Some(e) = step_err {
+        return Err(e);
+    }
+    if converged {
+        return Ok(facts);
     }
     let names: Vec<String> = passes.iter().map(|p| format!("'{}'", p.name())).collect();
     Err(Error::Runtime(format!("passes did not converge: [{}]", names.join(", "))))

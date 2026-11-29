@@ -62,7 +62,14 @@ class DefLayer(StmtLayer):
             if d is not None:
                 d.read_extern_var(self.info.id, s.name)
             if s.name not in self.state.extern.get(self.info.id, {}):
-                self.env.pop(inexact_key(s.name), None)
+                key = inexact_key(s.name)
+                self.env.pop(key, None)
+                sw = self._stmt_writes
+                if sw is not None:
+                    sw.add(key)
+                    if self._stmt_weak_writes or self._weak_depth > 0:
+                        assert self._stmt_deps is not None
+                        self._stmt_deps.add(key)
 
     s_AsyncFunctionDef: Final = s_FunctionDef
 

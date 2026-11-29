@@ -117,7 +117,7 @@ class OperatorLayer(ExprLayer):
             if top_boxes:
                 elems = (self.state.deref(left)
                          | (self.state.deref(right) if include_right else EMPTY))
-                in_heap = {t for b in top_boxes for t in self.state.heap_val(b)}
+                in_heap = {t for b in top_boxes for t in self.state.direct_heap_val(b)}
                 new_boxes = frozenset(Box(b.kind, Alloc.of(site)) for b in top_boxes)
                 out = join_vals(out, (elems - top_boxes.difference(in_heap)) | new_boxes)
                 self.state.add_dict_keys(new_boxes, self.state.dict_keys(src))  # d1 | d2

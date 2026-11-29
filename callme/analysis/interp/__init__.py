@@ -96,6 +96,7 @@ def analyze(node: Node, state: State, prog: Program, env: Env | None = None,
     """
     it = Interp(prog, state, node)
     it.nest = nest
+    it._allow_sparse = env is None
     d = state.deps
     if d is not None:
         if node.ctx.merged:

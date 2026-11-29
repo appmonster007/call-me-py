@@ -29,7 +29,9 @@ import heapq
 from ..frontend import Program
 from ..model import Node
 from .deps import Deps
+from .dispatch import DispatchCache
 from .solver import visit
+from .sparse import SparseCache
 from .state import State
 
 _UNSEEN = 1 << 30  # priority rank for nodes not yet finished by a DFS visit
@@ -105,7 +107,8 @@ def solve_worklist(prog: Program, state: State) -> State:
     the call.
     """
     any_change = False
-    deps = state.deps = Deps()
+    deps = state.deps = Deps(SparseCache() if state.flow else None)
+    state.dispatch = DispatchCache()
     state.pending_decos.clear()
     # `queued` holds the exact pending set in insertion order (also inspected by `visualize.trace`)
     queued: dict[Node, None] = {}
@@ -187,6 +190,7 @@ def solve_worklist(prog: Program, state: State) -> State:
         if gc_was_on:
             gc.enable()
         state.deps = None
+        state.dispatch = None
         state.pending_decos.clear()
     state.flush(clear=True)
     state.changed = any_change

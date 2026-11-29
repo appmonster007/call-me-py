@@ -104,6 +104,7 @@ pub fn analyze(
         let summary = join_envs(&mut state.values, [&start, &ext, &known]);
         let mut it = Interp::new(prog, state, node);
         it.nest = nest;
+        it.allow_sparse = !explicit_env;
         for &k in start.keys().chain(ext.keys()) {
             it.dirty_env.insert(k);
         }

@@ -154,7 +154,7 @@ impl Interp<'_> {
                 };
                 let mut in_heap = ValBuilder::new();
                 for &(b, _) in &top_boxes {
-                    let stored = self.state.heap_val(b);
+                    let stored = self.state.direct_heap_val(b);
                     in_heap.push(stored);
                 }
                 let in_heap = in_heap.finish(&mut self.state.values);

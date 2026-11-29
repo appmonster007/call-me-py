@@ -599,3 +599,344 @@ pkw(f1)
             ("pdef", "f2"), ("pdef", "f3"),
             ("pkw", "f1"), ("pkw", "f3")} <= edges
     assert ("pdef", "f1") not in edges
+
+
+def test_box_graph_cycle_collapse_suppression_and_binop() -> None:
+    """BoxGraph collapses cycles, suppresses redundant wakeups, handles widen boxes and BinOp."""
+    from callme.analysis.deps import Deps
+    from callme.model import Alloc, Box, Builtin, Ctx, Node
+    from callme.output import state_from_dict, state_to_dict
+
+    prog = build_program("def f1(): pass\ndef f2(): pass\n", "bg.py")
+    st = State(program=prog.fingerprint)
+    deps = Deps()
+    st.deps = deps
+
+    a = Box("list", Alloc(prog.module, 1, 0))
+    b = Box("list", Alloc(prog.module, 2, 0))
+    c = Box("list", Alloc(prog.module, 3, 0))
+    w = Box("widen:partial", Alloc(prog.module, 4, 0))
+    t1 = Builtin("<t1>")
+    t2 = Builtin("<t2>")
+    t3 = Builtin("<t3>")
+    n_a = Node(prog.module, Ctx((("k", frozenset([t1])),), None))
+    n_b = Node(prog.module, Ctx((("k", frozenset([t2])),), None))
+
+    # Build a -> b -> c and populate c with t1; b with t2
+    st.add_heap(c, frozenset([t1]))
+    st.add_heap(b, frozenset([c, t2]))
+    st.add_heap(a, frozenset([b]))
+    assert st.deref(frozenset([a])) == frozenset([a, b, c, t1, t2])
+
+    # Subscribe readers to a and b
+    deps.set_current(n_a)
+    assert st.deref(frozenset([a])) == frozenset([a, b, c, t1, t2])
+    deps.set_current(n_b)
+    assert st.deref(frozenset([b])) == frozenset([b, c, t1, t2])
+    deps.stale.clear()
+
+    # Redundant add: storing t1 directly into a does NOT grow closure(a) -> no eviction or wakeup
+    st.add_heap(a, frozenset([t1]))
+    assert not deps.stale
+    assert frozenset([a]) in st._deref_cache
+
+    # Close cycle c -> a (a -> b -> c -> a): all three collapse to one rep
+    st.add_heap(c, frozenset([a]))
+    assert st._box_graph.find(a) == st._box_graph.find(b) == st._box_graph.find(c)
+    assert st.deref(frozenset([a])) == st.deref(frozenset([b])) == st.deref(frozenset([c]))
+    assert {a, b, c, t1, t2} == st.deref(frozenset([c]))
+    # b gained `a` during collapse, so n_b woke up; a already had {b, c, t1, t2} and gained `a`
+    assert n_b in deps.stale
+    deps.stale.clear()
+
+    # Future growth on c wakes BOTH n_a and n_b (readers merged onto shared rep)
+    st.add_heap(c, frozenset([t3]))
+    assert n_a in deps.stale and n_b in deps.stale
+
+    # Widen box contents propagate upward while widen box itself is stripped
+    st.add_heap(a, frozenset([w]))
+    st.add_heap(w, frozenset([Builtin("<w>")]))
+    res = st.deref(frozenset([b]))
+    assert Builtin("<w>") in res and w not in res
+
+    # Persist round-trip rebuilds box graph cleanly
+    st.deps = None
+    loaded = state_from_dict(prog, state_to_dict(st))
+    assert loaded.deref(frozenset([b])) == st.deref(frozenset([b]))
+
+    # End-to-end cyclic container + BinOp parity with rounds
+    src = """
+def f1(): pass
+def f2(): pass
+
+a = []
+b = []
+a.append(b)
+b.append(a)
+a.append(f1)
+
+def concat():
+    c = a + []
+    for x in c:
+        if callable(x):
+            x()
+    return c
+
+res = concat()
+
+def mutate():
+    a.append(a)
+    b.append(f2)
+
+mutate()
+for x in res:
+    if callable(x):
+        x()
+"""
+    prog2 = build_program(src, "cycle_binop.py")
+    wl = solve(prog2, solver="worklist")
+    rd = solve(prog2, solver="rounds")
+    assert not step(prog2, wl.copy()).changed
+    assert wl.same_result(rd)
+    assert {("concat", "f1"), ("concat", "f2")} <= {(e.caller.func.name, e.callee.func.name) for e in wl.edges}
+
+
+def test_semi_naive_dispatch_delta_invalidation_writes_and_kills() -> None:
+    """Semi-naive dispatch handles delta growth, dirty ret/writes, defaults, class meta and kills."""
+    src = """
+from functools import partial
+
+def r1(): pass
+def r2(): pass
+def r3(): pass
+def r4(): pass
+def r5(): pass
+def r6(): pass
+
+G_RET = r1
+G_WR = None
+G_DEF = r1
+
+def late_ret(x):
+    return G_RET
+
+def late_write(x):
+    global G_WR
+    G_WR = r2
+    return x
+
+def make_defaulted():
+    def with_default(x, cb=G_DEF):
+        cb()
+        return x
+    return with_default
+
+class CallableObj:
+    pass
+
+class LateInit:
+    pass
+
+c_inst = CallableObj()
+
+def late_call(self, x):
+    return r3
+
+def late_init(self, x):
+    x()
+
+def p_target(a, b):
+    a()
+    return b
+
+fns = [late_ret, late_write, make_defaulted(), c_inst, LateInit, partial(p_target, r4)]
+
+def dispatch_all(arg):
+    out = None
+    for f in fns:
+        out = f(arg)
+    return out
+
+def kill_test(flag):
+    x = r1
+    if flag:
+        def k():
+            nonlocal x
+            x = r2
+    else:
+        def k():
+            nonlocal x
+            x = r3
+    k()
+    x()
+
+res = dispatch_all(r5)
+res()
+kill_test(True)
+
+def mutate():
+    global G_RET, G_DEF
+    G_RET = r6
+    G_DEF = r6
+    make_defaulted()  # grows defaults of the same Closure token
+    CallableObj.__call__ = late_call
+    LateInit.__init__ = late_init
+    fns.append(lambda x: r6)
+
+mutate()
+if G_WR:
+    G_WR()
+"""
+    prog = build_program(src, "semi_naive.py")
+    for flow in (True, False):
+        wl = solve(prog, flow_sensitive=flow, solver="worklist")
+        rd = solve(prog, flow_sensitive=flow, solver="rounds")
+        assert wl.dispatch is None and rd.dispatch is None
+        assert not step(prog, wl.copy()).changed
+        assert not step(prog, rd.copy()).changed
+        assert wl.same_result(rd)
+        edges = {(e.caller.func.name, e.callee.func.name) for e in wl.edges}
+        assert {
+            ("dispatch_all", "late_ret"),
+            ("dispatch_all", "late_write"),
+            ("dispatch_all", "with_default"),
+            ("dispatch_all", "late_call"),
+            ("dispatch_all", "late_init"),
+            ("dispatch_all", "p_target"),
+            ("p_target", "r4"),
+            ("with_default", "r1"),
+            ("with_default", "r6"),
+            ("late_init", "r5"),
+            ("<module>", "r1"),
+            ("<module>", "r2"),
+            ("<module>", "r3"),
+            ("<module>", "r5"),
+            ("<module>", "r6"),
+        } <= edges
+        if flow:
+            assert ("kill_test", "r1") not in edges
+            assert {("kill_test", "r2"), ("kill_test", "r3")} <= edges
+
+
+def test_sparse_statement_incremental_re_eval_corner_cases() -> None:
+    """Sparse statement replay preserves strong/weak updates, kills, cycles, widening and decos."""
+    src = """
+import nowhere
+
+def s1(): pass
+def s2(): pass
+def s3(): pass
+def s4(): pass
+def s5(): pass
+def s6(): pass
+def s7(): pass
+def s8(): pass
+
+G_SRC = s1
+G_LATE = None
+G_EXT = None
+
+def get_src():
+    return G_SRC
+
+def weak_writer():
+    global G_EXT
+    if G_LATE:
+        G_EXT = G_LATE
+
+# Box cycle boxes: a <-> b, read before cycle collapses and grows later
+box_a = []
+box_b = []
+
+def big_body(arg, cond):
+    # >= 12 top-level statements so SparseCache always tracks this body, including widened
+    u1 = s1
+    u2 = s2
+    x = get_src()
+    if cond:
+        x = s3
+    x()
+    y = arg
+    del y
+    if cond:
+        y = s4
+    y()
+    z = s5
+    def killer():
+        nonlocal z
+        z = s6
+    killer()
+    z()
+    for item in box_a:
+        item()
+    @nowhere.missing_deco
+    def dec_fn():
+        s7()
+    dec_fn()
+    return x
+
+def trigger_changes():
+    global G_SRC, G_LATE
+    G_SRC = s2
+    G_LATE = s8
+    weak_writer()
+    box_a.append(box_b)
+    box_b.append(box_a)
+    box_b.append(s8)
+
+def call_many():
+    r1 = big_body(s1, True)
+    r2 = big_body(s2, False)
+    r3 = big_body(s3, True)
+    r4 = big_body(s4, False)
+    r1()
+    r2()
+    r3()
+    r4()
+
+# Also test module-level extern_var invalidating holds_its_def after a clean visit
+m_val = s1
+def m_kill():
+    global m_val
+    m_val = s2
+
+def corrupt_m_kill():
+    global m_kill
+    m_kill = s3
+
+call_many()
+m_kill()
+m_val()
+trigger_changes()
+corrupt_m_kill()
+m_kill()
+"""
+    prog = build_program(src, "sparse_corners.py")
+    # max_contexts=2 forces big_body to widen (`node.ctx.merged = True`) on the 3rd/4th calls
+    for max_ctx in (2, 16):
+        wl = solve(prog, max_contexts=max_ctx, solver="worklist")
+        rd = solve(prog, max_contexts=max_ctx, solver="rounds")
+        assert wl.deps is None and not wl.pending_decos
+        assert not step(prog, wl.copy()).changed, "sparse replay missed a dependency"
+        assert wl.same_result(rd)
+        edges = {(e.caller.func.name, e.callee.func.name) for e in wl.edges}
+        assert {
+            ("big_body", "get_src"),
+            ("big_body", "s1"),
+            ("big_body", "s2"),   # from G_SRC growing via get_src() -> preserved across `if cond: x = s3`
+            ("big_body", "s3"),
+            ("big_body", "s4"),
+            ("big_body", "s6"),
+            ("big_body", "dec_fn"),
+            ("big_body", "s8"),   # from box_a <-> box_b cycle collapse + box_b.append(s8)
+            ("dec_fn", "s7"),     # unresolved decorator confirmed via always_dirty
+            ("<module>", "s1"),   # corrupt_m_kill invalidates holds_its_def("m_kill"), preventing strong kill of m_val=s1
+            ("<module>", "s2"),
+            ("<module>", "s3"),
+        } <= edges
+        if max_ctx == 16:
+            assert ("big_body", "s5") not in edges  # strong kill by `killer()` stays exact
+        else:
+            assert ("big_body", "s5") in edges  # widened `big_body[*]` disables strong kills
+
+

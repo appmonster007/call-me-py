@@ -147,6 +147,10 @@ def run_passes(prog: Program, passes: Iterable[Pass], facts: Facts | None = None
             if not any(dirty):
                 return facts
     finally:
+        for p in passes:
+            fin = getattr(p, "finish", None)
+            if fin is not None:
+                fin(facts)
         if gc_was_on:
             gc.enable()
     raise RuntimeError(f"passes did not converge: {[p.name for p in passes]}")

@@ -1,14 +1,33 @@
 //! Layer 7 of the interpreter: statements. `block` dispatches on the statement's kind;
 //! assignments, `assert`, `del`, `return`, `raise`, and `run`, which runs the whole body.
 
+use rustc_hash::FxHashSet;
+
+use crate::analysis::sparse::{SPARSE_MIN_STMTS, StmtSub};
 use crate::frontend::{Body, FuncKind};
 use crate::model::{Alloc, EMPTY, SiteKind, Token, ValBuilder};
 use crate::name;
 use crate::stubs::Kws;
+use crate::syntax::Name;
 use crate::syntax::ast::{Delete, ExceptHandler, Expr, Stmt};
 use crate::syntax::walk::NodeRef;
 
 use super::base::Interp;
+
+/// Return true if `s` can fork and join `Interp::env`, making its writes depend on the prior env.
+#[inline]
+fn is_compound_stmt(s: &Stmt) -> bool {
+    matches!(
+        s,
+        Stmt::If(_)
+            | Stmt::For(_)
+            | Stmt::While(_)
+            | Stmt::Try(_)
+            | Stmt::With(_)
+            | Stmt::Match(_)
+            | Stmt::ClassDef(_)
+    )
+}
 
 impl Interp<'_> {
     /// Run statements in order, dispatching each one by its kind.
@@ -197,11 +216,243 @@ impl Interp<'_> {
                 }
                 Expr::Name(n) if self.flow && self.class_stack.is_empty() && self.info.locals.contains(&n.id) => {
                     self.env.shift_remove(&n.id); // `del x`: x holds nothing until rebound
+                    if self.stmt_recording {
+                        self.stmt_writes.insert(n.id);
+                        if self.stmt_weak_writes || self.weak_depth > 0 {
+                            self.stmt_deps.insert(n.id);
+                        }
+                    }
                 }
                 other => {
                     self.eval_discard(other);
                 }
             }
+        }
+    }
+
+    /// Run `stmts` incrementally via `SparseCache`, replaying clean top-level statements.
+    #[allow(clippy::too_many_lines)]
+    fn run_sparse(&mut self, stmts: &[Stmt]) {
+        let plan_id = self
+            .state
+            .deps
+            .as_deref_mut()
+            .and_then(|d| d.sparse.as_deref_mut())
+            .expect("run_sparse called without sparse cache")
+            .get_or_create(self.node, stmts.len());
+        let is_merged = self.state.ctx_of(self.node).merged;
+        let initialized = self
+            .state
+            .deps
+            .as_deref()
+            .and_then(|d| d.sparse.as_deref())
+            .expect("sparse cache present")
+            .plan(plan_id)
+            .initialized;
+        let mut reached = true;
+        if !initialized {
+            if is_merged {
+                let entry_copy = self.env.clone();
+                self.state
+                    .deps
+                    .as_deref_mut()
+                    .and_then(|d| d.sparse.as_deref_mut())
+                    .expect("sparse cache present")
+                    .plan_mut(plan_id)
+                    .entry_env = entry_copy;
+            }
+            let mut always_cnt: u32 = 0;
+            for (i, s) in stmts.iter().enumerate() {
+                if !self.live {
+                    reached = false;
+                    self.live = true;
+                }
+                self.stmt_deps.clear();
+                self.stmt_writes.clear();
+                self.stmt_recording = true;
+                self.stmt_weak_writes = is_compound_stmt(s);
+                let empty_before = self.empty_decos.len();
+                if let Some(d) = self.state.deps.as_deref_mut() {
+                    if let Some(sp) = d.sparse.as_deref_mut() {
+                        sp.plan_mut(plan_id).clear_dirty(i);
+                    }
+                    d.set_stmt(Some(StmtSub { plan: plan_id, idx: i as u32 }));
+                }
+                self.stmt(s);
+                self.stmt_recording = false;
+                self.stmt_weak_writes = false;
+                let ad = self.empty_decos.len() > empty_before;
+                if ad {
+                    always_cnt += 1;
+                }
+                let plan = self
+                    .state
+                    .deps
+                    .as_deref_mut()
+                    .and_then(|d| d.sparse.as_deref_mut())
+                    .expect("sparse cache present")
+                    .plan_mut(plan_id);
+                let rec = &mut plan.stmts[i];
+                rec.dep_locals.clear();
+                rec.dep_locals.extend(self.stmt_deps.iter().copied());
+                rec.effects.clear();
+                rec.effects.extend(self.stmt_writes.iter().map(|&k| (k, self.env.get(&k).copied())));
+                rec.ended_live = self.live;
+                rec.always_dirty = ad;
+            }
+            if let Some(d) = self.state.deps.as_deref_mut() {
+                d.set_stmt(None);
+                if let Some(sp) = d.sparse.as_deref_mut() {
+                    let plan = sp.plan_mut(plan_id);
+                    plan.always_dirty_count = always_cnt;
+                    plan.initialized = true;
+                }
+            }
+            if !reached {
+                self.live = false;
+            }
+            return;
+        }
+
+        let mut changed_locals: FxHashSet<Name> = FxHashSet::default();
+        if is_merged {
+            let plan = self
+                .state
+                .deps
+                .as_deref_mut()
+                .and_then(|d| d.sparse.as_deref_mut())
+                .expect("sparse cache present")
+                .plan_mut(plan_id);
+            for (&k, &v) in &self.env {
+                if plan.entry_env.get(&k).copied() != Some(v) {
+                    changed_locals.insert(k);
+                }
+            }
+            for &k in plan.entry_env.keys() {
+                if !self.env.contains_key(&k) {
+                    changed_locals.insert(k);
+                }
+            }
+            if !changed_locals.is_empty() {
+                plan.entry_env = self.env.clone();
+            }
+        }
+        {
+            let plan = self
+                .state
+                .deps
+                .as_deref()
+                .and_then(|d| d.sparse.as_deref())
+                .expect("sparse cache present")
+                .plan(plan_id);
+            if plan.dirty_is_empty() && changed_locals.is_empty() && plan.always_dirty_count == 0 {
+                return;
+            }
+        }
+
+        for (i, s) in stmts.iter().enumerate() {
+            if !self.live {
+                reached = false;
+                self.live = true;
+            }
+            let is_clean = {
+                let plan = self
+                    .state
+                    .deps
+                    .as_deref()
+                    .and_then(|d| d.sparse.as_deref())
+                    .expect("sparse cache present")
+                    .plan(plan_id);
+                let rec = &plan.stmts[i];
+                if !rec.always_dirty
+                    && !plan.is_dirty(i)
+                    && (changed_locals.is_empty() || !rec.dep_locals.iter().any(|k| changed_locals.contains(k)))
+                {
+                    for &(k, v) in &rec.effects {
+                        match v {
+                            Some(val) => {
+                                self.env.insert(k, val);
+                            }
+                            None => {
+                                self.env.shift_remove(&k);
+                            }
+                        }
+                        if !changed_locals.is_empty() {
+                            changed_locals.remove(&k);
+                        }
+                    }
+                    self.live = rec.ended_live;
+                    true
+                } else {
+                    false
+                }
+            };
+            if is_clean {
+                continue;
+            }
+            self.stmt_deps.clear();
+            self.stmt_writes.clear();
+            self.stmt_recording = true;
+            self.stmt_weak_writes = is_compound_stmt(s);
+            let empty_before = self.empty_decos.len();
+            if let Some(d) = self.state.deps.as_deref_mut() {
+                if let Some(sp) = d.sparse.as_deref_mut() {
+                    sp.plan_mut(plan_id).clear_dirty(i);
+                }
+                d.set_stmt(Some(StmtSub { plan: plan_id, idx: i as u32 }));
+            }
+            self.stmt(s);
+            self.stmt_recording = false;
+            self.stmt_weak_writes = false;
+            let ad = self.empty_decos.len() > empty_before;
+            let plan = self
+                .state
+                .deps
+                .as_deref_mut()
+                .and_then(|d| d.sparse.as_deref_mut())
+                .expect("sparse cache present")
+                .plan_mut(plan_id);
+            let rec = &mut plan.stmts[i];
+            for &(k, old_v) in &rec.effects {
+                if self.env.get(&k).copied() == old_v {
+                    changed_locals.remove(&k);
+                } else {
+                    changed_locals.insert(k);
+                }
+            }
+            if rec.effects.len() <= 16 {
+                for &k in &self.stmt_writes {
+                    if !rec.effects.iter().any(|&(ek, _)| ek == k) {
+                        changed_locals.insert(k);
+                    }
+                }
+            } else {
+                let old_keys: FxHashSet<Name> = rec.effects.iter().map(|&(k, _)| k).collect();
+                for &k in &self.stmt_writes {
+                    if !old_keys.contains(&k) {
+                        changed_locals.insert(k);
+                    }
+                }
+            }
+            rec.dep_locals.clear();
+            rec.dep_locals.extend(self.stmt_deps.iter().copied());
+            rec.effects.clear();
+            rec.effects.extend(self.stmt_writes.iter().map(|&k| (k, self.env.get(&k).copied())));
+            rec.ended_live = self.live;
+            if ad != rec.always_dirty {
+                rec.always_dirty = ad;
+                if ad {
+                    plan.always_dirty_count += 1;
+                } else {
+                    plan.always_dirty_count -= 1;
+                }
+            }
+        }
+        if let Some(d) = self.state.deps.as_deref_mut() {
+            d.set_stmt(None);
+        }
+        if !reached {
+            self.live = false;
         }
     }
 
@@ -222,7 +473,17 @@ impl Interp<'_> {
                 let v = self.eval(e);
                 self.ret.push(v);
             }
-            Body::Stmts(stmts) => self.block(stmts),
+            Body::Stmts(stmts) => {
+                if self.flow
+                    && self.allow_sparse
+                    && stmts.len() >= SPARSE_MIN_STMTS
+                    && self.state.deps.as_deref().is_some_and(|d| d.sparse.is_some())
+                {
+                    self.run_sparse(stmts);
+                } else {
+                    self.block(stmts);
+                }
+            }
         }
     }
 }

@@ -24,6 +24,7 @@ from ...model import (
     Vals,
     is_widen_box,
 )
+from ..dispatch import DispatchEntry
 from ..staging import LocalEnv
 from ..state import Env, State
 
@@ -100,6 +101,12 @@ class BaseLayer(ABC):
     _weak_depth: int  # > 0 inside conditional expressions, stubs, or implicit calls: no strong kills
     _active_apply: set[Token]  # wrapper tokens currently being dispatched in `apply` (cycle guard)
     _widened_apply: set[Token]  # wrapper tokens that already ran a widened cycle-breaking pass
+    _dispatch_sites: dict[Site, DispatchEntry] | None  # cached per-site entries for `self.node`
+    _bind_read_defaults: bool  # set by `bind_args` when `State.defaults` was consulted
+    _allow_sparse: bool  # True when `analyze` was called without an explicit `env` override
+    _stmt_deps: set[str] | None  # local env keys read/weakly updated by the active top-level stmt
+    _stmt_writes: set[str] | None  # local env keys written/popped by the active top-level stmt
+    _stmt_weak_writes: bool  # True while recording a compound statement whose writes may merge
 
     def __init__(self, prog: Program, state: State, node: Node) -> None:
         """Prepare to interpret `node`, a function body under one context, against `state`."""
@@ -123,6 +130,12 @@ class BaseLayer(ABC):
         self._weak_depth = 0
         self._active_apply = set()
         self._widened_apply = set()
+        self._dispatch_sites = None
+        self._bind_read_defaults = False
+        self._allow_sparse = False
+        self._stmt_deps = None
+        self._stmt_writes = None
+        self._stmt_weak_writes = False
 
     def add_ret(self, vals: Vals) -> None:
         """Join `vals` into the return value accumulated for this visit."""

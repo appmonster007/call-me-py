@@ -626,6 +626,7 @@ pub fn state_from_json(prog: &Program, doc: &Json) -> Result<State> {
         let b = d.tok_of(&state, &i, "Box", is_box)?;
         state.heap.insert(b, v);
     }
+    state.rebuild_box_graph();
     for x in field("extern") {
         let (f, e) = pair(x);
         let env = d.env(&mut state, &e)?;

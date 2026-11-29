@@ -80,6 +80,10 @@ impl<K: Key + Eq + Hash> FlatAcc<K> {
             if values.subset(vals, old) {
                 return false;
             }
+            if values.subset(old, vals) {
+                table.insert(key, vals);
+                return true;
+            }
             let mut set = FxHashSet::with_capacity_and_hasher(values.len(old) + values.len(vals), Default::default());
             set.extend(values.slice(old).iter().copied());
             set.extend(values.slice(vals).iter().copied());
@@ -94,6 +98,67 @@ impl<K: Key + Eq + Hash> FlatAcc<K> {
             table.insert(key, new);
             true
         }
+    }
+
+    /// Join non-empty `vals` into `table[key]`, appending only newly added tokens to `diff`.
+    ///
+    /// Returns True if the slot grew (in which case `diff` is non-empty).
+    pub fn join_diff(
+        &mut self,
+        table: &mut Table<K, Vals>,
+        values: &mut Values,
+        key: K,
+        vals: Vals,
+        diff: &mut Vec<TokId>,
+    ) -> bool {
+        diff.clear();
+        if vals == EMPTY {
+            return false;
+        }
+        if !self.sets.is_empty()
+            && let Some(set) = self.sets.get_mut(&key)
+        {
+            for &t in values.slice(vals) {
+                if set.insert(t) {
+                    diff.push(t);
+                }
+            }
+            if !diff.is_empty() {
+                self.dirty.insert(key);
+                return true;
+            }
+            return false;
+        }
+        let Some(&old) = table.get(key) else {
+            table.insert(key, vals);
+            diff.extend_from_slice(values.slice(vals));
+            return true;
+        };
+        if vals == old {
+            return false;
+        }
+        {
+            let old_s = values.slice(old);
+            for &t in values.slice(vals) {
+                if old_s.binary_search(&t).is_err() {
+                    diff.push(t);
+                }
+            }
+        }
+        if diff.is_empty() {
+            return false;
+        }
+        if values.len(old) >= self.promote_at {
+            let mut set = FxHashSet::with_capacity_and_hasher(values.len(old) + diff.len(), Default::default());
+            set.extend(values.slice(old).iter().copied());
+            set.extend(diff.iter().copied());
+            self.sets.insert(key, set);
+            self.dirty.insert(key);
+        } else {
+            let new = values.union(old, vals);
+            table.insert(key, new);
+        }
+        true
     }
 
     /// Materialise `table[key]` if dirty and return its value (`EMPTY` when absent).
@@ -189,6 +254,10 @@ impl<K: Key + Eq + Hash> EnvAcc<K> {
         if values.len(old) >= self.promote_at {
             if values.subset(vals, old) {
                 return false;
+            }
+            if values.subset(old, vals) {
+                env.insert(name, vals);
+                return true;
             }
             let mut set = FxHashSet::with_capacity_and_hasher(values.len(old) + values.len(vals), Default::default());
             set.extend(values.slice(old).iter().copied());
@@ -320,6 +389,10 @@ impl WritesAcc {
             if values.subset(vals, old) {
                 return false;
             }
+            if values.subset(old, vals) {
+                env.insert(name, vals);
+                return true;
+            }
             let mut set = FxHashSet::with_capacity_and_hasher(values.len(old) + values.len(vals), Default::default());
             set.extend(values.slice(old).iter().copied());
             set.extend(values.slice(vals).iter().copied());
@@ -381,7 +454,7 @@ impl WritesAcc {
 /// Small and single-binding variables stay directly in `env` as interned `Vals`; variables that
 /// grow past `PROMOTE_AT` promote to a mutable `FxHashSet<TokId>` and intern lazily on `get` or
 /// `finish`.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct LocalEnv {
     /// backing environment
     pub env: Env,
@@ -425,6 +498,10 @@ impl LocalEnv {
             if values.subset(vals, old) {
                 return false;
             }
+            if values.subset(old, vals) {
+                self.env.insert(name, vals);
+                return true;
+            }
             let mut set = FxHashSet::with_capacity_and_hasher(values.len(old) + values.len(vals), Default::default());
             set.extend(values.slice(old).iter().copied());
             set.extend(values.slice(vals).iter().copied());
@@ -457,6 +534,19 @@ impl LocalEnv {
             return v;
         }
         self.env.get(&name).copied().unwrap_or(EMPTY)
+    }
+
+    /// Materialise every dirty variable in place and return a clone of `self.env`.
+    pub fn finish_borrowed(&mut self, values: &mut Values) -> Env {
+        if let Some(mut dirty) = self.dirty.take()
+            && let Some(sets) = self.sets.as_ref()
+        {
+            for name in dirty.drain() {
+                let v = intern_set(values, &sets[&name]);
+                self.env.insert(name, v);
+            }
+        }
+        self.env.clone()
     }
 
     /// Materialise every dirty variable and return the finished `Env`.

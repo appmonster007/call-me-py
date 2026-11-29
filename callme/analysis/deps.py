@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Literal
 
 from ..model import Box, ClassId, Closure, FuncId, Instance, Node, Vals
+from .sparse import SparseCache, StmtSub, _mark_dirty
 
 DepKey = (tuple[Literal["ret", "env", "entry", "writes"], Node]
           | tuple[Literal["env_var"], Node, str]
@@ -106,6 +107,8 @@ class Deps:
         "next_post",
         "seen_mro",
         "seen_deref",
+        "sparse",
+        "stmt_sub",
         "ret",
         "env",
         "env_var",
@@ -133,6 +136,8 @@ class Deps:
     next_post: int
     seen_mro: set[ClassId]
     seen_deref: set[Vals]
+    sparse: SparseCache | None
+    stmt_sub: StmtSub | None
     ret: dict[Node, ReaderSlot]
     env: dict[Node, ReaderSlot]
     env_var: dict[Node, dict[str, ReaderSlot]]
@@ -152,8 +157,8 @@ class Deps:
     inst_attr: dict[Instance, dict[str, ReaderSlot]]
     heap: dict[Box, ReaderSlot]
 
-    def __init__(self) -> None:
-        """Create empty dependency tables."""
+    def __init__(self, sparse: SparseCache | None = None) -> None:
+        """Create empty dependency tables, optionally attaching statement-level `sparse`."""
         self.current = None
         self.stale = {}
         self.registered = []
@@ -161,6 +166,8 @@ class Deps:
         self.next_post = 0
         self.seen_mro = set()
         self.seen_deref = set()
+        self.sparse = sparse
+        self.stmt_sub = None
         self.ret = {}
         self.env = {}
         self.env_var = {}
@@ -188,7 +195,18 @@ class Deps:
             self.seen_mro.clear()
         if self.seen_deref:
             self.seen_deref.clear()
+        self.builtin_bases_last = None
         return prev
+
+    def set_stmt(self, sub: StmtSub | None) -> None:
+        """Switch the active statement subscriber, resetting per-statement deduplication caches."""
+        self.stmt_sub = sub
+        if sub is not None:
+            if self.seen_mro:
+                self.seen_mro.clear()
+            if self.seen_deref:
+                self.seen_deref.clear()
+            self.builtin_bases_last = None
 
     def mark_post(self, node: Node) -> None:
         """Assign `node` its DFS finish postorder rank on its first completed visit."""
@@ -201,6 +219,10 @@ class Deps:
         cur = self.current
         if cur is None:
             return
+        sub = self.stmt_sub
+        if sub is not None:
+            assert self.sparse is not None
+            self.sparse.read_ret(node, sub)
         slot = self.ret.get(node)
         if slot is None:
             self.ret[node] = cur
@@ -215,6 +237,10 @@ class Deps:
         """Record that `current` reads the full summary environment of `node`."""
         cur = self.current
         if cur is not None:
+            sub = self.stmt_sub
+            if sub is not None:
+                assert self.sparse is not None
+                self.sparse.read_env(node, sub)
             _add_flat(self.env, node, cur)
 
     def read_env_var(self, node: Node, name: str) -> None:
@@ -222,6 +248,10 @@ class Deps:
         cur = self.current
         if cur is None:
             return
+        sub = self.stmt_sub
+        if sub is not None:
+            assert self.sparse is not None
+            self.sparse.read_env_var(node, name, sub)
         by_name = self.env_var.get(node)
         if by_name is None:
             self.env_var[node] = {name: cur}
@@ -240,6 +270,10 @@ class Deps:
         """Record that `current` reads the widened entry state of `node`."""
         cur = self.current
         if cur is not None:
+            sub = self.stmt_sub
+            if sub is not None:
+                assert self.sparse is not None
+                self.sparse.read_entry(node, sub)
             _add_flat(self.entry, node, cur)
 
     def read_writes(self, node: Node) -> None:
@@ -247,6 +281,10 @@ class Deps:
         cur = self.current
         if cur is None:
             return
+        sub = self.stmt_sub
+        if sub is not None:
+            assert self.sparse is not None
+            self.sparse.read_writes(node, sub)
         slot = self.writes.get(node)
         if slot is None:
             self.writes[node] = cur
@@ -261,36 +299,60 @@ class Deps:
         """Record that `current` reads the context set of `func`."""
         cur = self.current
         if cur is not None:
+            sub = self.stmt_sub
+            if sub is not None:
+                assert self.sparse is not None
+                self.sparse.read_contexts(func, sub)
             _add_flat(self.contexts, func, cur)
 
     def read_func_env(self, func: FuncId, name: str) -> None:
         """Record that `current` reads variable `name` across every context of `func`."""
         cur = self.current
         if cur is not None:
+            sub = self.stmt_sub
+            if sub is not None:
+                assert self.sparse is not None
+                self.sparse.read_func_env(func, name, sub)
             _add_named(self.func_env, func, name, cur)
 
     def read_extern(self, func: FuncId) -> None:
         """Record that `current` reads all cross-scope writes targeting `func`."""
         cur = self.current
         if cur is not None:
+            sub = self.stmt_sub
+            if sub is not None:
+                assert self.sparse is not None
+                self.sparse.read_extern(func, sub)
             _add_flat(self.extern, func, cur)
 
     def read_extern_var(self, func: FuncId, name: str) -> None:
         """Record that `current` reads cross-scope writes targeting `(func, name)`."""
         cur = self.current
         if cur is not None:
+            sub = self.stmt_sub
+            if sub is not None:
+                assert self.sparse is not None
+                self.sparse.read_extern_var(func, name, sub)
             _add_named(self.extern_var, func, name, cur)
 
     def read_defaults(self, tok: Closure) -> None:
         """Record that `current` reads the default values of closure `tok`."""
         cur = self.current
         if cur is not None:
+            sub = self.stmt_sub
+            if sub is not None:
+                assert self.sparse is not None
+                self.sparse.read_defaults(tok, sub)
             _add_flat(self.defaults, tok, cur)
 
     def read_class(self, cls: ClassId) -> None:
         """Record that `current` reads the attribute name set of class `cls`."""
         cur = self.current
         if cur is not None:
+            sub = self.stmt_sub
+            if sub is not None:
+                assert self.sparse is not None
+                self.sparse.read_class(cls, sub)
             _add_flat(self.cls_all, cls, cur)
 
     def read_class_attr(self, cls: ClassId, name: str) -> None:
@@ -298,6 +360,10 @@ class Deps:
         cur = self.current
         if cur is None:
             return
+        sub = self.stmt_sub
+        if sub is not None:
+            assert self.sparse is not None
+            self.sparse.read_class_attr(cls, name, sub)
         by_name = self.class_attr.get(cls)
         if by_name is None:
             self.class_attr[cls] = {name: cur}
@@ -316,14 +382,22 @@ class Deps:
         """Record that `current` reads the hierarchy relations of class `cls`."""
         cur = self.current
         if cur is not None:
+            sub = self.stmt_sub
+            if sub is not None:
+                assert self.sparse is not None
+                self.sparse.read_hierarchy(cls, sub)
             _add_flat(self.hierarchy, cls, cur)
 
     def read_mro(self, cls: ClassId, merged: tuple[ClassId, ...]) -> None:
-        """Record that `current` read the MRO of `cls`, deduplicated per visit."""
+        """Record that `current` read the MRO of `cls`, deduplicated per visit (or statement)."""
         cur = self.current
         if cur is None or cls in self.seen_mro:
             return
         self.seen_mro.add(cls)
+        sub = self.stmt_sub
+        if sub is not None:
+            assert self.sparse is not None
+            self.sparse.read_mro(merged, sub)
         table = self.hierarchy
         for c in merged:
             slot = table.get(c)
@@ -342,6 +416,10 @@ class Deps:
         if cur is None or cur is self.builtin_bases_last:
             return
         self.builtin_bases_last = cur
+        sub = self.stmt_sub
+        if sub is not None:
+            assert self.sparse is not None
+            self.sparse.read_builtin_bases(sub)
         slot = self.builtin_bases
         if slot is None:
             self.builtin_bases = cur
@@ -356,6 +434,10 @@ class Deps:
         """Record that `current` reads the attribute name set of `inst`."""
         cur = self.current
         if cur is not None:
+            sub = self.stmt_sub
+            if sub is not None:
+                assert self.sparse is not None
+                self.sparse.read_inst(inst, sub)
             _add_flat(self.inst_all, inst, cur)
 
     def read_inst_attr(self, inst: Instance, name: str) -> None:
@@ -363,6 +445,10 @@ class Deps:
         cur = self.current
         if cur is None:
             return
+        sub = self.stmt_sub
+        if sub is not None:
+            assert self.sparse is not None
+            self.sparse.read_inst_attr(inst, name, sub)
         by_name = self.inst_attr.get(inst)
         if by_name is None:
             self.inst_attr[inst] = {name: cur}
@@ -382,6 +468,10 @@ class Deps:
         cur = self.current
         if cur is None:
             return
+        sub = self.stmt_sub
+        if sub is not None:
+            assert self.sparse is not None
+            self.sparse.read_heap(box, sub)
         slot = self.heap.get(box)
         if slot is None:
             self.heap[box] = cur
@@ -392,11 +482,38 @@ class Deps:
         else:
             self.heap[box] = {slot: None, cur: None}
 
+    def merge_heap(self, old: Box, rep: Box) -> None:
+        """Move all recorded readers of collapsed container `old` onto representative `rep`."""
+        if self.sparse is not None:
+            self.sparse.merge_heap(old, rep)
+        slot = self.heap.pop(old, None)
+        if slot is None:
+            return
+        dst = self.heap.get(rep)
+        if dst is None:
+            self.heap[rep] = slot
+        elif type(slot) is dict:
+            if type(dst) is dict:
+                dst.update(slot)
+            else:
+                merged: dict[Node, None] = {dst: None}
+                merged.update(slot)
+                self.heap[rep] = merged
+        elif dst is not slot:
+            if type(dst) is dict:
+                dst[slot] = None
+            else:
+                self.heap[rep] = {dst: None, slot: None}
+
     def read_key(self, key: DepKey) -> None:
         """Record that `current` reads `key` (generic tuple dispatch)."""
         cur = self.current
         if cur is None:
             return
+        sub = self.stmt_sub
+        if sub is not None:
+            assert self.sparse is not None
+            self.sparse.read_key(key, sub)
         if key[0] == "class_attr":
             _add_named(self.class_attr, key[1], key[2], cur)
         elif key[0] == "hierarchy":
@@ -433,48 +550,133 @@ class Deps:
             self.read_builtin_bases()
 
     def mark_grew(self, key: DepKey) -> None:
-        """Snapshot every current reader of `key` into `stale`."""
-        if key[0] == "env_var":
+        """Snapshot every current reader of `key` into `stale` and dirty subscribed statements.
+
+        Because every statement subscribed to `key` in `sparse` also recorded its enclosing node
+        as a reader of `key` in `self`, `sparse` only needs to be queried when `self` actually
+        has a reader for `key`.
+        """
+        sp = self.sparse
+        k0 = key[0]
+        if k0 == "env_var":
             by_name = self.env_var.get(key[1])
             if by_name is not None:
-                _wake(self.stale, by_name.get(key[2]))
-        elif key[0] == "func_env":
+                slot = by_name.get(key[2])
+                if slot is not None:
+                    _wake(self.stale, slot)
+                    if sp is not None and sp.env_var:
+                        s_by = sp.env_var.get(key[1])
+                        if s_by is not None:
+                            _mark_dirty(s_by.get(key[2]))
+        elif k0 == "func_env":
             by_name = self.func_env.get(key[1])
             if by_name is not None:
-                _wake(self.stale, by_name.get(key[2]))
-        elif key[0] == "inst_attr":
+                slot = by_name.get(key[2])
+                if slot is not None:
+                    _wake(self.stale, slot)
+                    if sp is not None and sp.func_env:
+                        s_by = sp.func_env.get(key[1])
+                        if s_by is not None:
+                            _mark_dirty(s_by.get(key[2]))
+        elif k0 == "inst_attr":
             by_name = self.inst_attr.get(key[1])
             if by_name is not None:
-                _wake(self.stale, by_name.get(key[2]))
-        elif key[0] == "class_attr":
+                slot = by_name.get(key[2])
+                if slot is not None:
+                    _wake(self.stale, slot)
+                    if sp is not None and sp.inst_attr:
+                        s_by = sp.inst_attr.get(key[1])
+                        if s_by is not None:
+                            _mark_dirty(s_by.get(key[2]))
+        elif k0 == "class_attr":
             by_name = self.class_attr.get(key[1])
             if by_name is not None:
-                _wake(self.stale, by_name.get(key[2]))
-        elif key[0] == "extern_var":
+                slot = by_name.get(key[2])
+                if slot is not None:
+                    _wake(self.stale, slot)
+                    if sp is not None and sp.class_attr:
+                        s_by = sp.class_attr.get(key[1])
+                        if s_by is not None:
+                            _mark_dirty(s_by.get(key[2]))
+        elif k0 == "extern_var":
             by_name = self.extern_var.get(key[1])
             if by_name is not None:
-                _wake(self.stale, by_name.get(key[2]))
-        elif key[0] == "ret":
-            _wake(self.stale, self.ret.get(key[1]))
-        elif key[0] == "heap":
-            _wake(self.stale, self.heap.get(key[1]))
-        elif key[0] == "entry":
-            _wake(self.stale, self.entry.get(key[1]))
-        elif key[0] == "writes":
-            _wake(self.stale, self.writes.get(key[1]))
-        elif key[0] == "contexts":
-            _wake(self.stale, self.contexts.get(key[1]))
-        elif key[0] == "env":
-            _wake(self.stale, self.env.get(key[1]))
-        elif key[0] == "extern":
-            _wake(self.stale, self.extern.get(key[1]))
-        elif key[0] == "hierarchy":
-            _wake(self.stale, self.hierarchy.get(key[1]))
-        elif key[0] == "class":
-            _wake(self.stale, self.cls_all.get(key[1]))
-        elif key[0] == "inst":
-            _wake(self.stale, self.inst_all.get(key[1]))
-        elif key[0] == "defaults":
-            _wake(self.stale, self.defaults.get(key[1]))
-        elif key[0] == "builtin_bases":
-            _wake(self.stale, self.builtin_bases)
+                slot = by_name.get(key[2])
+                if slot is not None:
+                    _wake(self.stale, slot)
+                    if sp is not None and sp.extern_var:
+                        s_by = sp.extern_var.get(key[1])
+                        if s_by is not None:
+                            _mark_dirty(s_by.get(key[2]))
+        elif k0 == "ret":
+            slot = self.ret.get(key[1])
+            if slot is not None:
+                _wake(self.stale, slot)
+                if sp is not None and sp.ret:
+                    _mark_dirty(sp.ret.get(key[1]))
+        elif k0 == "heap":
+            slot = self.heap.get(key[1])
+            if slot is not None:
+                _wake(self.stale, slot)
+                if sp is not None and sp.heap:
+                    _mark_dirty(sp.heap.get(key[1]))
+        elif k0 == "entry":
+            slot = self.entry.get(key[1])
+            if slot is not None:
+                _wake(self.stale, slot)
+                if sp is not None and sp.entry:
+                    _mark_dirty(sp.entry.get(key[1]))
+        elif k0 == "writes":
+            slot = self.writes.get(key[1])
+            if slot is not None:
+                _wake(self.stale, slot)
+                if sp is not None and sp.writes:
+                    _mark_dirty(sp.writes.get(key[1]))
+        elif k0 == "contexts":
+            slot = self.contexts.get(key[1])
+            if slot is not None:
+                _wake(self.stale, slot)
+                if sp is not None and sp.contexts:
+                    _mark_dirty(sp.contexts.get(key[1]))
+        elif k0 == "env":
+            slot = self.env.get(key[1])
+            if slot is not None:
+                _wake(self.stale, slot)
+                if sp is not None and sp.env:
+                    _mark_dirty(sp.env.get(key[1]))
+        elif k0 == "extern":
+            slot = self.extern.get(key[1])
+            if slot is not None:
+                _wake(self.stale, slot)
+                if sp is not None and sp.extern:
+                    _mark_dirty(sp.extern.get(key[1]))
+        elif k0 == "hierarchy":
+            slot = self.hierarchy.get(key[1])
+            if slot is not None:
+                _wake(self.stale, slot)
+                if sp is not None and sp.hierarchy:
+                    _mark_dirty(sp.hierarchy.get(key[1]))
+        elif k0 == "class":
+            slot = self.cls_all.get(key[1])
+            if slot is not None:
+                _wake(self.stale, slot)
+                if sp is not None and sp.cls_all:
+                    _mark_dirty(sp.cls_all.get(key[1]))
+        elif k0 == "inst":
+            slot = self.inst_all.get(key[1])
+            if slot is not None:
+                _wake(self.stale, slot)
+                if sp is not None and sp.inst_all:
+                    _mark_dirty(sp.inst_all.get(key[1]))
+        elif k0 == "defaults":
+            slot = self.defaults.get(key[1])
+            if slot is not None:
+                _wake(self.stale, slot)
+                if sp is not None and sp.defaults:
+                    _mark_dirty(sp.defaults.get(key[1]))
+        elif k0 == "builtin_bases":
+            slot = self.builtin_bases
+            if slot is not None:
+                _wake(self.stale, slot)
+                if sp is not None:
+                    _mark_dirty(sp.builtin_bases)

@@ -65,6 +65,12 @@ class NameLayer(BaseLayer, ABC):
 
     def _bind_local(self, name: str, vals: Vals, *, weak: bool = False) -> None:
         """Bind `name` to `vals` in the current function's (or module's) own environment."""
+        sw = self._stmt_writes
+        if sw is not None:
+            sw.add(name)
+            if weak or self._stmt_weak_writes or self._weak_depth > 0:
+                assert self._stmt_deps is not None
+                self._stmt_deps.add(name)
         if self.flow and not weak:  # strong update: this binding replaces the old one
             if vals:
                 self.env[name] = vals
@@ -92,6 +98,12 @@ class NameLayer(BaseLayer, ABC):
         """Record that local `name` may now hold more than its def, here and in the `try` bodies."""
         key = inexact_key(name)
         self.env[key] = INEXACT
+        sw = self._stmt_writes
+        if sw is not None:
+            sw.add(key)
+            if self._stmt_weak_writes or self._weak_depth > 0:
+                assert self._stmt_deps is not None
+                self._stmt_deps.add(key)
         for acc in self.tries:
             acc.set_val(key, INEXACT)
 
@@ -104,9 +116,15 @@ class NameLayer(BaseLayer, ABC):
         can have at runtime, and a call through it may strongly kill what they must write
         (`CallLayer.apply`, docs/analysis.md §6).
         """
-        return (self.flow and name in self.info.def_names and not self.class_stack
-                and name in self.env and inexact_key(name) not in self.env
-                and not (self.comp_stack and self._comp_key(name) is not None))
+        if not (self.flow and name in self.info.def_names and not self.class_stack
+                and not (self.comp_stack and self._comp_key(name) is not None)):
+            return False
+        key = inexact_key(name)
+        sd = self._stmt_deps
+        if sd is not None:
+            sd.add(name)
+            sd.add(key)
+        return name in self.env and key not in self.env
 
     def _comp_key(self, name: str) -> str | None:
         """Return the key of comprehension variable `name` if a running comprehension binds it."""
@@ -154,6 +172,9 @@ class NameLayer(BaseLayer, ABC):
     def _lookup_global(self, name: str) -> Vals:
         """Return the value of module global `name`, falling back to `BUILTIN_NAMES`."""
         if self.info.kind == "module":
+            sd = self._stmt_deps
+            if sd is not None:
+                sd.add(name)
             val = self.env.get(name, EMPTY)
         else:
             mod_node = Node(self.prog.module_body(self.info.id), Ctx())
@@ -251,8 +272,14 @@ class NameLayer(BaseLayer, ABC):
         if name in self.info.globals and self.info.kind != "module":
             return self._lookup_global(name)
         if name in self.info.locals:
+            sd = self._stmt_deps
+            if sd is not None:
+                sd.add(name)
             return self.env.get(name, EMPTY)
         if self.info.kind == "module":
+            sd = self._stmt_deps
+            if sd is not None:
+                sd.add(name)
             val = self.env.get(name, EMPTY)
             if val:
                 return val
@@ -546,7 +573,14 @@ class NameLayer(BaseLayer, ABC):
             kills = frozenset()
         own = writes.get(self.info.id)
         if self.flow:
+            sw = self._stmt_writes
+            sd = self._stmt_deps
+            weak_ctx = self._stmt_weak_writes or self._weak_depth > 0
             for name in kills:
+                if sw is not None:
+                    sw.add(name)
+                    if weak_ctx and sd is not None:
+                        sd.add(name)
                 vals = own.get(name, EMPTY) if own else EMPTY
                 if vals:
                     self.env[name] = vals
@@ -559,6 +593,10 @@ class NameLayer(BaseLayer, ABC):
             if own:
                 for name, vals in own.items():
                     if name not in kills and vals:
+                        if sw is not None:
+                            sw.add(name)
+                            if sd is not None:
+                                sd.add(name)
                         old = self.env.get(name)
                         self.env[name] = vals if old is None else join_vals(old, vals)
                         if self.summary.join(name, vals):

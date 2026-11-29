@@ -6,8 +6,17 @@ from collections.abc import Callable, Iterable
 from typing import ClassVar, Final
 
 from ...model import EMPTY, Alloc, ClassObj, Instance, Property, ValAcc
+from ..deps import Deps
+from ..sparse import _EMPTY_EFFECTS, SPARSE_MIN_STMTS, SparseCache
 from .names import INEXACT, inexact_key
 from .operators import OperatorLayer
+
+# Statements whose bodies can fork/join `env`, making their writes depend on the prior env.
+_COMPOUND_STMTS: Final[frozenset[type[ast.AST]]] = frozenset({
+    ast.If, ast.For, ast.AsyncFor, ast.While,
+    ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.Match,
+    ast.ClassDef,
+})
 
 
 class StmtLayer(OperatorLayer):
@@ -162,6 +171,12 @@ class StmtLayer(OperatorLayer):
             elif (self.flow and isinstance(t, ast.Name) and not self.class_stack
                   and t.id in self.info.locals):
                 self.env.pop(t.id, None)  # `del x`: x holds nothing until rebound
+                sw = self._stmt_writes
+                if sw is not None:
+                    sw.add(t.id)
+                    if self._stmt_weak_writes or self._weak_depth > 0:
+                        assert self._stmt_deps is not None
+                        self._stmt_deps.add(t.id)
             else:
                 self.eval_discard(t)
 
@@ -169,6 +184,146 @@ class StmtLayer(OperatorLayer):
         """Join the returned value into the node's return value and end the current path."""
         self.add_ret(self.eval(s.value))
         if self.flow:
+            self.live = False
+
+    def _run_sparse(self, deps: Deps, sparse: SparseCache) -> None:
+        """Run `self.info.body` incrementally via `sparse`, replaying clean top-level statements."""
+        body = self.info.body
+        plan = sparse.get_or_create(self.node, len(body))
+        dispatch = self._stmt_dispatch
+        env = self.env
+        stmts = plan.stmts
+        dirty_stmts = plan.dirty_stmts
+        reached = True
+        if not plan.initialized:
+            if self.node.ctx.merged:
+                plan.entry_env = dict(env)
+            always_cnt = 0
+            writes: set[str] = set()
+            seen_mro = deps.seen_mro
+            seen_deref = deps.seen_deref
+            try:
+                for i, s in enumerate(body):
+                    if not self.live:
+                        reached = False
+                        self.live = True
+                    rec = stmts[i]
+                    dirty_stmts.discard(i)
+                    rec.dep_locals.clear()
+                    writes.clear()
+                    self._stmt_deps = rec.dep_locals
+                    self._stmt_writes = writes
+                    self._stmt_weak_writes = type(s) in _COMPOUND_STMTS
+                    empty_before = len(self.empty_decos)
+                    deps.stmt_sub = rec.sub
+                    if seen_mro:
+                        seen_mro.clear()
+                    if seen_deref:
+                        seen_deref.clear()
+                    deps.builtin_bases_last = None
+                    fn = dispatch.get(type(s))
+                    if fn is not None:
+                        fn(self, s)
+                    else:
+                        self.generic_stmt(s)
+                    env = self.env
+                    rec.effects = {k: env.get(k) for k in writes} if writes else _EMPTY_EFFECTS
+                    rec.ended_live = self.live
+                    ad = len(self.empty_decos) > empty_before
+                    rec.always_dirty = ad
+                    if ad:
+                        always_cnt += 1
+            finally:
+                deps.stmt_sub = None
+                self._stmt_deps = None
+                self._stmt_writes = None
+                self._stmt_weak_writes = False
+            plan.always_dirty_count = always_cnt
+            plan.initialized = True
+            if not reached:
+                self.live = False
+            return
+
+        changed_locals: set[str] = set()
+        if self.node.ctx.merged:
+            prev_entry = plan.entry_env
+            for k, v in env.items():
+                if prev_entry.get(k) != v:
+                    changed_locals.add(k)
+            for k in prev_entry:
+                if k not in env:
+                    changed_locals.add(k)
+            if changed_locals:
+                plan.entry_env = dict(env)
+
+        if not dirty_stmts and not changed_locals and plan.always_dirty_count == 0:
+            return
+
+        writes = set()
+        seen_mro = deps.seen_mro
+        seen_deref = deps.seen_deref
+        try:
+            for i, s in enumerate(body):
+                if not self.live:
+                    reached = False
+                    self.live = True
+                rec = stmts[i]
+                if (not rec.always_dirty
+                        and i not in dirty_stmts
+                        and (not changed_locals or not rec.dep_locals
+                             or rec.dep_locals.isdisjoint(changed_locals))):
+                    effects = rec.effects
+                    if effects:
+                        for k, v in effects.items():
+                            if v is None:
+                                env.pop(k, None)
+                            else:
+                                env[k] = v
+                            if changed_locals:
+                                changed_locals.discard(k)
+                    self.live = rec.ended_live
+                    continue
+                dirty_stmts.discard(i)
+                old_effects = rec.effects
+                rec.dep_locals.clear()
+                writes.clear()
+                self._stmt_deps = rec.dep_locals
+                self._stmt_writes = writes
+                self._stmt_weak_writes = type(s) in _COMPOUND_STMTS
+                empty_before = len(self.empty_decos)
+                deps.stmt_sub = rec.sub
+                if seen_mro:
+                    seen_mro.clear()
+                if seen_deref:
+                    seen_deref.clear()
+                deps.builtin_bases_last = None
+                fn = dispatch.get(type(s))
+                if fn is not None:
+                    fn(self, s)
+                else:
+                    self.generic_stmt(s)
+                env = self.env
+                new_effects = {k: env.get(k) for k in writes} if writes else _EMPTY_EFFECTS
+                for k, old_v in old_effects.items():
+                    if env.get(k) == old_v:
+                        changed_locals.discard(k)
+                    else:
+                        changed_locals.add(k)
+                for k in writes:
+                    if k not in old_effects:
+                        changed_locals.add(k)
+                rec.effects = new_effects
+                rec.ended_live = self.live
+                ad = len(self.empty_decos) > empty_before
+                if ad != rec.always_dirty:
+                    rec.always_dirty = ad
+                    plan.always_dirty_count += 1 if ad else -1
+        finally:
+            deps.stmt_sub = None
+            self._stmt_deps = None
+            self._stmt_writes = None
+            self._stmt_weak_writes = False
+        if not reached:
             self.live = False
 
     def run(self) -> None:
@@ -183,5 +338,9 @@ class StmtLayer(OperatorLayer):
         node = self.info.node
         if self.info.kind == "lambda" and isinstance(node, ast.Lambda):
             self.add_ret(self.eval(node.body))
-        else:
-            self.block(self.info.body)
+            return
+        if (self.flow and self._allow_sparse and len(self.info.body) >= SPARSE_MIN_STMTS
+                and self.state.deps is not None and self.state.deps.sparse is not None):
+            self._run_sparse(self.state.deps, self.state.deps.sparse)
+            return
+        self.block(self.info.body)
