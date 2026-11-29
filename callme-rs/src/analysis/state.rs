@@ -118,9 +118,23 @@ impl<K: Key, V> Table<K, V> {
     }
 
     /// Return True if no key has a value.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
+        self.slots.is_empty()
     }
+}
+
+/// One memoised `State::deref` result and the exact heap boxes and hierarchy classes it read.
+#[derive(Clone, Debug)]
+struct DerefEntry {
+    /// the expanded tokens
+    res: Vals,
+    /// every heap box transitively consulted
+    boxes: Box<[TokId]>,
+    /// true if the input held any `Instance` with an allocation site
+    has_inst: bool,
+    /// every class in the MRO of those instances when `builtin_bases` was non-empty
+    hier_classes: Box<[ClassId]>,
 }
 
 /// Global analysis state: contexts, environments, return values, call edges and object tables.
@@ -186,9 +200,14 @@ pub struct State {
     mro_cache: FxHashMap<ClassId, Arc<Mro>>,
     /// memoised `container_kinds`, cleared when the hierarchy changes
     kinds_cache: FxHashMap<ClassId, Arc<[Name]>>,
-    /// memoised `deref` results with the boxes they read and whether they read the hierarchy,
-    /// cleared when the heap grows or the container classes change
-    deref_cache: FxHashMap<Vals, (Vals, Arc<[TokId]>, bool)>,
+    /// memoised `deref` results with targeted invalidation indices
+    deref_cache: FxHashMap<Vals, DerefEntry>,
+    /// reverse index from heap box to `deref_cache` keys that read it
+    deref_by_box: FxHashMap<TokId, Vec<Vals>>,
+    /// reverse index from hierarchy class to `deref_cache` keys whose instance MROs included it
+    deref_by_hier: FxHashMap<ClassId, Vec<Vals>>,
+    /// `deref_cache` keys with allocated instances cached while `builtin_bases` was empty
+    deref_has_inst: FxHashSet<Vals>,
     /// cached widened `func[*]` node per widened function
     merged_node: Table<FuncId, NodeId>,
     /// deferred mutable staging for widened `entry` slots
@@ -248,6 +267,9 @@ impl State {
             mro_cache: FxHashMap::default(),
             kinds_cache: FxHashMap::default(),
             deref_cache: FxHashMap::default(),
+            deref_by_box: FxHashMap::default(),
+            deref_by_hier: FxHashMap::default(),
+            deref_has_inst: FxHashSet::default(),
             merged_node: Table::default(),
             entry_acc: EnvAcc::new(0), // widened entries grow across many calls
             envs_acc: EnvAcc::new(PROMOTE_AT),
@@ -308,10 +330,8 @@ impl State {
     /// Record that the node being analysed reads `key` (only while the worklist solver runs).
     #[inline]
     pub fn read(&mut self, key: DepKey) {
-        if let Some(d) = self.deps.as_deref_mut()
-            && let Some(cur) = d.current
-        {
-            d.readers.entry(key).or_default().insert(cur);
+        if let Some(d) = self.deps.as_deref_mut() {
+            d.read(key);
         }
     }
 
@@ -319,13 +339,53 @@ impl State {
     #[inline]
     pub fn grew(&mut self, key: DepKey) {
         self.changed = true;
-        if let Some(d) = self.deps.as_deref_mut()
-            && let Some(readers) = d.readers.get(&key)
-        {
-            d.stale.extend(readers.iter().copied());
+        if let Some(d) = self.deps.as_deref_mut() {
+            d.mark_grew(key);
         }
         if let Some(t) = self.trace.as_deref_mut() {
             t.grew(key);
+        }
+    }
+
+    /// Invalidate only the `deref_cache` entries that depended on heap box `b`.
+    fn evict_deref_box(&mut self, b: TokId) {
+        if let Some(affected) = self.deref_by_box.remove(&b) {
+            let cache = &mut self.deref_cache;
+            let mut deps = self.deps.as_deref_mut();
+            for v in affected {
+                cache.remove(&v);
+                if let Some(d) = deps.as_deref_mut() {
+                    d.clear_deref_seen(v);
+                }
+            }
+        }
+    }
+
+    /// Invalidate only the `deref_cache` entries whose instance MROs included `cls`.
+    fn evict_deref_hier(&mut self, cls: ClassId) {
+        if let Some(affected) = self.deref_by_hier.remove(&cls) {
+            let cache = &mut self.deref_cache;
+            let mut deps = self.deps.as_deref_mut();
+            for v in affected {
+                cache.remove(&v);
+                if let Some(d) = deps.as_deref_mut() {
+                    d.clear_deref_seen(v);
+                }
+            }
+        }
+    }
+
+    /// Invalidate `deref_cache` entries with instances cached while `builtin_bases` was empty.
+    fn evict_deref_has_inst(&mut self) {
+        if !self.deref_has_inst.is_empty() {
+            let cache = &mut self.deref_cache;
+            let mut deps = self.deps.as_deref_mut();
+            for v in self.deref_has_inst.drain() {
+                cache.remove(&v);
+                if let Some(d) = deps.as_deref_mut() {
+                    d.clear_deref_seen(v);
+                }
+            }
         }
     }
 
@@ -360,19 +420,27 @@ impl State {
     ///       sets it, so it hides the attribute of the same name on the bases
     /// ```
     pub fn add_class_attr(&mut self, cls: ClassId, name: Name, vals: Vals, must: bool) {
+        let is_new = !self.class_attrs.get(cls).is_some_and(|e| e.contains_key(&name));
         let mut grown = self.class_acc.join(&mut self.class_attrs, &mut self.values, cls, name, vals, true);
         if must && self.class_must.entry(cls).insert(name) {
             grown = true;
         }
         if grown {
-            self.grew(DepKey::Class(cls));
+            self.grew(DepKey::ClassAttr(cls, name));
+            if is_new {
+                self.grew(DepKey::Class(cls));
+            }
         }
     }
 
     /// Join `vals` into attribute `name` of instance token `inst`, setting `changed` if it grew.
     pub fn add_inst_attr(&mut self, inst: TokId, name: Name, vals: Vals) {
+        let is_new = !self.inst_attrs.get(inst).is_some_and(|e| e.contains_key(&name));
         if self.inst_acc.join(&mut self.inst_attrs, &mut self.values, inst, name, vals, true) {
-            self.grew(DepKey::Inst(inst));
+            self.grew(DepKey::InstAttr(inst, name));
+            if is_new {
+                self.grew(DepKey::Inst(inst));
+            }
         }
     }
 
@@ -400,7 +468,7 @@ impl State {
 
     /// Return what has been stored into attribute `name` of instance token `inst` itself.
     pub fn inst_attr(&mut self, inst: TokId, name: Name) -> Vals {
-        self.read(DepKey::Inst(inst));
+        self.read(DepKey::InstAttr(inst, name));
         self.inst_acc.flush_name(&mut self.inst_attrs, &mut self.values, inst, name);
         self.inst_attrs.get(inst).and_then(|e| e.get(&name)).copied().unwrap_or(EMPTY)
     }
@@ -408,7 +476,7 @@ impl State {
     /// Join `vals` into what is stored in container token `b`, setting `changed` if it grew.
     pub fn add_heap(&mut self, b: TokId, vals: Vals) {
         if self.heap_acc.join(&mut self.heap, &mut self.values, b, vals) {
-            self.deref_cache.clear();
+            self.evict_deref_box(b);
             self.grew(DepKey::Heap(b));
         }
     }
@@ -426,6 +494,7 @@ impl State {
     pub fn add_extern(&mut self, func: FuncId, name: Name, vals: Vals) {
         self.extern_.entry(func); // created even when nothing grows, as in Python
         if self.extern_acc.join(&mut self.extern_, &mut self.values, func, name, vals, false) {
+            self.grew(DepKey::ExternVar(func, name));
             self.grew(DepKey::Extern(func));
         }
     }
@@ -481,11 +550,19 @@ impl State {
         self.envs_acc.join(&mut self.envs, &mut self.values, node, name, vals, false)
     }
 
-    /// Join every binding of `env` into `envs[node]`; return True if anything grew.
+    /// Join every binding of `env` into `envs[node]`, reporting growth; return True if any grew.
     pub fn join_env(&mut self, node: NodeId, env: &Env) -> bool {
         let mut grown = false;
+        let func = self.values.node_func(node);
         for (&k, &v) in env {
-            grown |= self.envs_acc.join(&mut self.envs, &mut self.values, node, k, v, false);
+            if self.envs_acc.join(&mut self.envs, &mut self.values, node, k, v, false) {
+                grown = true;
+                self.grew(DepKey::EnvVar(node, k));
+                self.grew(DepKey::FuncEnv(func, k));
+            }
+        }
+        if grown && !self.flow {
+            self.grew(DepKey::Env(node));
         }
         grown
     }
@@ -503,9 +580,16 @@ impl State {
 
     /// Materialise and return the attributes defined on class `cls` itself.
     pub fn class_attr_items(&mut self, cls: ClassId) -> Vec<(Name, Vals)> {
-        self.read(DepKey::Class(cls));
         self.class_acc.flush_key(&mut self.class_attrs, &mut self.values, cls);
-        self.class_attrs.get(cls).map(|e| e.iter().map(|(&n, &v)| (n, v)).collect()).unwrap_or_default()
+        let items: Vec<(Name, Vals)> =
+            self.class_attrs.get(cls).map(|e| e.iter().map(|(&n, &v)| (n, v)).collect()).unwrap_or_default();
+        if let Some(d) = self.deps.as_deref_mut() {
+            d.read(DepKey::Class(cls));
+            for &(name, _) in &items {
+                d.read(DepKey::ClassAttr(cls, name));
+            }
+        }
+        items
     }
 
     /// Return `vals` plus everything stored into the containers it holds, transitively.
@@ -514,40 +598,110 @@ impl State {
     /// elements of both. An instance of a container subclass adds the boxes it stands for
     /// (`backing_boxes`) and their contents. Internal widening boxes (`is_widen_kind`) are
     /// expanded and stripped from the result so they do not leak into user values or
-    /// contexts. Results are memoised until the heap or the hierarchy next grows.
+    /// contexts. Results are memoised with targeted invalidation by box and by hierarchy class.
+    #[allow(clippy::too_many_lines)]
     pub fn deref(&mut self, vals: Vals) -> Vals {
         if vals == EMPTY {
             return EMPTY;
         }
-        if let Some((out, read, hier)) = self.deref_cache.get(&vals).cloned() {
-            if hier {
-                self.read(DepKey::Hierarchy);
+        // Fast-path for singleton non-box, non-allocated-instance values
+        {
+            let slice = self.values.slice(vals);
+            if slice.len() == 1 {
+                match self.values.get(slice[0]) {
+                    Token::Box { .. } => {}
+                    Token::Instance { alloc: Some(_), .. } => {
+                        if self.builtin_bases.is_empty() {
+                            if let Some(d) = self.deps.as_deref_mut() {
+                                d.read_builtin_bases();
+                            }
+                            return vals;
+                        }
+                    }
+                    _ => return vals,
+                }
             }
-            for &b in read.iter() {
-                self.read(DepKey::Heap(b));
+        }
+        if let Some(entry) = self.deref_cache.get(&vals) {
+            let out = entry.res;
+            if let Some(d) = self.deps.as_deref_mut()
+                && (!entry.boxes.is_empty() || entry.has_inst)
+                && !d.mark_deref_seen(vals)
+            {
+                if entry.has_inst {
+                    if !entry.hier_classes.is_empty() {
+                        for &c in entry.hier_classes.iter() {
+                            d.read(DepKey::Hierarchy(c));
+                        }
+                    } else if self.builtin_bases.is_empty() {
+                        d.read_builtin_bases();
+                    }
+                }
+                for &b in entry.boxes.iter() {
+                    d.read(DepKey::Heap(b));
+                }
             }
             return out;
         }
         let mut todo: Vec<TokId> = Vec::new();
         let mut has_widen = false;
+        let mut insts: Vec<(ClassId, crate::model::Alloc)> = Vec::new();
         for &t in self.values.slice(vals) {
-            if let Token::Box { kind, .. } = *self.values.get(t) {
-                todo.push(t);
-                if is_widen_kind(&kind) {
-                    has_widen = true;
+            match *self.values.get(t) {
+                Token::Box { kind, .. } => {
+                    todo.push(t);
+                    if is_widen_kind(&kind) {
+                        has_widen = true;
+                    }
+                }
+                Token::Instance { cls, alloc: Some(alloc) } => {
+                    insts.push((cls, alloc));
+                }
+                _ => {}
+            }
+        }
+        let has_inst = !insts.is_empty();
+        let mut backing: Vec<TokId> = Vec::new();
+        let mut hier_classes: Vec<ClassId> = Vec::new();
+        if has_inst {
+            if !self.builtin_bases.is_empty() {
+                for (cls, alloc) in insts {
+                    let merged = self.mro(cls);
+                    for &c in merged.iter() {
+                        if !hier_classes.contains(&c) {
+                            hier_classes.push(c);
+                        }
+                    }
+                    for &kind in self.container_kinds(cls).iter() {
+                        backing.push(self.values.tok(Token::Box { kind, alloc }));
+                    }
+                }
+                todo.extend_from_slice(&backing);
+            } else if let Some(d) = self.deps.as_deref_mut() {
+                d.read_builtin_bases();
+            }
+        }
+        let hier_box: Box<[ClassId]> = hier_classes.into_boxed_slice();
+        if todo.is_empty() {
+            if has_inst {
+                if let Some(d) = self.deps.as_deref_mut() {
+                    d.mark_deref_seen(vals);
+                }
+                if !hier_box.is_empty() {
+                    for &c in hier_box.iter() {
+                        let v = self.deref_by_hier.entry(c).or_default();
+                        if v.last() != Some(&vals) {
+                            v.push(vals);
+                        }
+                    }
+                } else {
+                    self.deref_has_inst.insert(vals);
                 }
             }
-        }
-        let mut backing: Vec<TokId> = Vec::new();
-        let mut hier = false;
-        if !self.builtin_bases.is_empty() || self.deps.is_some() {
-            hier = self.values.slice(vals).iter().any(|&t| matches!(self.values.get(t), Token::Instance { .. }));
-            if hier {
-                backing = self.backing_boxes(vals);
-                todo.extend_from_slice(&backing);
-            }
-        }
-        if todo.is_empty() || (self.heap.is_empty() && self.deps.is_none() && !has_widen && backing.is_empty()) {
+            self.deref_cache.insert(
+                vals,
+                DerefEntry { res: vals, boxes: Box::default(), has_inst, hier_classes: hier_box },
+            );
             return vals;
         }
         let mut seen: Vec<TokId> = Vec::new();
@@ -604,14 +758,34 @@ impl State {
             out.push(add);
         }
         let out = out.finish(&mut self.values);
+        if let Some(d) = self.deps.as_deref_mut() {
+            for &b in &seen {
+                d.read(DepKey::Heap(b));
+            }
+            d.mark_deref_seen(vals);
+        }
         for &b in &seen {
-            self.read(DepKey::Heap(b));
+            let v = self.deref_by_box.entry(b).or_default();
+            if v.last() != Some(&vals) {
+                v.push(vals);
+            }
         }
-        if !hier && self.deps.is_none() && self.builtin_bases.is_empty() {
-            // keep the cache sound if the worklist solver runs later on this state
-            hier = self.values.slice(vals).iter().any(|&t| matches!(self.values.get(t), Token::Instance { .. }));
+        if has_inst {
+            if !hier_box.is_empty() {
+                for &c in hier_box.iter() {
+                    let v = self.deref_by_hier.entry(c).or_default();
+                    if v.last() != Some(&vals) {
+                        v.push(vals);
+                    }
+                }
+            } else {
+                self.deref_has_inst.insert(vals);
+            }
         }
-        self.deref_cache.insert(vals, (out, Arc::from(seen), hier));
+        self.deref_cache.insert(
+            vals,
+            DerefEntry { res: out, boxes: seen.into_boxed_slice(), has_inst, hier_classes: hier_box },
+        );
         out
     }
 
@@ -697,11 +871,20 @@ impl State {
     ///
     /// An instance of a class with builtin container bases (`container_kinds`) stands for one
     /// `Box` of each kind, allocated where the instance was; one with no known allocation site
-    /// stands for none. Reads the hierarchy.
+    /// stands for none. Reads the hierarchy for those classes.
     pub fn backing_boxes(&mut self, vals: Vals) -> Vec<TokId> {
-        self.read(DepKey::Hierarchy);
         let mut out = Vec::new();
         if self.builtin_bases.is_empty() {
+            if self.deps.is_some()
+                && self
+                    .values
+                    .slice(vals)
+                    .iter()
+                    .any(|&t| matches!(self.values.get(t), Token::Instance { alloc: Some(_), .. }))
+                && let Some(d) = self.deps.as_deref_mut()
+            {
+                d.read_builtin_bases();
+            }
             return out;
         }
         for i in 0..self.values.slice(vals).len() {
@@ -738,10 +921,11 @@ impl State {
             self.bases.insert(cls, merged);
             self.mro_cache.clear();
             self.kinds_cache.clear();
-            if !self.builtin_bases.is_empty() {
-                self.deref_cache.clear();
+            if let Some(d) = self.deps.as_deref_mut() {
+                d.bump_mro_epoch();
             }
-            self.grew(DepKey::Hierarchy);
+            self.evict_deref_hier(cls);
+            self.grew(DepKey::Hierarchy(cls));
         }
     }
 
@@ -750,6 +934,10 @@ impl State {
     /// Clears the caches that depend on the hierarchy, since instances of `cls` and of its
     /// subclasses now stand for containers (`backing_boxes`).
     pub fn add_builtin_bases(&mut self, cls: ClassId, kinds: &[Name]) {
+        if kinds.is_empty() {
+            return;
+        }
+        let was_empty = self.builtin_bases.is_empty();
         let own = self.builtin_bases.entry(cls);
         let mut grown = false;
         for &k in kinds {
@@ -757,8 +945,14 @@ impl State {
         }
         if grown {
             self.kinds_cache.clear();
-            self.deref_cache.clear();
-            self.grew(DepKey::Hierarchy);
+            if was_empty {
+                self.evict_deref_has_inst();
+            }
+            self.evict_deref_hier(cls);
+            if was_empty {
+                self.grew(DepKey::BuiltinBases);
+            }
+            self.grew(DepKey::Hierarchy(cls));
         }
     }
 
@@ -767,18 +961,21 @@ impl State {
     /// These are the `builtin_bases` of every class that may be in its MRO; usually there are
     /// none. Reads the hierarchy, and is cached until it grows.
     pub fn container_kinds(&mut self, cls: ClassId) -> Arc<[Name]> {
-        self.read(DepKey::Hierarchy);
+        if self.builtin_bases.is_empty() {
+            if let Some(d) = self.deps.as_deref_mut() {
+                d.read_builtin_bases();
+            }
+            return Arc::from([]);
+        }
+        self.cache_mro(cls);
         if let Some(k) = self.kinds_cache.get(&cls) {
             return k.clone();
         }
         let mut found: Vec<Name> = Vec::new();
-        if !self.builtin_bases.is_empty() {
-            let merged = self.mro(cls);
-            for &c in merged.iter() {
-                for &k in self.builtin_bases.get(c).into_iter().flatten() {
-                    if !found.contains(&k) {
-                        found.push(k);
-                    }
+        for &c in self.mro_cache[&cls].merged.iter() {
+            for &k in self.builtin_bases.get(c).into_iter().flatten() {
+                if !found.contains(&k) {
+                    found.push(k);
                 }
             }
         }
@@ -793,7 +990,7 @@ impl State {
             return;
         }
         if self.metaclasses.entry(cls).insert(meta) {
-            self.grew(DepKey::Hierarchy);
+            self.grew(DepKey::Hierarchy(cls));
         }
     }
 
@@ -826,13 +1023,15 @@ impl State {
         self.mro_cache[&cls].clone()
     }
 
-    /// Record that the hierarchy is read, and compute and cache the MROs of `cls` if needed.
+    /// Compute and cache the MROs of `cls` if needed, and record the per-class hierarchy reads.
     #[inline]
     fn cache_mro(&mut self, cls: ClassId) {
-        self.read(DepKey::Hierarchy);
         if !self.mro_cache.contains_key(&cls) {
             let m = Arc::new(compute_mro(cls, &self.bases));
             self.mro_cache.insert(cls, m);
+        }
+        if let Some(d) = self.deps.as_deref_mut() {
+            d.read_mro(cls, &self.mro_cache[&cls].merged);
         }
     }
 
@@ -864,7 +1063,7 @@ impl State {
     ///
     /// Along each MRO, the classes that define `name` are joined up to the first that binds
     /// it on every path through its body (`ClassInfo::must_attrs`), which hides the others.
-    /// The results of all MROs are joined. Each class looked at is recorded as read.
+    /// The results of all MROs are joined. Each `(class, name)` looked at is recorded as read.
     ///
     /// ```text
     /// after  search each MRO after this class, as `super()` does; an MRO without it gives
@@ -890,10 +1089,9 @@ impl State {
                     }
                 }
             }
-            if self.deps.is_some() {
-                let looked: Vec<ClassId> = order[..end].to_vec();
-                for c in looked {
-                    self.read(DepKey::Class(c));
+            if let Some(d) = self.deps.as_deref_mut() {
+                for &c in &order[..end] {
+                    d.read(DepKey::ClassAttr(c, name));
                 }
             }
             return out.finish(&mut self.values);
@@ -939,10 +1137,10 @@ impl State {
                 }
             }
         }
-        if self.deps.is_some() {
-            // the result depends on every class looked at
+        if let Some(d) = self.deps.as_deref_mut() {
+            // the result depends on every (class, name) looked at
             for &c in &order[..end] {
-                self.read(DepKey::Class(c));
+                d.read(DepKey::ClassAttr(c, name));
             }
         }
         out.finish(&mut self.values)
@@ -951,15 +1149,14 @@ impl State {
     /// Return True if every lookup of `name` on `cls` finds it on a class.
     ///
     /// That is the case when each MRO has a class that binds `name` on every path through its
-    /// body. Every class looked at, up to that one, is recorded as read.
+    /// body. Every `(class, name)` looked at, up to that one, is recorded as read.
     pub fn surely_has_class_attr(&mut self, cls: ClassId, name: Name) -> bool {
         self.cache_mro(cls);
         if let Some(order) = self.mro_cache[&cls].single() {
             let pos = order.iter().position(|&c| self.class_must.get(c).is_some_and(|s| s.contains(&name)));
-            if self.deps.is_some() {
-                let looked: Vec<ClassId> = order[..pos.map_or(order.len(), |i| i + 1)].to_vec();
-                for c in looked {
-                    self.read(DepKey::Class(c));
+            if let Some(d) = self.deps.as_deref_mut() {
+                for &c in &order[..pos.map_or(order.len(), |i| i + 1)] {
+                    d.read(DepKey::ClassAttr(c, name));
                 }
             }
             return pos.is_some();
@@ -984,15 +1181,17 @@ impl State {
                 break;
             }
         }
-        for c in looked {
-            self.read(DepKey::Class(c));
+        if let Some(d) = self.deps.as_deref_mut() {
+            for c in looked {
+                d.read(DepKey::ClassAttr(c, name));
+            }
         }
         sure
     }
 
     /// Return True if class `cls` itself binds attribute `name` on every path through its body.
     pub fn surely_has_own_class_attr(&mut self, cls: ClassId, name: Name) -> bool {
-        self.read(DepKey::Class(cls));
+        self.read(DepKey::ClassAttr(cls, name));
         self.class_must.get(cls).is_some_and(|s| s.contains(&name))
     }
 
@@ -1072,7 +1271,7 @@ impl State {
     /// Return the union of local `name`'s summary over every context of `func`.
     pub fn union_env(&mut self, func: FuncId, name: Name) -> Vals {
         self.read(DepKey::Contexts(func));
-        self.read(DepKey::FuncEnv(func));
+        self.read(DepKey::FuncEnv(func, name));
         let Some(group) = self.by_func.get(func) else {
             return EMPTY;
         };
@@ -1121,4 +1320,59 @@ pub fn mk_closure(values: &mut Values, func: FuncId, node: Option<NodeId>) -> To
         return values.closure(func, None, 0);
     }
     values.closure(func, Some(node), depth)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::State;
+    use crate::frontend::build_program;
+    use crate::model::{Alloc, Token};
+    use crate::name;
+
+    #[test]
+    fn targeted_deref_cache_eviction() {
+        let prog = build_program("class A: pass\nclass B: pass\nclass L(list): pass\n", "deref.py").unwrap();
+        let cls_by_name = |want: &str| prog.classes.iter().find(|c| c.sym.name() == want).unwrap().id;
+        let cls_a = cls_by_name("A");
+        let cls_b = cls_by_name("B");
+        let cls_l = cls_by_name("L");
+        let mut st = State::new(16, Some(prog.fingerprint.clone()), true);
+        let b1 = st.values.tok(Token::Box { kind: name!("list"), alloc: Alloc { func: prog.module, line: 1, col: 0 } });
+        let b2 = st.values.tok(Token::Box { kind: name!("list"), alloc: Alloc { func: prog.module, line: 2, col: 0 } });
+        let v1 = st.values.single(b1);
+        let v2 = st.values.single(b2);
+        let t1 = st.values.tok(Token::Builtin { name: name!("<t1>"), bound: Vec::new().into(), bound_kw: Vec::new().into() });
+        let t2 = st.values.tok(Token::Builtin { name: name!("<t2>"), bound: Vec::new().into(), bound_kw: Vec::new().into() });
+        let tok1 = st.values.single(t1);
+        let tok2 = st.values.single(t2);
+
+        assert_eq!(st.deref(v1), v1);
+        assert_eq!(st.deref(v2), v2);
+        assert!(st.deref_cache.contains_key(&v1) && st.deref_cache.contains_key(&v2));
+
+        st.add_heap(b1, tok1);
+        assert!(!st.deref_cache.contains_key(&v1));
+        assert!(st.deref_cache.contains_key(&v2)); // unrelated box stays cached
+        let expected_v1 = st.values.union(v1, tok1);
+        assert_eq!(st.deref(v1), expected_v1);
+
+        // Multi-token values holding instances with builtin_bases non-empty evict per hierarchy class
+        st.add_builtin_bases(cls_l, &[name!("list")]);
+        assert!(st.deref_cache.contains_key(&v2));
+        let ia = st.values.tok(Token::Instance { cls: cls_a, alloc: Some(Alloc { func: prog.module, line: 3, col: 0 }) });
+        let ib = st.values.tok(Token::Instance { cls: cls_b, alloc: Some(Alloc { func: prog.module, line: 4, col: 0 }) });
+        let via = st.values.single(ia);
+        let vib = st.values.single(ib);
+        assert_eq!(st.deref(via), via);
+        assert_eq!(st.deref(vib), vib);
+        assert!(st.deref_cache.contains_key(&via) && st.deref_cache.contains_key(&vib));
+
+        st.add_bases(cls_a, &[vec![Some(cls_l)]]);
+        assert!(!st.deref_cache.contains_key(&via));
+        assert!(st.deref_cache.contains_key(&vib));
+        let ba = st.values.tok(Token::Box { kind: name!("list"), alloc: Alloc { func: prog.module, line: 3, col: 0 } });
+        st.add_heap(ba, tok2);
+        let got = st.deref(via);
+        assert!(st.values.subset(tok2, got));
+    }
 }

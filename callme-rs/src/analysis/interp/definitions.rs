@@ -64,7 +64,7 @@ impl Interp<'_> {
             && let Some(&key) = self.info.def_names.get(&s.name)
         {
             let own = self.info.id;
-            self.state.read(DepKey::Extern(own));
+            self.state.read(DepKey::ExternVar(own, s.name));
             if !self.state.extern_.get(own).is_some_and(|e| e.contains_key(&s.name)) {
                 self.env.shift_remove(&key);
             }

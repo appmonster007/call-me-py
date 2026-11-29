@@ -69,7 +69,7 @@ impl Interp<'_> {
         let mut out = EMPTY;
         if let Some(body) = self.prog.module(name).and_then(|m| m.func) {
             let summary = self.state.union_env(body, attr);
-            self.state.read(DepKey::Extern(body));
+            self.state.read(DepKey::ExternVar(body, attr));
             let ext = self.state.extern_val(body, attr);
             out = self.u(summary, ext);
         }

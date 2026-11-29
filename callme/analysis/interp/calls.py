@@ -120,7 +120,9 @@ class CallLayer(ModuleLayer, ABC):
                 and star is None and kwstar is None):
             return None  # missing required argument
         if sig.defaults:
-            self.state.read(("defaults", tok))
+            d = self.state.deps
+            if d is not None:
+                d.read_defaults(tok)
             for n, v in self.state.defaults_of(tok).items():
                 if n not in assigned:
                     put(n, v)
@@ -306,8 +308,10 @@ class CallLayer(ModuleLayer, ABC):
                     target = self.state.resolve(tok.func, params, tok.parent)
                     self.visit_fresh(target)
                     self.calls.append((site, target))
+                    d = self.state.deps
                     if self.flow:
-                        self.state.read(("writes", target))
+                        if d is not None:
+                            d.read_writes(target)
                         tw = self.state.writes_of(target)
                         if tw:
                             for owner, env in tw.items():
@@ -320,7 +324,8 @@ class CallLayer(ModuleLayer, ABC):
                         if can_kill and all_closures:
                             tk = self._must_kills(tok)
                             kills = set(tk) if kills is None else (kills & tk)
-                    self.state.read(("ret", target))
+                    if d is not None:
+                        d.read_ret(target)
                     r = self.state.ret_of(target)
                 if r and r is not out_last:
                     out_last = r

@@ -78,11 +78,13 @@ def analyze(node: Node, state: State, prog: Program, env: Env | None = None,
     """
     it = Interp(prog, state, node)
     it.nest = nest
-    if node.ctx.merged:
-        state.read(("entry", node))
-    if not state.flow:
-        state.read(("env", node))
-    state.read(("extern", node.func))
+    d = state.deps
+    if d is not None:
+        if node.ctx.merged:
+            d.read_entry(node)
+        if not state.flow:
+            d.read_env(node)
+        d.read_extern(node.func)
     it.env = dict(state.entry_of(node)) if node.ctx.merged else dict(node.ctx.params)
     ext = state.extern_of(node.func)
     known = state.env_of(node) if env is None else env

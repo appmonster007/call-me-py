@@ -171,7 +171,9 @@ class PatternLayer(DefLayer):
         names: dict[str, None] = {}
         for t in objs:
             if isinstance(t, Instance):
-                self.state.read(("inst", t))
+                d = self.state.deps
+                if d is not None:
+                    d.read_inst(t)
                 names.update(dict.fromkeys(self.state.inst_attrs.get(t, {})))
                 for c in self.state.mro(t.cls):
                     names.update(dict.fromkeys(n for n, _ in self.state.class_attr_items(c)))

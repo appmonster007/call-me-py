@@ -206,10 +206,15 @@ const NAME = {rounds: 'Rounds', worklist: 'Worklist'};
 const SERIES = {rounds: '--s1', worklist: '--s2'};
 const WASH = {rounds: '--w1', worklist: '--w2'};
 const KIND = {
-  ret: 'return value of', env: 'environment of', entry: 'entry state of', writes: 'writes of',
-  contexts: 'contexts of', func_env: 'environments of', extern: 'writes from outside into',
+  ret: 'return value of', env: 'environment of', env_var: 'variable in',
+  entry: 'entry state of', writes: 'writes of',
+  contexts: 'contexts of', func_env: 'variable across contexts of',
+  extern: 'writes from outside into', extern_var: 'external write to',
   defaults: 'default values of',
-  class: 'attributes of class', hierarchy: 'class hierarchy', inst: 'attributes of', heap: 'contents of',
+  class: 'attribute set of class', class_attr: 'class attribute',
+  hierarchy: 'hierarchy of', builtin_bases: 'builtin container bases',
+  inst: 'attribute set of', inst_attr: 'instance attribute',
+  heap: 'contents of',
 };
 const FROM_QUEUE = new Set(['queue', 'decorators']);
 const SWEEP = new Set(['round']);
@@ -609,16 +614,15 @@ const panels = runs.map(r => {
 })();
 let pos = 0;
 function stateAt(r, k) {
-  // the queue after k visits, and the nodes visited so far in the current phase
-  const q = [];
-  let head = 0;
+  // the pending worklist after k visits
+  const q = new Set();
   for (let i = 0; i < k; i++) {
     const v = r.visits[i], p = r.phases[v[1]];
-    if (p.start === i) q.push(...p.queued);
-    if (FROM_QUEUE.has(p.kind) && !v[7]) head++;
-    q.push(...v[6]);
+    if (p.start === i) for (const x of p.queued) q.add(x);
+    if (FROM_QUEUE.has(p.kind) && !v[7]) q.delete(v[0]);
+    for (const x of v[6]) q.add(x);
   }
-  return q.slice(head);
+  return [...q];
 }
 function renderPanel(P) {
   const r = P.r, k = Math.min(pos, r.n), i = k - 1;

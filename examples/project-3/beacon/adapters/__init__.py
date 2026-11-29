@@ -1,8 +1,10 @@
 """Device calibration: one adapter per device model, selected by the model name a device registers with.
 
-The ``vendors`` modules hold the catalogue: thousands of small adapters, each built from ``pipe``
-with inline lambdas. That is deliberately heavy for the static analyzer (every adapter's
-``pipe`` call reaches every lambda), so keep the catalogue when editing this example.
+The ``vendors`` modules hold the catalogue: about seven and a half thousand small adapters. They
+come in five forms, a ``pipe`` chain, a closure from ``linear``, a ``functools.partial``, a
+``Calibrator`` instance and a ``@calibrate`` decorator, so the analyzer meets each kind of callable
+and the contexts split by receiver, argument and decorator. The size is deliberate (the dispatch
+in ``adapt`` joins every adapter), so keep the catalogue's size when editing this example.
 """
 from __future__ import annotations
 

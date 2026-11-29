@@ -73,7 +73,10 @@ class State:
     fresh: set[Node]  # registered nodes not analysed yet (`solver.visit` analyses them nested)
     _mro_cache: dict[ClassId, Mro]
     _kinds_cache: dict[ClassId, frozenset[str]]
-    _deref_cache: dict[Vals, tuple[Vals, tuple[Box, ...], bool]]  # result, boxes, hierarchy read
+    _deref_cache: dict[Vals, tuple[Vals, tuple[Box, ...], bool, tuple[ClassId, ...]]]
+    _deref_by_box: dict[Box, set[Vals]]
+    _deref_by_hier: dict[ClassId, set[Vals]]
+    _deref_has_inst: set[Vals]
     _merged: dict[FuncId, Node]  # cached widened `func[*]` node per widened function
     _entry_acc: EnvAcc[Node]
     _envs_acc: EnvAcc[Node]
@@ -119,6 +122,9 @@ class State:
         self._mro_cache = {}
         self._kinds_cache = {}
         self._deref_cache = {}
+        self._deref_by_box = {}
+        self._deref_by_hier = {}
+        self._deref_has_inst = set()
         self._merged = {}
         self._entry_acc = EnvAcc(promote_at=0)  # widened entries grow across many calls
         self._envs_acc = EnvAcc()
@@ -189,22 +195,50 @@ class State:
         """Record that the node being analysed reads `key` (only while the worklist solver runs)."""
         d = self.deps
         if d is not None:
-            cur = d.current
-            if cur is not None:
-                readers = d.readers.get(key)
-                if readers is None:
-                    d.readers[key] = {cur: None}
-                else:
-                    readers[cur] = None
+            d.read_key(key)
 
     def grew(self, key: DepKey) -> None:
         """Record that `key` grew: set `changed`, and mark its current readers stale."""
         self.changed = True
         d = self.deps
         if d is not None:
-            readers = d.readers.get(key)
-            if readers:
-                d.stale.update(readers)
+            d.mark_grew(key)
+
+    def _evict_deref_box(self, box: Box) -> None:
+        """Invalidate only the `_deref_cache` entries that depended on `box`."""
+        affected = self._deref_by_box.pop(box, None)
+        if affected is not None:
+            cache = self._deref_cache
+            d = self.deps
+            seen = d.seen_deref if d is not None and d.seen_deref else None
+            for v in affected:
+                cache.pop(v, None)
+                if seen is not None:
+                    seen.discard(v)
+
+    def _evict_deref_hier(self, cls: ClassId) -> None:
+        """Invalidate only the `_deref_cache` entries whose instance MROs included `cls`."""
+        affected = self._deref_by_hier.pop(cls, None)
+        if affected is not None:
+            cache = self._deref_cache
+            d = self.deps
+            seen = d.seen_deref if d is not None and d.seen_deref else None
+            for v in affected:
+                cache.pop(v, None)
+                if seen is not None:
+                    seen.discard(v)
+
+    def _evict_deref_has_inst(self) -> None:
+        """Invalidate `_deref_cache` entries with instances cached while `builtin_bases` was empty."""
+        if self._deref_has_inst:
+            cache = self._deref_cache
+            d = self.deps
+            seen = d.seen_deref if d is not None and d.seen_deref else None
+            for v in self._deref_has_inst:
+                cache.pop(v, None)
+                if seen is not None:
+                    seen.discard(v)
+            self._deref_has_inst.clear()
 
     def add_defaults(self, tok: Closure, env: Env) -> None:
         """Join `env`, default values by parameter name, into those of closure `tok`.
@@ -232,6 +266,8 @@ class State:
         must  the class body binds `name` on every path through it, or a decorator always
               sets it, so it hides the attribute of the same name on the bases
         """
+        existing = self.class_attrs.get(cls)
+        is_new = existing is None or name not in existing
         grown = self._class_acc.join(self.class_attrs, cls, name, vals, allow_empty=True)
         if must:
             names = self.class_must.setdefault(cls, set())
@@ -239,16 +275,24 @@ class State:
                 names.add(name)
                 grown = True
         if grown:
-            self.grew(("class", cls))
+            self.grew(("class_attr", cls, name))
+            if is_new:
+                self.grew(("class", cls))
 
     def add_inst_attr(self, inst: Instance, name: str, vals: Vals) -> None:
         """Join `vals` into attribute `name` of instance `inst`, setting `changed` if it grew."""
+        existing = self.inst_attrs.get(inst)
+        is_new = existing is None or name not in existing
         if self._inst_acc.join(self.inst_attrs, inst, name, vals, allow_empty=True):
-            self.grew(("inst", inst))
+            self.grew(("inst_attr", inst, name))
+            if is_new:
+                self.grew(("inst", inst))
 
     def inst_attr(self, inst: Instance, name: str) -> Vals:
         """Return what has been stored into attribute `name` of instance `inst` itself."""
-        self.read(("inst", inst))
+        d = self.deps
+        if d is not None:
+            d.read_inst_attr(inst, name)
         if self._inst_acc.dirty:
             self._inst_acc.flush_name(self.inst_attrs, inst, name)
         return self.inst_attrs.get(inst, _EMPTY_ENV).get(name, EMPTY)
@@ -256,7 +300,7 @@ class State:
     def add_heap(self, box: Box, vals: Vals) -> None:
         """Join `vals` into what is stored in container `box`, setting `changed` if it grew."""
         if self._heap_acc.join(self.heap, box, vals):
-            self._deref_cache.clear()
+            self._evict_deref_box(box)
             self.grew(("heap", box))
 
     def heap_val(self, box: Box) -> Vals:
@@ -273,6 +317,7 @@ class State:
         """
         self.extern.setdefault(func, {})
         if self._extern_acc.join(self.extern, func, name, vals):
+            self.grew(("extern_var", func, name))
             self.grew(("extern", func))
 
     def extern_of(self, func: FuncId) -> Env:
@@ -320,11 +365,16 @@ class State:
         return self._envs_acc.join(self.envs, node, name, vals)
 
     def join_env(self, node: Node, env: Env) -> bool:
-        """Join every binding of `env` into `envs[node]`; return True if anything grew."""
+        """Join every binding of `env` into `envs[node]`, reporting growth; return True if any grew."""
         grown = False
+        func = node.func
         for k, v in env.items():
             if self._envs_acc.join(self.envs, node, k, v):
                 grown = True
+                self.grew(("env_var", node, k))
+                self.grew(("func_env", func, k))
+        if grown and not self.flow:
+            self.grew(("env", node))
         return grown
 
     def ret_of(self, node: Node) -> Vals:
@@ -345,42 +395,80 @@ class State:
         (`backing_boxes`) and their contents. Internal widening boxes (`is_widen_kind`) are
         expanded and stripped from the result so they do not leak into user values or
         contexts. Every box looked at is recorded as read, even while the heap is still empty.
-        Results are memoised until the heap or the hierarchy next grows.
+        Results are memoised with targeted invalidation by box and by hierarchy class.
         """
         if not vals:
             return EMPTY
         cached = self._deref_cache.get(vals)
         if cached is not None:
-            res, boxes, hier = cached
-            if self.deps is not None:
-                if hier:
-                    self.read(("hierarchy", None))
+            res, boxes, has_inst, hier_classes = cached
+            d = self.deps
+            if d is not None and (boxes or has_inst) and vals not in d.seen_deref:
+                d.seen_deref.add(vals)
+                if has_inst:
+                    if hier_classes:
+                        for c in hier_classes:
+                            d.read_hierarchy(c)
+                    elif not self.builtin_bases:
+                        d.read_builtin_bases()
                 for b in boxes:
-                    self.read(("heap", b))
+                    d.read_heap(b)
             return res
-        todo = [t for t in vals if isinstance(t, Box)]
+        todo: list[Box] = []
+        has_widen = False
+        insts: list[Instance] = []
+        for t in vals:
+            if isinstance(t, Box):
+                todo.append(t)
+                if t.widen:
+                    has_widen = True
+            elif isinstance(t, Instance) and t.alloc is not None:
+                insts.append(t)
+        has_inst = bool(insts)
         backing: list[Box] = []
-        hier = False
-        if self.builtin_bases or self.deps is not None:
-            hier = any(isinstance(t, Instance) for t in vals)
-            if hier:
-                backing = self.backing_boxes(vals)
+        hier_classes: tuple[ClassId, ...] = ()
+        if has_inst:
+            if self.builtin_bases:
+                hc: dict[ClassId, None] = {}
+                for inst in insts:
+                    m = self._mro(inst.cls)
+                    for c in m.merged:
+                        hc[c] = None
+                    for k in self.container_kinds(inst.cls):
+                        assert inst.alloc is not None
+                        backing.append(Box(k, inst.alloc))
+                hier_classes = tuple(hc)
                 todo += backing
+            elif self.deps is not None:
+                self.deps.read_builtin_bases()
         if not todo:
-            return vals
-        has_widen = any(t.widen for t in todo)
-        if not self.heap and self.deps is None and not has_widen and not backing:
+            self._deref_cache[vals] = (vals, (), has_inst, hier_classes)
+            if has_inst:
+                if self.deps is not None:
+                    self.deps.seen_deref.add(vals)
+                if hier_classes:
+                    by_hier = self._deref_by_hier
+                    for c in hier_classes:
+                        s = by_hier.get(c)
+                        if s is None:
+                            by_hier[c] = {vals}
+                        else:
+                            s.add(vals)
+                else:
+                    self._deref_has_inst.add(vals)
             return vals
         out = ({t for t in vals if not (isinstance(t, Box) and t.widen)}
                if has_widen else set(vals))
         out.update(backing)
         seen: set[Box] = set()
+        dirty_heap = self._heap_acc.dirty
+        heap = self.heap
         while todo:
             box = todo.pop()
             if box in seen:
                 continue
             seen.add(box)
-            stored = self.heap_val(box) if self._heap_acc.dirty else self.heap.get(box)
+            stored = self.heap_val(box) if dirty_heap else heap.get(box)
             if not stored:
                 continue
             stored_has_widen = False
@@ -396,13 +484,30 @@ class State:
                 out.update(stored)
         res = frozenset(out)
         boxes = tuple(seen)
-        if self.deps is not None:
+        d = self.deps
+        if d is not None:
             for b in boxes:
-                self.read(("heap", b))
-        elif not hier and not self.builtin_bases:
-            # keep the cache sound if the worklist solver runs later on this state
-            hier = any(isinstance(t, Instance) for t in vals)
-        self._deref_cache[vals] = (res, boxes, hier)
+                d.read_heap(b)
+            d.seen_deref.add(vals)
+        self._deref_cache[vals] = (res, boxes, has_inst, hier_classes)
+        by_box = self._deref_by_box
+        for b in boxes:
+            s = by_box.get(b)
+            if s is None:
+                by_box[b] = {vals}
+            else:
+                s.add(vals)
+        if has_inst:
+            if hier_classes:
+                by_hier = self._deref_by_hier
+                for c in hier_classes:
+                    s = by_hier.get(c)
+                    if s is None:
+                        by_hier[c] = {vals}
+                    else:
+                        s.add(vals)
+            else:
+                self._deref_has_inst.add(vals)
         return res
 
     def dict_keys(self, vals: Vals) -> Vals:
@@ -414,7 +519,8 @@ class State:
         at is recorded as read.
         """
         out = ValAcc()
-        subclasses = bool(self.builtin_bases) or self.deps is not None
+        d = self.deps
+        subclasses = bool(self.builtin_bases) or d is not None
         for t in vals:
             if isinstance(t, Box):
                 if t.kind != "dict":
@@ -425,7 +531,8 @@ class State:
                 kb = Box("dict:keys", t.alloc)  # keys_box of its backing dict box
             else:
                 continue
-            self.read(("heap", kb))
+            if d is not None:
+                d.read_heap(kb)
             out.add(self.heap_val(kb))
         return out.finish()
 
@@ -462,10 +569,12 @@ class State:
 
         An instance of a class with builtin container bases (`container_kinds`) stands for one
         `Box` of each kind, allocated where the instance was; one with no known allocation site
-        stands for none. Reads the hierarchy.
+        stands for none. Reads the hierarchy for those classes.
         """
-        self.read(("hierarchy", None))
         if not self.builtin_bases:
+            d = self.deps
+            if d is not None and any(isinstance(t, Instance) and t.alloc is not None for t in vals):
+                d.read_builtin_bases()
             return []
         return [Box(k, t.alloc) for t in vals if isinstance(t, Instance) and t.alloc is not None
                 for k in self.container_kinds(t.cls)]
@@ -487,9 +596,10 @@ class State:
             self.bases[cls] = tup
             self._mro_cache.clear()
             self._kinds_cache.clear()
-            if self.builtin_bases:
-                self._deref_cache.clear()
-            self.grew(("hierarchy", None))
+            if self.deps is not None and self.deps.seen_mro:
+                self.deps.seen_mro.clear()
+            self._evict_deref_hier(cls)
+            self.grew(("hierarchy", cls))
 
     def add_builtin_bases(self, cls: ClassId, kinds: Iterable[str]) -> None:
         """Record that `cls` has builtin container bases, by the `Box` kinds their instances hold.
@@ -497,13 +607,21 @@ class State:
         Clears the caches that depend on the hierarchy, since instances of `cls` and of its
         subclasses now stand for containers (`backing_boxes`).
         """
-        own = self.builtin_bases.setdefault(cls, set())
-        new = set(kinds) - own
+        own = self.builtin_bases.get(cls)
+        new = set(kinds) if own is None else (set(kinds) - own)
         if new:
-            own |= new
+            was_empty = not self.builtin_bases
+            if own is None:
+                self.builtin_bases[cls] = new
+            else:
+                own |= new
             self._kinds_cache.clear()
-            self._deref_cache.clear()
-            self.grew(("hierarchy", None))
+            if was_empty:
+                self._evict_deref_has_inst()
+            self._evict_deref_hier(cls)
+            if was_empty:
+                self.grew(("builtin_bases", None))
+            self.grew(("hierarchy", cls))
 
     def container_kinds(self, cls: ClassId) -> frozenset[str]:
         """Return the `Box` kinds of the builtin containers that `cls` may inherit from.
@@ -511,13 +629,17 @@ class State:
         These are the `builtin_bases` of every class that may be in its MRO; usually there are
         none. Reads the hierarchy, and is cached until it grows.
         """
-        self.read(("hierarchy", None))
+        if not self.builtin_bases:
+            d = self.deps
+            if d is not None:
+                d.read_builtin_bases()
+            return _NO_NAMES
+        m = self._mro(cls)
         kinds = self._kinds_cache.get(cls)
         if kinds is None:
             found: set[str] = set()
-            if self.builtin_bases:
-                for c in self._mro(cls).merged:
-                    found |= self.builtin_bases.get(c, set())
+            for c in m.merged:
+                found |= self.builtin_bases.get(c, _NO_NAMES)
             kinds = self._kinds_cache[cls] = frozenset(found)
         return kinds
 
@@ -528,7 +650,7 @@ class State:
         group = self.metaclasses.setdefault(cls, set())
         if meta not in group:
             group.add(meta)
-            self.grew(("hierarchy", None))
+            self.grew(("hierarchy", cls))
 
     def get_metaclasses(self, cls: ClassId) -> frozenset[ClassId]:
         """Return the metaclasses of `cls`: in each MRO, those of the first class that has any."""
@@ -545,10 +667,12 @@ class State:
 
     def _mro(self, cls: ClassId) -> Mro:
         """Return the MROs of `cls` from the bases known so far (cached until the bases grow)."""
-        self.read(("hierarchy", None))
         m = self._mro_cache.get(cls)
         if m is None:
             m = self._mro_cache[cls] = compute_mro(cls, self.bases)
+        d = self.deps
+        if d is not None:
+            d.read_mro(cls, m.merged)
         return m
 
     def mro(self, cls: ClassId) -> tuple[ClassId, ...]:
@@ -579,24 +703,20 @@ class State:
 
         Along each MRO, the classes that define `name` are joined up to the first that binds
         it on every path through its body (`ClassInfo.must_attrs`), which hides the others.
-        The results of all MROs are joined. Each class looked at is recorded as read.
+        The results of all MROs are joined. Each `(class, name)` looked at is recorded as read.
 
         after  search each MRO after this class, as `super()` does; an MRO without it gives
                `EMPTY`
         """
-        m = self._mro_cache.get(cls)
-        if m is None:
-            m = self._mro(cls)
-        elif self.deps is not None:
-            self.read(("hierarchy", None))
+        m = self._mro(cls)
         single = m.single
         if single is not None and after is None:  # the common case, inlined
-            tracking = self.deps is not None
+            d = self.deps
             found: Vals | None = None
             acc: set[Token] | None = None
             for c in single:
-                if tracking:
-                    self.read(("class", c))
+                if d is not None:
+                    d.read_class_attr(c, name)
                 attrs = self.class_attrs.get(c)
                 if attrs is not None and name in attrs:
                     if self._class_acc.dirty:
@@ -629,11 +749,11 @@ class State:
 
         hide  stop at a class that binds `name` on every path; False joins every class
         """
-        tracking = self.deps is not None
+        d = self.deps
         out = ValAcc()
         for c in order:
-            if tracking:
-                self.read(("class", c))
+            if d is not None:
+                d.read_class_attr(c, name)
             attrs = self.class_attrs.get(c)
             if attrs is None or name not in attrs:
                 continue
@@ -647,14 +767,14 @@ class State:
         """Return True if every lookup of `name` on `cls` finds it on a class.
 
         That is the case when each MRO has a class that binds `name` on every path through its
-        body. Every class looked at, up to that one, is recorded as read.
+        body. Every `(class, name)` looked at, up to that one, is recorded as read.
         """
         m = self._mro(cls)
-        tracking = self.deps is not None
+        d = self.deps
         for order in m.orders if m.exact else ((cls,),):
             for c in order:
-                if tracking:
-                    self.read(("class", c))
+                if d is not None:
+                    d.read_class_attr(c, name)
                 if name in self.class_must.get(c, _NO_NAMES):
                     break
             else:
@@ -663,18 +783,27 @@ class State:
 
     def class_attr_items(self, cls: ClassId) -> list[tuple[str, Vals]]:
         """Return the attributes defined on class `cls` itself, in definition order."""
-        self.read(("class", cls))
         self._class_acc.flush_key(self.class_attrs, cls)
-        return list(self.class_attrs.get(cls, _EMPTY_ENV).items())
+        items = list(self.class_attrs.get(cls, _EMPTY_ENV).items())
+        d = self.deps
+        if d is not None:
+            d.read_class(cls)
+            for name, _ in items:
+                d.read_class_attr(cls, name)
+        return items
 
     def has_own_class_attr(self, cls: ClassId, name: str) -> bool:
         """Return True if class `cls` itself may define attribute `name`."""
-        self.read(("class", cls))
+        d = self.deps
+        if d is not None:
+            d.read_class_attr(cls, name)
         return name in self.class_attrs.get(cls, {})
 
     def surely_has_own_class_attr(self, cls: ClassId, name: str) -> bool:
         """Return True if class `cls` itself binds `name` on every path through its body."""
-        self.read(("class", cls))
+        d = self.deps
+        if d is not None:
+            d.read_class_attr(cls, name)
         return name in self.class_must.get(cls, _NO_NAMES)
 
     def register(self, node: Node) -> None:
@@ -721,8 +850,10 @@ class State:
 
     def union_env(self, func: FuncId, name: str) -> Vals:
         """Return the union of local `name`'s summary over every context of `func`."""
-        self.read(("contexts", func))
-        self.read(("func_env", func))
+        d = self.deps
+        if d is not None:
+            d.read_contexts(func)
+            d.read_func_env(func, name)
         out = ValAcc()
         for n in self.by_func.get(func, ()):
             out.add(self.env_val(n, name))

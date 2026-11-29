@@ -58,7 +58,9 @@ class DefLayer(StmtLayer):
         self.bind(s.name, vals)
         if (self.flow and s.name in self.info.def_names and not s.decorator_list
                 and isinstance(s, ast.FunctionDef) and not self.class_stack):
-            self.state.read(("extern", self.info.id))
+            d = self.state.deps
+            if d is not None:
+                d.read_extern_var(self.info.id, s.name)
             if s.name not in self.state.extern.get(self.info.id, {}):
                 self.env.pop(inexact_key(s.name), None)
 

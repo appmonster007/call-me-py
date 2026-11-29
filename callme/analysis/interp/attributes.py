@@ -41,7 +41,9 @@ class AttributeLayer(CallLayer, ABC):
         (`State.surely_has_class_attr`), or is assigned or annotated in the source of a class
         in the MRO.
         """
-        self.state.read(("inst", inst))
+        d = self.state.deps
+        if d is not None:
+            d.read_inst_attr(inst, attr)
         if attr in self.state.inst_attrs.get(inst, {}) or self.state.surely_has_class_attr(inst.cls, attr):
             return True
         return any(attr in self.prog.classes[c].known_attrs for c in self.state.mro(inst.cls))

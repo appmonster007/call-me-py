@@ -177,7 +177,7 @@ pub fn visit_at(prog: &Program, state: &mut State, node: crate::model::NodeId, d
 /// `visit_at` without the trace: analyse `node` and join the results into `state`.
 fn join_visit(prog: &Program, state: &mut State, node: crate::model::NodeId, depth: usize) -> bool {
     state.fresh.remove(&node);
-    let outer = state.deps.as_deref_mut().map(|d| d.current.replace(node));
+    let outer = state.deps.as_deref_mut().map(|d| d.set_current(Some(node)));
     let started = trace_enabled().then(std::time::Instant::now);
     if started.is_some() {
         let label = crate::output::node_label(&state.values, prog, node, crate::model::Style::Module);
@@ -187,7 +187,8 @@ fn join_visit(prog: &Program, state: &mut State, node: crate::model::NodeId, dep
     if let Some(d) = state.deps.as_deref_mut()
         && let Some(o) = outer
     {
-        d.current = o;
+        d.mark_post(node);
+        d.set_current(o);
     }
     if let Some(t) = started {
         let label = crate::output::node_label(&state.values, prog, node, crate::model::Style::Module);
@@ -195,8 +196,6 @@ fn join_visit(prog: &Program, state: &mut State, node: crate::model::NodeId, dep
     }
     let mut changed = false;
     if state.join_env(node, &env) {
-        state.grew(DepKey::Env(node));
-        state.grew(DepKey::FuncEnv(state.values.node_func(node)));
         changed = true;
     }
     if state.join_ret(node, ret) {

@@ -21,7 +21,7 @@ impl Interp<'_> {
     /// That is the case when it was stored on the instance, is defined on a class in the MRO,
     /// or is assigned or annotated in one of those classes' source.
     fn has_instance_attr(&mut self, inst: TokId, cls: ClassId, attr: Name) -> bool {
-        self.state.read(DepKey::Inst(inst));
+        self.state.read(DepKey::InstAttr(inst, attr));
         if self.state.inst_attrs.get(inst).is_some_and(|a| a.contains_key(&attr))
             || self.state.surely_has_class_attr(cls, attr)
         {

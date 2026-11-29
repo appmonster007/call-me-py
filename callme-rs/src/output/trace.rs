@@ -19,6 +19,7 @@ use crate::error::Result;
 use crate::frontend::Program;
 use crate::model::{ClassId, FuncId, IdTable, NodeId, Style, Values};
 use crate::obj;
+use crate::syntax::Name;
 
 use super::callgraph::node_label;
 use super::json::Json;
@@ -65,13 +66,21 @@ pub fn record(prog: &Program, solver: Solver, opts: &SolveOptions) -> Result<Tra
 enum Target {
     /// a node, by its index in `Tables.nodes`
     Node(usize),
+    /// a variable in a node's environment, by the node's index in `Tables.nodes`
+    NodeVar(usize, Name),
     /// a function
     Func(FuncId),
+    /// a variable of a function
+    FuncVar(FuncId, Name),
     /// a class
     Class(ClassId),
+    /// an attribute of a class
+    ClassAttr(ClassId, Name),
     /// a token
     Tok(TokKey),
-    /// nothing (the class hierarchy)
+    /// an attribute of an instance token
+    TokAttr(TokKey, Name),
+    /// nothing (global builtin container bases flag)
     None,
 }
 
@@ -156,12 +165,26 @@ impl<'p> Tables<'p> {
             DepKey::Ret(n) | DepKey::Env(n) | DepKey::Entry(n) | DepKey::Writes(n) => {
                 (Target::Node(self.node(r, n)), String::new())
             }
-            DepKey::Contexts(f) | DepKey::FuncEnv(f) | DepKey::Extern(f) => (Target::Func(f), self.func(f)),
-            DepKey::Class(c) => (Target::Class(c), self.prog.class_sym(c).render(self.style).to_owned()),
+            DepKey::EnvVar(n, name) => (Target::NodeVar(self.node(r, n), name), String::new()),
+            DepKey::Contexts(f) | DepKey::Extern(f) => (Target::Func(f), self.func(f)),
+            DepKey::FuncEnv(f, name) | DepKey::ExternVar(f, name) => {
+                (Target::FuncVar(f, name), format!("{}.{name}", self.func(f)))
+            }
+            DepKey::Class(c) | DepKey::Hierarchy(c) => {
+                (Target::Class(c), self.prog.class_sym(c).render(self.style).to_owned())
+            }
+            DepKey::ClassAttr(c, name) => (
+                Target::ClassAttr(c, name),
+                format!("{}.{name}", self.prog.class_sym(c).render(self.style)),
+            ),
             DepKey::Inst(t) | DepKey::Heap(t) | DepKey::Defaults(t) => {
                 (Target::Tok(tok_key(r.values, t)), r.values.label(self.prog, t, self.style))
             }
-            DepKey::Hierarchy => (Target::None, String::new()),
+            DepKey::InstAttr(t, name) => (
+                Target::TokAttr(tok_key(r.values, t), name),
+                format!("{}.{name}", r.values.label(self.prog, t, self.style)),
+            ),
+            DepKey::BuiltinBases => (Target::None, String::new()),
         };
         let id = (k.kind(), target);
         let ix = match self.key_ix.get(&id) {
@@ -242,12 +265,13 @@ impl<'p> Tables<'p> {
     ///
     /// labels  the unique labels of the nodes
     fn key_rows(&self, labels: &[String]) -> Json {
-        let rows = self.keys.iter().map(|(kind, target, label)| {
-            let (label, node) = match target {
-                Target::Node(ix) => (labels[*ix].as_str(), Json::from(*ix)),
-                _ => (label.as_str(), Json::Int(-1)),
-            };
-            Json::List(vec![(*kind).into(), label.into(), node])
+        let rows = self.keys.iter().map(|(kind, target, label)| match target {
+            Target::Node(ix) => Json::List(vec![(*kind).into(), labels[*ix].as_str().into(), Json::from(*ix)]),
+            Target::NodeVar(ix, name) => {
+                let s = format!("{}.{name}", labels[*ix]);
+                Json::List(vec![(*kind).into(), s.into(), Json::from(*ix)])
+            }
+            _ => Json::List(vec![(*kind).into(), label.as_str().into(), Json::Int(-1)]),
         });
         Json::List(rows.collect())
     }

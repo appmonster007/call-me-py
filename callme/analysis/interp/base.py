@@ -157,19 +157,23 @@ class BaseLayer(ABC):
             return
         if self._dirty_env:
             grew = False
+            func = self.node.func
             if self.flow:
                 for k in self._dirty_env:
                     if st.join_env_key(self.node, k, self.summary.get(k)):
                         grew = True
+                        st.grew(("env_var", self.node, k))
+                        st.grew(("func_env", func, k))
             else:
                 for k in self._dirty_env:
                     v = self.env.get(k)
                     if v and st.join_env_key(self.node, k, v):
                         grew = True
+                        st.grew(("env_var", self.node, k))
+                        st.grew(("func_env", func, k))
+                if grew:
+                    st.grew(("env", self.node))
             self._dirty_env.clear()
-            if grew:
-                st.grew(("env", self.node))
-                st.grew(("func_env", self.node.func))
         self.nest(node)
 
     def unwrap_widen(self, tok: Token) -> Vals:

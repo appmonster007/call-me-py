@@ -129,7 +129,7 @@ impl Interp<'_> {
         } else {
             let mod_id = self.prog.module_body(&self.info.sym);
             let mod_node = self.state.node_of(mod_id, &[], None, false);
-            self.state.read(DepKey::Env(mod_node));
+            self.state.read(DepKey::EnvVar(mod_node, name));
             self.state.env_val(mod_node, name)
         };
         if val != EMPTY {
@@ -272,7 +272,7 @@ impl Interp<'_> {
                 // a variable of a comprehension that `child` is defined in
                 return match parent_node {
                     Some(p) => {
-                        self.state.read(DepKey::Env(p));
+                        self.state.read(DepKey::EnvVar(p, key));
                         self.state.env_val(p, key)
                     }
                     None => self.state.union_env(id, key),
@@ -281,7 +281,7 @@ impl Interp<'_> {
             if pinfo.locals.contains(&name) {
                 return match parent_node {
                     Some(p) => {
-                        self.state.read(DepKey::Env(p));
+                        self.state.read(DepKey::EnvVar(p, name));
                         self.state.env_val(p, name)
                     }
                     None => self.state.union_env(id, name),
@@ -290,7 +290,7 @@ impl Interp<'_> {
             if pinfo.kind == FuncKind::Module {
                 let val = match parent_node {
                     Some(p) => {
-                        self.state.read(DepKey::Env(p));
+                        self.state.read(DepKey::EnvVar(p, name));
                         self.state.env_val(p, name)
                     }
                     None => self.state.union_env(id, name),
@@ -458,7 +458,16 @@ impl Interp<'_> {
     /// are no container subclasses, and this is `EMPTY`.
     pub fn container_boxes(&mut self, recv: Vals, method: Name) -> Vals {
         if self.state.builtin_bases.is_empty() {
-            self.state.read(DepKey::Hierarchy);
+            if self.state.deps.is_some()
+                && self
+                    .state
+                    .values
+                    .slice(recv)
+                    .iter()
+                    .any(|&t| matches!(self.state.values.get(t), Token::Instance { .. } | Token::Super { .. }))
+            {
+                self.state.read(DepKey::BuiltinBases);
+            }
             return EMPTY;
         }
         let mut out: Vec<TokId> = Vec::new();

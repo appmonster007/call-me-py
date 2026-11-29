@@ -36,11 +36,17 @@ class _SymId:
     lineno: int
     col: int
     module: str = field(default="", compare=False)
+    _h: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Derive `module` from `file` when it was not given."""
+        """Derive `module` from `file` when it was not given, and cache the hash."""
         if not self.module:
             object.__setattr__(self, "module", module_name(self.file))
+        object.__setattr__(self, "_h", hash((self.qualname, self.file, self.lineno, self.col)))
+
+    @override
+    def __hash__(self) -> int:
+        return self._h
 
     @property
     def name(self) -> str:
@@ -82,10 +88,18 @@ class _SymId:
 class FuncId(_SymId):
     """Identity of one function: a def, async def, lambda or the module body (`<module>`)."""
 
+    @override
+    def __hash__(self) -> int:
+        return self._h
+
 
 @dataclass(frozen=True)
 class ClassId(_SymId):
     """Identity of one class definition."""
+
+    @override
+    def __hash__(self) -> int:
+        return self._h
 
 
 @dataclass(frozen=True)
@@ -103,3 +117,12 @@ class Site:
     col: int
     text: str
     kind: str = "call"  # "call" | "decorator"
+    _h: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Cache the hash."""
+        object.__setattr__(self, "_h", hash((self.caller, self.line, self.col, self.text, self.kind)))
+
+    @override
+    def __hash__(self) -> int:
+        return self._h

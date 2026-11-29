@@ -289,3 +289,193 @@ def test_unflushed_staged_state_flushes_on_copy_compare_and_persist() -> None:
     assert len(c1.entry[merged]["x"]) == 14
     assert c1.same_result(s1)
     assert loaded.same_result(s2)
+
+
+def test_granular_deps_avoid_unrelated_revisits() -> None:
+    """Field, variable, class-attr and per-class hierarchy keys do not wake unrelated readers."""
+    from visualize import Tables, record
+
+    src = """
+def f1(): pass
+def f2(): pass
+
+class A:
+    def m(self): return f1
+
+class B:
+    pass
+
+class Holder:
+    def __init__(self):
+        self.a = f1
+        self.b = f2
+
+h = Holder()
+G_A = f1
+G_B = f2
+DynBase = None
+
+class Unrelated(DynBase):
+    pass
+
+def read_inst_b():
+    return h.b()
+
+def read_cls_b():
+    return A.m
+
+def read_global_b():
+    return G_B()
+
+def read_mro_a():
+    return A().m()()
+
+read_inst_b()
+read_cls_b()
+read_global_b()
+read_mro_a()
+
+def mutate():
+    global G_A, DynBase
+    h.a = f2
+    A.other = f2
+    G_A = f2
+    DynBase = B
+
+mutate()
+"""
+    prog = build_program(src, "granular.py")
+    tables = Tables()
+    tr = record(prog, "worklist", tables)
+    assert not step(prog, tr.state.copy()).changed
+    assert tr.state.same_result(solve(prog))
+    visits_by_func: dict[str, int] = {}
+    for v in tr.visits:
+        fn = tables.nodes[v.node].func.name
+        visits_by_func[fn] = visits_by_func.get(fn, 0) + 1
+    for fn in ("read_inst_b", "read_cls_b", "read_global_b", "read_mro_a"):
+        assert visits_by_func[fn] == 1, f"{fn} was spuriously revisited: {visits_by_func}"
+
+
+def test_granular_deps_sound_on_wildcards_and_dynamic_container_bases() -> None:
+    """Wildcard attr inspection, object.__setattr__ and late container bases stay sound."""
+    src = """
+def f1(): pass
+def f2(): pass
+def f3(): pass
+
+class AlreadyList(list):
+    pass
+
+class Mid:
+    pass
+
+class Sub(Mid):
+    pass
+
+Base = None
+class LateBase(Base):
+    pass
+
+class Target:
+    pass
+
+t = Target()
+sub = Sub()
+
+def read_all(obj):
+    match obj:
+        case Target():
+            pass
+    object.__setattr__(obj, "x", f2)
+
+def use_sub(xs):
+    for x in xs:
+        x()
+
+read_all(t)
+use_sub(sub)
+
+def dead():
+    global Base
+    Base = list
+    Target.p = property(f1, f3)
+    t.late = f1
+    sub.append(f2)
+"""
+    prog = build_program(src, "wildcard.py")
+    for flow in (True, False):
+        wl = solve(prog, include_unreachable=True, flow_sensitive=flow, solver="worklist")
+        rd = solve(prog, include_unreachable=True, flow_sensitive=flow, solver="rounds")
+        assert not step(prog, wl.copy()).changed
+        assert {(e.caller.func.name, e.callee.func.name) for e in wl.edges} == {
+            (e.caller.func.name, e.callee.func.name) for e in rd.edges
+        }
+
+
+def test_targeted_deref_cache_eviction() -> None:
+    """Growing one box or class hierarchy evicts only the `_deref_cache` entries that read it."""
+    from callme.model import Alloc, Box, Builtin, Instance
+
+    prog = build_program("class A: pass\nclass B: pass\nclass L(list): pass\n", "deref.py")
+    by_name = {cid.name: cid for cid in prog.classes}
+    st = State(program=prog.fingerprint)
+    b1 = Box("list", Alloc(prog.module, 1, 0))
+    b2 = Box("list", Alloc(prog.module, 2, 0))
+    v1, v2 = frozenset([b1]), frozenset([b2])
+    tok1, tok2 = frozenset([Builtin("<t1>")]), frozenset([Builtin("<t2>")])
+
+    assert st.deref(v1) == v1
+    assert st.deref(v2) == v2
+    assert v1 in st._deref_cache and v2 in st._deref_cache
+
+    st.add_heap(b1, tok1)
+    assert v1 not in st._deref_cache
+    assert v2 in st._deref_cache  # unrelated box stays cached
+    assert st.deref(v1) == (v1 | tok1)
+
+    # Instance deref cached while builtin_bases is empty is evicted when builtin_bases becomes non-empty
+    ia = frozenset([Instance(by_name["A"], Alloc(prog.module, 3, 0))])
+    ib = frozenset([Instance(by_name["B"], Alloc(prog.module, 4, 0))])
+    assert st.deref(ia) == ia
+    assert st.deref(ib) == ib
+    st.add_builtin_bases(by_name["L"], ["list"])
+    assert ia not in st._deref_cache and ib not in st._deref_cache
+    assert v2 in st._deref_cache  # box-only entry unaffected
+
+    # Now with builtin_bases non-empty, add_bases(A, ...) evicts ia but keeps ib
+    assert st.deref(ia) == ia
+    assert st.deref(ib) == ib
+    st.add_bases(by_name["A"], [(by_name["L"],)])
+    assert ia not in st._deref_cache
+    assert ib in st._deref_cache
+    st.add_heap(Box("list", Alloc(prog.module, 3, 0)), tok2)
+    assert tok2 <= st.deref(ia)
+
+
+def test_wto_priority_converges_nested_scc_and_chain() -> None:
+    """Nested mutual recursion feeding an outer call chain converges cleanly under WTO priority."""
+    lines = ["def f0(): pass", "def f1(): pass", "def f2(): pass",
+             "x = f0", "y = None",
+             "def s0(k):",
+             "    global y",
+             "    y = x",
+             "    return s1(k) if k else y",
+             "def s1(k):",
+             "    r = s0(0)",
+             "    return f1 if k else (r or f2)"]
+    for i in range(15):
+        if i == 0:
+            lines.append("def ch0(): return s0(1)")
+        else:
+            lines.append(f"def ch{i}(): return ch{i - 1}()")
+    lines += ["res = ch14()", "res()"]
+    prog = build_program("\n".join(lines) + "\n", "wto.py")
+    wl = solve(prog, max_contexts=1, solver="worklist")
+    rd = solve(prog, max_contexts=1, solver="rounds")
+    assert not step(prog, wl.copy()).changed
+    assert {(e.caller.func.name, e.callee.func.name) for e in wl.edges} == {
+        (e.caller.func.name, e.callee.func.name) for e in rd.edges
+    }
+    callees = {e.callee.func.name for e in wl.edges}
+    assert {"f0", "f1", "f2"} <= callees

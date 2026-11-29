@@ -61,8 +61,7 @@ def _check_run(run: dict[str, Any]) -> None:
     assert phases and phases[0]["start"] == 0
     assert [p["start"] for p in phases] == sorted(p["start"] for p in phases)
     known = len(run["roots"])
-    queue: list[int] = []
-    head = 0
+    pending: set[int] = set()
     ends = [p["start"] for p in phases[1:]] + [len(visits)]
     if run["name"] == "worklist":
         assert all(p["run"] == 1 and p["kind"] in FROM_QUEUE for p in phases)
@@ -74,16 +73,20 @@ def _check_run(run: dict[str, Any]) -> None:
             assert v[1] == k
             assert v[7] <= (visits[i - 1][7] + 1 if i else 0), "a nested visit follows its parent"
             if i == p["start"]:
-                queue += p["queued"]
+                for x in p["queued"]:
+                    assert x not in pending, f"phase {k} queued node {x} twice"
+                    pending.add(x)
             if v[7]:
                 assert not v[6], "a nested visit queues nothing itself"
             elif p["kind"] in FROM_QUEUE:
-                assert queue[head] == v[0], f"visit {i} is not the front of the replayed queue"
-                head += 1
-            queue += v[6]
+                assert v[0] in pending, f"visit {i} popped node {v[0]} that was not queued"
+                pending.remove(v[0])
+            for x in v[6]:
+                assert x not in pending, f"visit {i} queued node {x} twice"
+                pending.add(x)
             known += len(v[4])
             assert bool(v[2]) == bool(v[3] or v[5]), "a visit changed something iff something grew"
-    assert head == len(queue), "the replayed queue was not drained"
+    assert not pending, "the replayed worklist was not drained"
     assert known == run["final"]["nodes"]
 
 

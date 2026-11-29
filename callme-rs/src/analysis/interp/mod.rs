@@ -246,7 +246,7 @@ impl HostState for State {
     }
 
     fn has_own_class_attr(&mut self, cls: ClassId, name: Name) -> bool {
-        self.read(DepKey::Class(cls));
+        self.read(DepKey::ClassAttr(cls, name));
         self.class_attrs.get(cls).is_some_and(|e| e.contains_key(&name))
     }
 

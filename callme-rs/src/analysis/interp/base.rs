@@ -175,6 +175,7 @@ impl<'a> Interp<'a> {
         }
         if !self.dirty_env.is_empty() {
             let mut grew = false;
+            let func = self.state.values.node_func(self.node);
             for k in self.dirty_env.drain() {
                 let v = if self.flow {
                     self.summary.get(&mut self.state.values, k)
@@ -183,12 +184,12 @@ impl<'a> Interp<'a> {
                 };
                 if v != EMPTY && self.state.join_env_key(self.node, k, v) {
                     grew = true;
+                    self.state.grew(DepKey::EnvVar(self.node, k));
+                    self.state.grew(DepKey::FuncEnv(func, k));
                 }
             }
-            if grew {
-                let func = self.state.values.node_func(self.node);
+            if grew && !self.flow {
                 self.state.grew(DepKey::Env(self.node));
-                self.state.grew(DepKey::FuncEnv(func));
             }
         }
         crate::analysis::solver::visit_at(self.prog, self.state, node, depth);

@@ -96,8 +96,8 @@ the fixpoint.
 | `interp/` | `Interp`, `analyze`, and the layers below |
 | `pipeline.py` | generic multi-pass fixpoint driver: `Pass`, `PassState`, `Facts`, `run_passes` |
 | `solver.py` | the call graph pass: `init_state`, `visit` (one node, and its fresh callees nested, up to `MAX_NEST` deep), `step` (one round), `confirm_decorators`, `CallGraphPass`, `solve`, `DEFAULT_MAX_CONTEXTS` |
-| `worklist.py` | `solve_worklist`: the same fixpoint, re-analysing only the nodes whose inputs changed (`solver="worklist"`) |
-| `deps.py` | the worklist's dependency keys `DepKey` and its bookkeeping `Deps` |
+| `worklist.py` | `solve_worklist`: two-wave postorder / WTO priority fixpoint, re-analysing only the nodes whose inputs changed (`solver="worklist"`) |
+| `deps.py` | the worklist's granular dependency keys `DepKey` and per-kind deduped `Deps` |
 
 **`output/`**: results.
 

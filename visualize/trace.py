@@ -5,10 +5,11 @@ solver while it works. During the call it wraps `solver.visit`, `solver.step`,
 `worklist.solve_worklist` and `State.grew`, and afterwards it puts them back. The solvers are
 not re-implemented here, so a trace shows exactly what `solve` does.
 
-The worklist's queue is a local variable of `solve_worklist`. At each visit the tracer reads
-it from the solver's frame and works out which nodes the previous visit queued. It checks that
-the queue only lost its front node in between, and raises `TraceError` otherwise. So a change
-to `worklist.py` that the tracer does not understand fails loudly instead of drawing nonsense.
+The worklist's pending set (`queued`) is a local variable of `solve_worklist`. At each visit
+the tracer reads it from the solver's frame and works out which nodes the previous visit
+queued. It checks that no pending node disappeared except the popped node, and raises
+`TraceError` otherwise. So a change to `worklist.py` that the tracer does not understand fails
+loudly instead of drawing nonsense.
 
 `visit` analyses a fresh callee at once, nested in the visit that found it. A nested visit is
 recorded as a visit of its own, right after the one it is nested in, with its depth; each
@@ -18,7 +19,6 @@ from __future__ import annotations
 
 import inspect
 import time
-from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -177,9 +177,9 @@ class _Recorder:
         self.known = 0  # len(state.order) after the last visit
         self.decos = 0  # len(state.unknown_decos) when last looked
         self.frame: FrameType | None = None  # frame of the running solve_worklist
-        self.queue: deque[Node] | None = None  # its queue
-        self.rest: list[Node] = []  # the queue right after the last pop
-        self.sink: list[int] = []  # where the nodes appended to the queue next are recorded
+        self.queued: dict[Node, None] | None = None  # its pending set
+        self.rest: set[Node] = set()  # the pending nodes right after the last pop
+        self.sink: list[int] = []  # where the nodes added to the worklist next are recorded
 
     def _phase(self, kind: PhaseKind) -> Phase:
         """Start a phase of `kind` at the next visit and return it."""
@@ -255,19 +255,25 @@ class _Recorder:
         return grew
 
     def _popped(self, state: State, node: Node, caller: FrameType) -> None:
-        """Account for the queue as `solve_worklist` pops `node` from it.
+        """Account for the worklist as `solve_worklist` pops `node` from it.
 
-        Whatever was appended since the last pop goes to `self.sink`, or, when the queue ran
+        Whatever was added since the last pop goes to `self.sink`, or, when the worklist ran
         empty in between, to a new "decorators" phase.
         """
         if caller is not self.frame:
             self.frame = caller
-            self.queue = cast(deque[Node], caller.f_locals["queue"])
-        assert self.queue is not None
-        full = [node, *self.queue]
-        if full[:len(self.rest)] != self.rest:
-            raise TraceError("the worklist queue changed other than by popping its front")
-        added = full[len(self.rest):]
+            self.queued = cast(dict[Node, None], caller.f_locals["queued"])
+        assert self.queued is not None
+        full = set(self.queued)
+        full.add(node)
+        if not self.rest.issubset(full):
+            raise TraceError("the worklist changed other than by popping a queued node")
+        added: list[Node] = []
+        if node not in self.rest:
+            added.append(node)
+        for n in self.queued:
+            if n not in self.rest:
+                added.append(n)
         decos = len(state.unknown_decos) - self.decos
         if decos:
             if self.rest:
@@ -276,7 +282,7 @@ class _Recorder:
             p.decos, self.sink = decos, p.queued
         self.decos = len(state.unknown_decos)
         self.sink.extend(self.t.node(n) for n in added)
-        self.rest = full[1:]
+        self.rest = set(self.queued)
 
     def round(self, prog: Program, state: State) -> State:
         """`solver.step` as the round solver's pipeline step: one "round" phase."""
@@ -290,11 +296,11 @@ class _Recorder:
         """`worklist.solve_worklist`: one "queue" phase, plus any "decorators" phases that follow."""
         self._begin(state)
         self.sink = self._phase("queue").queued
-        self.frame, self.queue, self.rest = None, None, []
+        self.frame, self.queued, self.rest = None, None, set()
         try:
             return _SOLVE_WORKLIST(prog, state)
         finally:
-            self.frame = self.queue = None
+            self.frame = self.queued = None
 
 
 @contextmanager
@@ -391,15 +397,18 @@ def _key_row(key: DepKey, t: Tables, labels: list[str], style: str) -> list[str 
     labels  the unique labels of `t.nodes`
     style   id style of the label
     """
-    kind, target = key
+    kind = key[0]
+    target = key[1]
+    suffix = f".{key[2]}" if len(key) == 3 else ""
     if isinstance(target, Node):
         ix = t.node(target)
-        return [kind, labels[ix] if ix < len(labels) else node_label(target, style), ix]
+        base = labels[ix] if ix < len(labels) else node_label(target, style)
+        return [kind, f"{base}{suffix}", ix]
     if target is None:
         return [kind, "", -1]
     if isinstance(target, (Instance, Box, Closure)):
-        return [kind, token_label(target, style), -1]
-    return [kind, target.render(style), -1]
+        return [kind, f"{token_label(target, style)}{suffix}", -1]
+    return [kind, f"{target.render(style)}{suffix}", -1]
 
 
 def _func_edges(s: State) -> set[tuple[Any, Any]]:

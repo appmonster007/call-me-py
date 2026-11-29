@@ -157,7 +157,9 @@ class NameLayer(BaseLayer, ABC):
             val = self.env.get(name, EMPTY)
         else:
             mod_node = Node(self.prog.module_body(self.info.id), Ctx())
-            self.state.read(("env", mod_node))
+            d = self.state.deps
+            if d is not None:
+                d.read_env_var(mod_node, name)
             val = self.state.env_val(mod_node, name)
         if val:
             return val
@@ -262,17 +264,23 @@ class NameLayer(BaseLayer, ABC):
             key = child.comp_keys.get(name) if child.comp_keys else None
             if key is not None:  # a variable of a comprehension that `child` is defined in
                 if parent_node is not None:
-                    self.state.read(("env", parent_node))
+                    d = self.state.deps
+                    if d is not None:
+                        d.read_env_var(parent_node, key)
                     return self.state.env_val(parent_node, key)
                 return self.state.union_env(f, key)
             if name in pinfo.locals:
                 if parent_node is not None:
-                    self.state.read(("env", parent_node))
+                    d = self.state.deps
+                    if d is not None:
+                        d.read_env_var(parent_node, name)
                     return self.state.env_val(parent_node, name)
                 return self.state.union_env(f, name)
             if pinfo.kind == "module":
                 if parent_node is not None:
-                    self.state.read(("env", parent_node))
+                    d = self.state.deps
+                    if d is not None:
+                        d.read_env_var(parent_node, name)
                     val = self.state.env_val(parent_node, name)
                 else:
                     val = self.state.union_env(f, name)
@@ -405,7 +413,9 @@ class NameLayer(BaseLayer, ABC):
         """
         st = self.state
         if not st.builtin_bases:
-            st.read(("hierarchy", None))
+            d = st.deps
+            if d is not None and any(isinstance(t, (Instance, Super)) for t in recv):
+                d.read_builtin_bases()
             return EMPTY
         out: list[Box] = []
         for t in recv:

@@ -86,9 +86,7 @@ def visit(prog: Program, state: State, node: Node, depth: int = 0) -> bool:
     """
     state.fresh.discard(node)
     deps = state.deps
-    outer = None
-    if deps is not None:
-        outer, deps.current = deps.current, node
+    outer = deps.set_current(node) if deps is not None else None
 
     def nest(callee: Node) -> None:
         """Visit fresh `callee` nested in this visit."""
@@ -96,11 +94,10 @@ def visit(prog: Program, state: State, node: Node, depth: int = 0) -> bool:
 
     env, ret, calls = analyze(node, state, prog, nest=nest if depth < MAX_NEST else None)
     if deps is not None:
-        deps.current = outer
+        deps.mark_post(node)
+        deps.set_current(outer)
     changed = False
     if state.join_env(node, env):
-        state.grew(("env", node))
-        state.grew(("func_env", node.func))
         changed = True
     if state.join_ret(node, ret):
         state.grew(("ret", node))

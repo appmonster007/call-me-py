@@ -47,11 +47,12 @@ usual, and for the duration of the call it wraps `solver.visit`, `solver.step`,
 `worklist.solve_worklist` and `State.grew`, putting them back afterwards.
 So the trace is exactly what `solve` does, and the state it returns is the normal result.
 
-The worklist's queue is a local variable of `solve_worklist`. At each visit the tracer reads
-it from that function's frame. From the change since the previous visit it works out which
-nodes that visit queued, and it checks that the queue only lost its front node in between.
-If `worklist.py` changes in a way the tracer does not understand, `TraceError` is raised.
-`tests/test_visualize.py` replays the recorded queue against the real one for every example.
+The worklist's pending set (`queued`) is a local variable of `solve_worklist`. At each visit
+the tracer reads it from that function's frame. From the change since the previous visit it
+works out which nodes that visit queued, and it checks that no queued node left the worklist
+without being popped. If `worklist.py` changes in a way the tracer does not understand,
+`TraceError` is raised. `tests/test_visualize.py` replays the recorded worklist against the
+real one for every example.
 
 ## Tracing the Rust port
 

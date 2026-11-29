@@ -71,7 +71,10 @@ make(double)(2)
    argument, because `make` had not run yet. That context would stay for good, State only
    grows, and so would every context it made in turn. At most `solver.MAX_NEST` (16) visits
    are nested inside one another; deeper fresh callees wait for their turn in the round. On
-   project-3 this cuts the contexts from 262 150 to 31 459, with the same function-level graph.
+   the original project-3 this cut the contexts from 262 150 to 31 459, with the same
+   function-level graph. project-3 has since been rewritten to mix adapter forms (see
+   `examples/project-3/beacon/adapters/__init__.py`); on that version (`PYTHONHASHSEED=0`) the
+   analysis takes 9 638 functions, 10 074 contexts and 21 950 edges, in about 67 s.
 5. **Stopping.** Solving ends after a round in which nothing changed (`State.changed`). When a
    round makes no other changes, any decorator expression that still evaluated to `EMPTY` is
    confirmed unresolved in `State.unknown_decos`, so a final wave treats it as the identity
