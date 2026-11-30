@@ -1,10 +1,11 @@
-"""Layer 9 of the interpreter, `PatternLayer`: `match` patterns."""
+"""Layer 10 of the interpreter, `PatternLayer`: `match` patterns."""
 from __future__ import annotations
 
 import ast
 from typing import Final
 
-from ...model import EMPTY, Box, Builtin, ClassId, ClassObj, Instance, Site, Token, ValAcc, Vals, join_vals
+from ...model import (EMPTY, Box, Builtin, ClassId, ClassObj, Instance, Site, Token, ValAcc, Vals,
+                      join_vals)
 from ...stubs import dataclass_match_args
 from .definitions import DefLayer
 
@@ -20,7 +21,7 @@ def _join(binds: dict[str, Vals], name: str, vals: Vals) -> None:
 
 
 class PatternLayer(DefLayer):
-    """Layer 9: `match` patterns. What each part of a pattern is matched against, and what
+    """Layer 10: `match` patterns. What each part of a pattern is matched against, and what
     its captures bind.
     """
 

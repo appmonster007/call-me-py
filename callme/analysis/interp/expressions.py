@@ -1,4 +1,4 @@
-"""Layer 5 of the interpreter, `ExprLayer`: expressions."""
+"""Layer 6 of the interpreter, `ExprLayer`: expressions."""
 from __future__ import annotations
 
 import ast
@@ -13,7 +13,7 @@ from .attributes import AttributeLayer
 
 
 class ExprLayer(AttributeLayer):
-    """Layer 5: expressions. `eval` dispatches to `e_<Expr>`; names, lambdas,
+    """Layer 6: expressions. `eval` dispatches to `e_<Expr>`; names, lambdas,
     calls, literals and containers, conditional and boolean expressions, `await`, `yield` and
     comprehensions.
     """
@@ -346,7 +346,7 @@ class ExprLayer(AttributeLayer):
                 self.env.pop(key, None)
 
     def _run_comp(self, e: CompNode, body: Callable[[], Vals]) -> Vals:
-        """Run comprehension `e`'s generators and `body`, iterating to a local fixpoint in flow mode.
+        """Run comprehension `e`'s generators and `body`, to a local fixpoint in flow mode.
 
         The outermost iterable runs once before the loop, in the enclosing scope; then the
         comprehension's variables are bound under their keys (`FuncInfo.comps`), and target

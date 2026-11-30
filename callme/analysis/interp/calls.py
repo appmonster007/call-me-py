@@ -1,9 +1,8 @@
-"""Layer 3 of the interpreter, `CallLayer`: calls."""
+"""Layer 3 of the interpreter, `CallLayer`: binding arguments, instances and wrapper tokens."""
 from __future__ import annotations
 
 from abc import ABC
 from collections.abc import Mapping, Sequence
-from typing import override
 
 from ...model import (
     EMPTY,
@@ -12,25 +11,18 @@ from ...model import (
     Box,
     Builtin,
     ClassId,
-    ClassMethod,
     ClassObj,
     Closure,
-    FuncId,
     Instance,
-    Module,
     Node,
     ParamState,
-    Property,
     Site,
     StaticMethod,
-    Super,
     Token,
     Vals,
 )
+from ...frontend import Sig
 from ...stubs import STUBS, Args, union
-from ..dispatch import DispatchCache, DispatchEntry
-from ..staging import LocalEnv
-from ..state import Writes
 from .modules import ModuleLayer
 
 
@@ -42,8 +34,9 @@ def _needs_cycle_guard(tok: Token) -> bool:
 
 
 class CallLayer(ModuleLayer, ABC):
-    """Layer 3: calls. Binding arguments to parameters (with default values),
-    creating instances, and `apply`, which calls every callable a value may be.
+    """Layer 3: calls. Binding arguments to parameters (with default values), creating
+    instances, and calling the tokens that wrap a function (`_dispatch_wrapper`). `apply`
+    itself, which calls every callable a value may be, is layer 4 (`ApplyLayer`).
     """
 
     # fields of BaseLayer that this layer assigns
@@ -65,106 +58,28 @@ class CallLayer(ModuleLayer, ABC):
             if sig.req_kwonly:
                 return None
             n_pos = len(pos)
-            sig_pos = sig.pos
-            n_sig = len(sig_pos)
+            n_sig = len(sig.pos)
             if n_pos < sig.min_pos or (n_pos > n_sig and sig.vararg is None):
                 return None
             if n_pos >= n_sig and not sig.has_kw_defaults:
-                if n_pos == n_sig:
-                    if n_pos == 0:
-                        return ()
-                    if n_pos == 1:
-                        v0 = pos[0]
-                        return ((sig_pos[0], v0),) if v0 else ()
-                    if n_pos == 2:
-                        i0, i1 = sig.pos_order
-                        v0, v1 = pos[i0], pos[i1]
-                        if v0 and v1:
-                            return ((sig_pos[i0], v0), (sig_pos[i1], v1))
-                        if v0:
-                            return ((sig_pos[i0], v0),)
-                        if v1:
-                            return ((sig_pos[i1], v1),)
-                        return ()
-                    out_pos: list[tuple[str, Vals]] = []
-                    for i in sig.pos_order:
-                        v = pos[i]
-                        if v:
-                            out_pos.append((sig_pos[i], v))
-                    return tuple(out_pos)
-                va = sig.vararg
-                assert va is not None
-                var_val = pos[n_sig] if n_pos == n_sig + 1 else union(pos[n_sig:])
-                out_var: list[tuple[str, Vals]] = []
-                if var_val:
-                    for i in sig.pos_var_order:
-                        if i < 0:
-                            out_var.append((va, var_val))
-                        else:
-                            v = pos[i]
-                            if v:
-                                out_var.append((sig_pos[i], v))
-                else:
-                    for i in sig.pos_order:
-                        v = pos[i]
-                        if v:
-                            out_var.append((sig_pos[i], v))
-                return tuple(out_var)
-        vals: dict[str, Vals] = {}
-        multi: dict[str, set[Token]] | None = None
+                return _bind_positional(sig, pos)
+        acc = _ParamVals()
         assigned: set[str] = set()
-
-        def put(n: str, v: Vals) -> None:
-            """Join `v` into the value bound to parameter `n`."""
-            nonlocal multi
-            if not v:
-                return
-            if multi is not None and n in multi:
-                multi[n].update(v)
-                return
-            old = vals.get(n)
-            if old is None:
-                vals[n] = v
-            elif v is not old:
-                if len(old) >= 8:
-                    if multi is None:
-                        multi = {}
-                    s = set(old)
-                    s.update(v)
-                    multi[n] = s
-                else:
-                    vals[n] = old | v
-
         for i, v in enumerate(pos):
             if i < len(sig.pos):
-                put(sig.pos[i], v)
+                acc.put(sig.pos[i], v)
                 assigned.add(sig.pos[i])
             elif sig.vararg:
-                put(sig.vararg, v)
+                acc.put(sig.vararg, v)
             else:
                 return None  # too many positional arguments
         if star is not None:
             for n in sig.pos[len(pos):]:
-                put(n, star)
+                acc.put(n, star)
             if sig.vararg:
-                put(sig.vararg, star)
-        if kws or kwstar is not None:
-            names = sig.kw_names
-            for k, v in kws.items():
-                if k in names:
-                    if k in assigned:
-                        return None
-                    put(k, v)
-                    assigned.add(k)
-                elif sig.kwarg:
-                    put(sig.kwarg, v)
-                else:
-                    return None
-            if kwstar is not None:
-                for n in names - assigned:
-                    put(n, kwstar)
-                if sig.kwarg:
-                    put(sig.kwarg, kwstar)
+                acc.put(sig.vararg, star)
+        if (kws or kwstar is not None) and not _bind_keywords(sig, kws, kwstar, acc, assigned):
+            return None
         missing_posonly = bool(sig.posonly) and any(
             n not in assigned for n in sig.pos[:sig.posonly] if n in sig.required)
         if (missing_posonly and star is None) or (
@@ -178,11 +93,8 @@ class CallLayer(ModuleLayer, ABC):
                 d.read_defaults(tok)
             for n, v in self.state.defaults_of(tok).items():
                 if n not in assigned:
-                    put(n, v)
-        if multi is not None:
-            for n, s in multi.items():
-                vals[n] = frozenset(s)
-        return tuple(sorted(vals.items(), key=lambda p: p[0]))
+                    acc.put(n, v)
+        return acc.state()
 
     def instantiate(self, tok: ClassObj, pos: Sequence[Vals], star: Vals | None,
                     kws: Mapping[str, Vals], kwstar: Vals | None, site: Site) -> Vals:
@@ -270,11 +182,7 @@ class CallLayer(ModuleLayer, ABC):
                 fn = STUBS.get(tok.name)
                 if fn is None:
                     return EMPTY
-                d = self.state.deref  # stubs read their arguments as elements
-                args = Args([d(v) for v in (*tok.bound, *pos)],
-                            None if star is None else d(star),
-                            {k: d(v) for k, v in {**dict(tok.bound_kw), **kws}.items()},
-                            None if kwstar is None else d(kwstar))
+                args = self._stub_args(tok, pos, star, kws, kwstar)
                 self._weak_depth += 1
                 try:
                     return fn(self, args, site)
@@ -284,16 +192,9 @@ class CallLayer(ModuleLayer, ABC):
                 return self.apply(self.unwrap_widen(tok.func), [frozenset([tok.receiver]), *pos],
                                   star, kws, kwstar, site, need_value=need_value)
             if isinstance(tok, ClassObj):
-                metas = self.state.get_metaclasses(tok.cls)
-                meta_calls: set[Token] = set()
-                for m in metas:
-                    for fn in self.state.lookup_class_attr(m, "__call__"):
-                        if isinstance(fn, Closure):
-                            meta_calls.add(BoundMethod(fn, tok))
-                        else:
-                            meta_calls.update(self.bind_one(fn, m, tok))
+                meta_calls = self._meta_calls(tok)
                 if meta_calls:
-                    return self.apply(frozenset(meta_calls), pos, star, kws, kwstar, site,
+                    return self.apply(meta_calls, pos, star, kws, kwstar, site,
                                       need_value=need_value)
                 return self.instantiate(tok, pos, star, kws, kwstar, site)
             if isinstance(tok, StaticMethod):
@@ -302,7 +203,8 @@ class CallLayer(ModuleLayer, ABC):
             if isinstance(tok, Instance):
                 call_fn = self.state.lookup_class_attr(tok.cls, "__call__")
                 if call_fn:
-                    bound_call = self.bind_all(frozenset(t for t in call_fn if t != tok), tok.cls, tok)
+                    others = frozenset(t for t in call_fn if t != tok)
+                    bound_call = self.bind_all(others, tok.cls, tok)
                     return self.apply(bound_call, pos, star, kws, kwstar, site,
                                       need_value=need_value)
             return EMPTY
@@ -314,552 +216,177 @@ class CallLayer(ModuleLayer, ABC):
             elif entered_widened and not self._active_apply:
                 self._widened_apply.clear()
 
-    def _dispatch_closure_cached(self, dc: DispatchCache, entry: DispatchEntry, tok: Closure,
-                                 pos: Sequence[Vals], star: Vals | None, kws: Mapping[str, Vals],
-                                 kwstar: Vals | None, site: Site, *, need_value: bool,
-                                 record_kill: bool, snap_def: int) -> Vals:
-        """Dispatch one `Closure` token into `entry`, subscribing `entry` to its ret/writes."""
-        self._bind_read_defaults = False
-        params = self.bind_args(tok, pos, star, kws, kwstar)
-        if self._bind_read_defaults and not entry.uses_defaults:
-            entry.uses_defaults = True
-            entry.defaults_ver = snap_def
-        if params is None:
-            return EMPTY
-        target = self.state.resolve(tok.func, params, tok.parent)
-        self.visit_fresh(target)
-        if target in self.state.fresh:
-            fp = entry.fresh_pending
-            if fp is None:
-                entry.fresh_pending = [target]
-            else:
-                fp.append(target)
-        self.calls.append((site, target))
-        if not self.flow:
-            dc.add_pending(self.node, entry, target)
-        d = self.state.deps
-        if self.flow:
-            if d is not None:
-                d.read_writes(target)
-            dc.sub_writes(target, entry)
-            tw = self.state.writes_of(target)
-            if tw:
-                entry.add_writes(tw)
-            if record_kill:
-                tk = self._must_kills(tok)
-                entry.kills = tk if entry.kills is None else (entry.kills & tk)
-        if not need_value:
-            return EMPTY
-        if d is not None:
-            d.read_ret(target)
-        dc.sub_ret(target, entry)
-        return self.state.ret_of(target)
+    def _stub_args(self, tok: Builtin, pos: Sequence[Vals], star: Vals | None,
+                   kws: Mapping[str, Vals], kwstar: Vals | None) -> Args:
+        """Return the arguments of a call of builtin `tok` as its stub reads them: its bound
+        arguments first, then the call's, each dereferenced to its elements."""
+        d = self.state.deref
+        return Args([d(v) for v in (*tok.bound, *pos)],
+                    None if star is None else d(star),
+                    {k: d(v) for k, v in {**dict(tok.bound_kw), **kws}.items()},
+                    None if kwstar is None else d(kwstar))
 
-    def _apply_entry_writes(self, entry: DispatchEntry, can_kill: bool) -> None:
-        """Apply accumulated side-effect writes and strong kills of `entry` to `self.env`."""
-        kills = entry.kills if (can_kill and entry.all_closures and entry.kills) else frozenset()
-        if entry.writes is not None:
-            self._apply_writes(entry.finished_writes(), kills)
-        elif kills:
-            self._apply_writes({}, kills)
+    def _meta_calls(self, tok: ClassObj) -> Vals:
+        """Return the `__call__` methods of the metaclasses of class `tok`, bound to it.
 
-    def _apply_cached(self, dc: DispatchCache, callee: Vals, pos: Sequence[Vals],
-                      star: Vals | None, kws: Mapping[str, Vals], kwstar: Vals | None,
-                      site: Site, *, exact: bool, need_value: bool) -> Vals:
-        """Execute `apply` semi-naively using `dc`, dispatching only new/dynamic/dirty targets."""
-        can_kill = exact and self.flow and self._weak_depth == 0 and not self.node.ctx.merged
-        sites = self._dispatch_sites
-        if sites is None:
-            sites = self._dispatch_sites = dc.for_node(self.node)
-        entry = sites.get(site)
-        hit = False
-        delta: Vals | tuple[Token, ...] = ()
-        if entry is not None and entry.matches(pos, star, kws, kwstar, need_value, can_kill,
-                                               dc.defaults_ver):
-            last = entry.last_callee
-            if callee is last or callee == last:
-                hit = True
-            elif len(last) < len(callee) and last <= callee:
-                hit = True
-                delta = callee - last
-                entry.last_callee = callee
-        if (hit and not delta and not entry.dynamic and not entry.dirty_ret
-                and not entry.dirty_writes and not entry.fresh_pending):
-            assert entry is not None
-            if not self.flow and entry.pending_targets:
-                calls = self.calls
-                for t in entry.pending_targets:
-                    calls.append((site, t))
-            if entry.writes is not None or (can_kill and entry.all_closures and entry.kills):
-                self._apply_entry_writes(entry, can_kill)
-            return entry.ret if need_value else EMPTY
-        snap_def = dc.defaults_ver
-        if hit:
-            assert entry is not None
-            if not self.flow and entry.pending_targets:
-                calls = self.calls
-                for t in entry.pending_targets:
-                    calls.append((site, t))
-            if entry.fresh_pending and self.nest is not None:
-                fp = entry.fresh_pending
-                entry.fresh_pending = None
-                still: list[Node] = []
-                for t in fp:
-                    self.visit_fresh(t)
-                    if t in self.state.fresh:
-                        still.append(t)
-                if still:
-                    entry.fresh_pending = still
-            if self.flow and entry.dirty_writes:
-                dw = entry.dirty_writes
-                entry.dirty_writes = None
-                for t in dw:
-                    tw = self.state.writes_of(t)
-                    if tw:
-                        entry.add_writes(tw)
-            prev_dyn_len = len(entry.dynamic)
-        else:
-            if entry is not None:
-                entry.alive = False
-            entry = DispatchEntry(pos, star, kws, kwstar, need_value, can_kill, callee, snap_def)
-            delta = callee
-            prev_dyn_len = 0
-        if delta and entry.all_closures:
-            for t in delta:
-                if type(t) is not Closure:
-                    entry.all_closures = False
-                    entry.kills = None
-                    break
-        record_kill = can_kill and entry.all_closures
-        guard_poly = not entry.all_closures and len(callee) > 1
-        out: Vals = entry.ret if (hit and need_value) else EMPTY
-        out_last: Vals = out
-        out_acc: set[Token] | None = None
-        if hit and need_value and entry.dirty_ret:
-            dr = entry.dirty_ret
-            entry.dirty_ret = None
-            for t in dr:
-                r = self.state.ret_of(t)
-                if r and r is not out_last:
-                    out_last = r
-                    if out_acc is not None:
-                        out_acc.update(r)
-                    elif not out:
-                        out = r
-                    elif r is not out and not (len(r) <= len(out) and r <= out):
-                        out_acc = set(out)
-                        out_acc.update(r)
-        dyn_out: Vals = EMPTY
-        dyn_acc: set[Token] | None = None
-        if guard_poly:
-            self._weak_depth += 1
-        try:
-            if prev_dyn_len:
-                dyn_list = entry.dynamic
-                for i in range(prev_dyn_len):
-                    r = self._dispatch_wrapper(dyn_list[i], pos, star, kws, kwstar, site,
-                                               need_value=need_value)
-                    if need_value and r:
-                        if dyn_acc is not None:
-                            dyn_acc.update(r)
-                        elif not dyn_out:
-                            dyn_out = r
-                        elif r is not dyn_out:
-                            dyn_acc = set(dyn_out)
-                            dyn_acc.update(r)
-            if delta:
-                inst_call_cache: dict[ClassId, Vals | None] | None = None
-                for tok in delta:
-                    tt = type(tok)
-                    run_dyn = False
-                    if tt is Closure:
-                        assert isinstance(tok, Closure)
-                        r = self._dispatch_closure_cached(
-                            dc, entry, tok, pos, star, kws, kwstar, site,
-                            need_value=need_value, record_kill=record_kill, snap_def=snap_def)
-                    elif tt is BoundMethod:
-                        assert isinstance(tok, BoundMethod)
-                        fn = tok.func
-                        if type(fn) is Closure:
-                            assert isinstance(fn, Closure)
-                            r = self._dispatch_closure_cached(
-                                dc, entry, fn, [frozenset([tok.receiver]), *pos], star, kws,
-                                kwstar, site, need_value=need_value, record_kill=False,
-                                snap_def=snap_def)
-                        else:
-                            run_dyn = True
-                            r = EMPTY
-                    elif tt is Instance:
-                        assert isinstance(tok, Instance)
-                        if not entry.alive and inst_call_cache is not None:
-                            inst_call_cache.clear()
-                        cls = tok.cls
-                        call_fn: Vals | None
-                        if inst_call_cache is not None and cls in inst_call_cache:
-                            call_fn = inst_call_cache[cls]
-                        else:
-                            found = self.state.lookup_class_attr(cls, "__call__")
-                            if not found or all(type(f) is Closure for f in found):
-                                dc.sub_call(self.state.mro(cls), entry)
-                                call_fn = found
-                            else:
-                                call_fn = None
-                            if inst_call_cache is None:
-                                inst_call_cache = {cls: call_fn}
-                            else:
-                                inst_call_cache[cls] = call_fn
-                        if call_fn is None:
-                            run_dyn = True
-                            r = EMPTY
-                        elif not call_fn:
-                            continue
-                        else:
-                            inst_pos = [frozenset([tok]), *pos]
-                            for f in call_fn:
-                                assert isinstance(f, Closure)
-                                r = self._dispatch_closure_cached(
-                                    dc, entry, f, inst_pos, star, kws, kwstar, site,
-                                    need_value=need_value, record_kill=False, snap_def=snap_def)
-                                if need_value and r and r is not out_last:
-                                    out_last = r
-                                    if out_acc is not None:
-                                        out_acc.update(r)
-                                    elif not out:
-                                        out = r
-                                    elif r is not out and not (len(r) <= len(out) and r <= out):
-                                        out_acc = set(out)
-                                        out_acc.update(r)
-                            continue
-                    elif tt is ClassObj:
-                        assert isinstance(tok, ClassObj)
-                        cls = tok.cls
-                        if (self.state.get_metaclasses(cls)
-                                or self.state.lookup_class_attr(cls, "__new__")
-                                or (self.state.builtin_bases and self.state.container_kinds(cls))):
-                            run_dyn = True
-                            r = EMPTY
-                        else:
-                            init = self.state.lookup_class_attr(cls, "__init__")
-                            if init and not all(type(f) is Closure for f in init):
-                                run_dyn = True
-                                r = EMPTY
-                            else:
-                                dc.sub_init(self.state.mro(cls), entry)
-                                inst_val = frozenset([Instance(cls, Alloc.of(site))])
-                                if init:
-                                    init_pos = [inst_val, *pos]
-                                    for f in init:
-                                        assert isinstance(f, Closure)
-                                        self._dispatch_closure_cached(
-                                            dc, entry, f, init_pos, star, kws, kwstar, site,
-                                            need_value=False, record_kill=False, snap_def=snap_def)
-                                r = inst_val if need_value else EMPTY
-                    elif tt is StaticMethod:
-                        assert isinstance(tok, StaticMethod)
-                        fn = tok.func
-                        if type(fn) is Closure:
-                            assert isinstance(fn, Closure)
-                            r = self._dispatch_closure_cached(
-                                dc, entry, fn, pos, star, kws, kwstar, site,
-                                need_value=need_value, record_kill=False, snap_def=snap_def)
-                        else:
-                            run_dyn = True
-                            r = EMPTY
-                    elif tt is Builtin:
-                        run_dyn = True
-                        r = EMPTY
-                    else:
-                        continue
-                    if run_dyn:
-                        entry.dynamic.append(tok)
-                        r = self._dispatch_wrapper(tok, pos, star, kws, kwstar, site,
-                                                   need_value=need_value)
-                        if need_value and r:
-                            if dyn_acc is not None:
-                                dyn_acc.update(r)
-                            elif not dyn_out:
-                                dyn_out = r
-                            elif r is not dyn_out:
-                                dyn_acc = set(dyn_out)
-                                dyn_acc.update(r)
-                        continue
-                    if need_value and r and r is not out_last:
-                        out_last = r
-                        if out_acc is not None:
-                            out_acc.update(r)
-                        elif not out:
-                            out = r
-                        elif r is not out and not (len(r) <= len(out) and r <= out):
-                            out_acc = set(out)
-                            out_acc.update(r)
-        finally:
-            if guard_poly:
-                self._weak_depth -= 1
-        cached_ret = frozenset(out_acc) if out_acc is not None else out
-        if need_value:
-            entry.ret = cached_ret
-        if not hit:
-            if entry.alive and len(entry.dynamic) < len(callee):
-                sites[site] = entry
-            else:
-                entry.alive = False
-                sites.pop(site, None)
-        elif not entry.alive:
-            sites.pop(site, None)
-        if entry.writes is not None or (record_kill and entry.kills):
-            self._apply_entry_writes(entry, can_kill)
-        if not need_value:
-            return EMPTY
-        if dyn_acc is not None:
-            if cached_ret:
-                dyn_acc.update(cached_ret)
-            return frozenset(dyn_acc)
-        if dyn_out:
-            if not cached_ret:
-                return dyn_out
-            return cached_ret | dyn_out
-        return cached_ret
-
-    def _dispatch_closure_direct(self, tok: Closure, pos: Sequence[Vals], star: Vals | None,
-                                 kws: Mapping[str, Vals], kwstar: Vals | None, site: Site, *,
-                                 need_value: bool,
-                                 collected_writes: dict[FuncId, LocalEnv] | None
-                                 ) -> tuple[Vals, dict[FuncId, LocalEnv] | None]:
-        """Dispatch one `Closure` token without the `DispatchCache`, lazily collecting its writes."""
-        params = self.bind_args(tok, pos, star, kws, kwstar)
-        if params is None:
-            return EMPTY, collected_writes
-        target = self.state.resolve(tok.func, params, tok.parent)
-        self.visit_fresh(target)
-        self.calls.append((site, target))
-        d = self.state.deps
-        if self.flow:
-            if d is not None:
-                d.read_writes(target)
-            tw = self.state.writes_of(target)
-            if tw:
-                if collected_writes is None:
-                    collected_writes = {}
-                for owner, env in tw.items():
-                    dst = collected_writes.get(owner)
-                    if dst is None:
-                        dst = LocalEnv()
-                        collected_writes[owner] = dst
-                    for name, vals in env.items():
-                        dst.join(name, vals)
-        if not need_value:
-            return EMPTY, collected_writes
-        if d is not None:
-            d.read_ret(target)
-        return self.state.ret_of(target), collected_writes
-
-    @override
-    def apply(self, callee: Vals, pos: Sequence[Vals], star: Vals | None,
-              kws: Mapping[str, Vals], kwstar: Vals | None, site: Site, *,
-              exact: bool = False, need_value: bool = True) -> Vals:
-        """Call every callable in `callee` with these arguments at `site`, and return the results.
-
-        What happens depends on the token:
-
-        Closure      the arguments are bound (`bind_args`), the callee node is resolved (a new
-                     context if needed), a (site, callee) edge is recorded, and its return value
-                     so far is the result; a call that cannot match the signature is skipped
-        Builtin      its stub runs, with bound arguments prepended and containers dereferenced
-        BoundMethod  the receiver is passed as the first argument
-        ClassObj     a metaclass `__call__` if there is one, else `instantiate`
-        Instance     its class's `__call__`
-        StaticMethod its function is called unbound
-
-        Other tokens, modules among them, are not callable and are skipped. In flow mode,
-        side-effect writes from `State.writes` are applied back to `self.env` and propagated to
-        `State.writes[self.node]`. They replace the old value (a strong kill) only for a
-        variable that every matching closure must write, when `exact` is set and the call is
-        unconditional and its caller not widened.
-
-        star        values passed through `*args`, or None when the call has no `*` argument
-        kwstar      values passed through `**kwargs`, or None when the call has no `**` argument
-        exact       `callee` is every value the callee can have, each made by a def of this
-                    activation (`NameLayer.holds_its_def`); without it nothing is killed
-        need_value  when False, the return value is discarded so `Closure` targets skip reading
-                    `State.ret` and recording a `ret` dependency
+        Calling a class runs them in place of `type.__call__`; a function becomes a method of
+        `tok`, and anything else is bound as `bind_one` binds it.
         """
-        if not callee:
-            return EMPTY
-        dc = self.state.dispatch
-        if dc is not None and not self._active_apply:
-            n_callee = len(callee)
-            if n_callee >= 2 or self.state.deps is None:
-                if n_callee == 1:
-                    (t0,) = callee
-                    if type(t0) is Builtin:
-                        r = self._dispatch_wrapper(t0, pos, star, kws, kwstar, site,
-                                                   need_value=need_value)
-                        return r if need_value else EMPTY
-                return self._apply_cached(dc, callee, pos, star, kws, kwstar, site,
-                                          exact=exact, need_value=need_value)
-        if len(callee) == 1 and not self._active_apply:
-            (tok,) = callee
-            tt = type(tok)
-            if tt is Closure:
-                assert isinstance(tok, Closure)
-                params = self.bind_args(tok, pos, star, kws, kwstar)
-                if params is None:
-                    return EMPTY
-                target = self.state.resolve(tok.func, params, tok.parent)
-                self.visit_fresh(target)
-                self.calls.append((site, target))
-                d = self.state.deps
-                if self.flow:
-                    if d is not None:
-                        d.read_writes(target)
-                    tw = self.state.writes_of(target)
-                    kills = (self._must_kills(tok)
-                             if exact and self._weak_depth == 0 and not self.node.ctx.merged
-                             else frozenset())
-                    if tw or kills:
-                        self._apply_writes(tw or {}, kills)
-                if not need_value:
-                    return EMPTY
-                if d is not None:
-                    d.read_ret(target)
-                return self.state.ret_of(target)
-            if tt is Builtin:
-                r = self._dispatch_wrapper(tok, pos, star, kws, kwstar, site,
-                                           need_value=need_value)
-                return r if need_value else EMPTY
-            if tt is BoundMethod:
-                assert isinstance(tok, BoundMethod)
-                fn = tok.func
-                if type(fn) is Closure:
-                    assert isinstance(fn, Closure)
-                    r, cw = self._dispatch_closure_direct(
-                        fn, [frozenset([tok.receiver]), *pos], star, kws, kwstar, site,
-                        need_value=need_value, collected_writes=None)
-                    if cw is not None:
-                        self._apply_writes({o: a.finish() for o, a in cw.items()}, frozenset())
-                    return r if need_value else EMPTY
-            elif tt is ClassObj:
-                assert isinstance(tok, ClassObj)
-                cls = tok.cls
-                if not self.state.get_metaclasses(cls):
-                    if (not self.state.lookup_class_attr(cls, "__new__")
-                            and not (self.state.builtin_bases and self.state.container_kinds(cls))):
-                        init = self.state.lookup_class_attr(cls, "__init__")
-                        if not init or all(type(f) is Closure for f in init):
-                            inst_val = frozenset([Instance(cls, Alloc.of(site))])
-                            if init:
-                                cw: dict[FuncId, LocalEnv] | None = None
-                                init_pos = [inst_val, *pos]
-                                for f in init:
-                                    assert isinstance(f, Closure)
-                                    _, cw = self._dispatch_closure_direct(
-                                        f, init_pos, star, kws, kwstar, site,
-                                        need_value=False, collected_writes=cw)
-                                if cw is not None:
-                                    self._apply_writes({o: a.finish() for o, a in cw.items()},
-                                                       frozenset())
-                            return inst_val if need_value else EMPTY
-            elif tt is StaticMethod:
-                assert isinstance(tok, StaticMethod)
-                fn = tok.func
-                if type(fn) is Closure:
-                    assert isinstance(fn, Closure)
-                    r, cw = self._dispatch_closure_direct(
-                        fn, pos, star, kws, kwstar, site,
-                        need_value=need_value, collected_writes=None)
-                    if cw is not None:
-                        self._apply_writes({o: a.finish() for o, a in cw.items()}, frozenset())
-                    return r if need_value else EMPTY
-            elif tt is Instance:
-                assert isinstance(tok, Instance)
-                call_fn = self.state.lookup_class_attr(tok.cls, "__call__")
-                if not call_fn:
-                    return EMPTY
-                if all(type(f) is Closure for f in call_fn):
-                    cw = None
-                    inst_pos = [callee, *pos]
-                    out_i: Vals = EMPTY
-                    acc_i: set[Token] | None = None
-                    for f in call_fn:
-                        assert isinstance(f, Closure)
-                        r, cw = self._dispatch_closure_direct(
-                            f, inst_pos, star, kws, kwstar, site,
-                            need_value=need_value, collected_writes=cw)
-                        if need_value and r:
-                            if acc_i is not None:
-                                acc_i.update(r)
-                            elif not out_i:
-                                out_i = r
-                            elif r is not out_i:
-                                acc_i = set(out_i)
-                                acc_i.update(r)
-                    if cw is not None:
-                        self._apply_writes({o: a.finish() for o, a in cw.items()}, frozenset())
-                    if not need_value:
-                        return EMPTY
-                    return frozenset(acc_i) if acc_i is not None else out_i
-            else:
-                return EMPTY
-        out: Vals = EMPTY
-        out_last: Vals = EMPTY
-        out_acc: set[Token] | None = None
-        all_closures = bool(callee) and all(isinstance(t, Closure) for t in callee)
-        can_kill = exact and self.flow and self._weak_depth == 0 and not self.node.ctx.merged
-        collected_writes: dict[FuncId, LocalEnv] = {}
-        kills: set[str] | None = None
-        guard_poly = not all_closures and len(callee) > 1
-        if guard_poly:
-            self._weak_depth += 1
-        try:
-            for tok in callee:
-                if isinstance(tok, (Builtin, BoundMethod, ClassObj, StaticMethod, Instance)):
-                    r = self._dispatch_wrapper(tok, pos, star, kws, kwstar, site,
-                                               need_value=need_value)
-                elif isinstance(tok, (ClassMethod, Super, Property, Box, Module)):
-                    continue
+        out: set[Token] = set()
+        for m in self.state.get_metaclasses(tok.cls):
+            for fn in self.state.lookup_class_attr(m, "__call__"):
+                if isinstance(fn, Closure):
+                    out.add(BoundMethod(fn, tok))
                 else:
-                    params = self.bind_args(tok, pos, star, kws, kwstar)
-                    if params is None:
-                        continue
-                    target = self.state.resolve(tok.func, params, tok.parent)
-                    self.visit_fresh(target)
-                    self.calls.append((site, target))
-                    d = self.state.deps
-                    if self.flow:
-                        if d is not None:
-                            d.read_writes(target)
-                        tw = self.state.writes_of(target)
-                        if tw:
-                            for owner, env in tw.items():
-                                dst = collected_writes.get(owner)
-                                if dst is None:
-                                    dst = LocalEnv()
-                                    collected_writes[owner] = dst
-                                for name, vals in env.items():
-                                    dst.join(name, vals)
-                        if can_kill and all_closures:
-                            tk = self._must_kills(tok)
-                            kills = set(tk) if kills is None else (kills & tk)
-                    if not need_value:
-                        continue
-                    if d is not None:
-                        d.read_ret(target)
-                    r = self.state.ret_of(target)
-                if need_value and r and r is not out_last:
-                    out_last = r
-                    if out_acc is not None:
-                        out_acc.update(r)
-                    elif not out:
-                        out = r
-                    elif r is not out:
-                        out_acc = set(out)
-                        out_acc.update(r)
-        finally:
-            if guard_poly:
-                self._weak_depth -= 1
-        if collected_writes or kills:
-            finished: Writes = {owner: acc.finish() for owner, acc in collected_writes.items()}
-            self._apply_writes(finished, frozenset(kills) if kills else frozenset())
-        if not need_value:
-            return EMPTY
-        return frozenset(out_acc) if out_acc is not None else out
+                    out.update(self.bind_one(fn, m, tok))
+        return frozenset(out)
+
+    def _enter(self, tok: Closure, params: ParamState, site: Site) -> Node:
+        """Return the callee node of `tok` for `params`, analysed if it was new, with an edge.
+
+        The node is the context `State.resolve` picks; `visit_fresh` analyses it now if no one
+        did yet, and the `(site, node)` edge is recorded in `self.calls`.
+        """
+        target = self.state.resolve(tok.func, params, tok.parent)
+        self.visit_fresh(target)
+        self.calls.append((site, target))
+        return target
+
+    def _closure_attr(self, cls: ClassId, name: str) -> Vals | None:
+        """Return class attribute `name` of `cls` if all its values are closures, else None.
+
+        An attribute with no values is returned as `EMPTY`. Calls through such an attribute can
+        go straight to the closures, without `_dispatch_wrapper`.
+        """
+        found = self.state.lookup_class_attr(cls, name)
+        return found if all(type(f) is Closure for f in found) else None
+
+    def _plain_init(self, cls: ClassId) -> Vals | None:
+        """Return the `__init__` closures of `cls` if creating an instance needs only those.
+
+        Return None when `instantiate` is needed: for a metaclass, a `__new__`, a builtin
+        container base (`_fill_container`) or an `__init__` that is not only closures.
+        """
+        st = self.state
+        if (st.get_metaclasses(cls) or st.lookup_class_attr(cls, "__new__")
+                or (st.builtin_bases and st.container_kinds(cls))):
+            return None
+        return self._closure_attr(cls, "__init__")
+
+
+def _bind_positional(sig: Sig, pos: Sequence[Vals]) -> ParamState:
+    """Return the entry state of a call that passes only positional arguments, at least as many
+    as `sig` has positional parameters, to a function without keyword-only defaults.
+
+    The extra arguments go to `*args`, which the caller has checked exists. This is the most
+    common call shape, so the result is built without the general path's bookkeeping.
+    """
+    n_pos = len(pos)
+    sig_pos = sig.pos
+    n_sig = len(sig_pos)
+    if n_pos == n_sig:
+        if n_pos == 0:
+            return ()
+        if n_pos == 1:
+            v0 = pos[0]
+            return ((sig_pos[0], v0),) if v0 else ()
+        if n_pos == 2:
+            i0, i1 = sig.pos_order
+            v0, v1 = pos[i0], pos[i1]
+            if v0 and v1:
+                return ((sig_pos[i0], v0), (sig_pos[i1], v1))
+            if v0:
+                return ((sig_pos[i0], v0),)
+            if v1:
+                return ((sig_pos[i1], v1),)
+            return ()
+        return tuple((sig_pos[i], pos[i]) for i in sig.pos_order if pos[i])
+    va = sig.vararg
+    assert va is not None
+    var_val = pos[n_sig] if n_pos == n_sig + 1 else union(pos[n_sig:])
+    if not var_val:
+        return tuple((sig_pos[i], pos[i]) for i in sig.pos_order if pos[i])
+    out: list[tuple[str, Vals]] = []
+    for i in sig.pos_var_order:
+        if i < 0:
+            out.append((va, var_val))
+        else:
+            v = pos[i]
+            if v:
+                out.append((sig_pos[i], v))
+    return tuple(out)
+
+
+def _bind_keywords(sig: Sig, kws: Mapping[str, Vals], kwstar: Vals | None, acc: _ParamVals,
+                   assigned: set[str]) -> bool:
+    """Bind the keyword arguments `kws` and the `**kwargs` values `kwstar` of a call to the
+    parameters of `sig`, and return False when a keyword is unknown or given twice.
+
+    A keyword that names no parameter goes to `**kwargs`; `kwstar` may fill every parameter
+    that no argument has named yet, and `**kwargs`.
+
+    acc       the values bound so far, joined into
+    assigned  the parameters already named by an argument, updated
+    """
+    names = sig.kw_names
+    for k, v in kws.items():
+        if k in names:
+            if k in assigned:
+                return False
+            acc.put(k, v)
+            assigned.add(k)
+        elif sig.kwarg:
+            acc.put(sig.kwarg, v)
+        else:
+            return False
+    if kwstar is not None:
+        for n in names - assigned:
+            acc.put(n, kwstar)
+        if sig.kwarg:
+            acc.put(sig.kwarg, kwstar)
+    return True
+
+
+class _ParamVals:
+    """The values bound to each parameter while `bind_args` matches a call, joined as they come.
+
+    A parameter whose value reaches 8 tokens collects the next values in a mutable set, so that
+    binding many arguments to one parameter (`*args`, `**kwargs`) is not quadratic.
+    """
+
+    __slots__ = ("vals", "multi")
+
+    def __init__(self) -> None:
+        """Start with no parameter bound."""
+        self.vals: dict[str, Vals] = {}
+        self.multi: dict[str, set[Token]] | None = None
+
+    def put(self, n: str, v: Vals) -> None:
+        """Join `v` into the value bound to parameter `n`; an empty `v` binds nothing."""
+        if not v:
+            return
+        multi = self.multi
+        if multi is not None and n in multi:
+            multi[n].update(v)
+            return
+        vals = self.vals
+        old = vals.get(n)
+        if old is None:
+            vals[n] = v
+        elif v is not old:
+            if len(old) >= 8:
+                if multi is None:
+                    multi = self.multi = {}
+                s = set(old)
+                s.update(v)
+                multi[n] = s
+            else:
+                vals[n] = old | v
+
+    def state(self) -> ParamState:
+        """Return the bound values as a `ParamState`, sorted by parameter name."""
+        vals = self.vals
+        if self.multi is not None:
+            for n, s in self.multi.items():
+                vals[n] = frozenset(s)
+        return tuple(sorted(vals.items(), key=lambda p: p[0]))

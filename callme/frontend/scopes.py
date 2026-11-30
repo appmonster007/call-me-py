@@ -237,99 +237,121 @@ def must_assigned(stmts: Sequence[ast.stmt], tracked: frozenset[str]) -> frozens
     count. Loops, `with` blocks and `try` handlers are treated conservatively, so the result
     is always an under-approximation of the guaranteed writes. A later `del` removes a name.
     """
-    returns: list[frozenset[str]] = []
-    loop_breaks: list[list[frozenset[str]]] = []
+    w = _MustWrites(tracked)
+    end = w.walk(stmts, frozenset())
+    exits = [*w.returns, *([] if end is None else [end])]
+    return _intersect(exits) if exits else frozenset()
 
-    def intersect(sets: Sequence[frozenset[str]]) -> frozenset[str]:
-        """Return the intersection of non-empty sequence `sets`."""
-        return sets[0].intersection(*sets[1:])
 
-    def walk(seq: Sequence[ast.stmt], cur: frozenset[str]) -> tuple[frozenset[str], bool]:
-        """Return (must-written set at fallthrough, whether fallthrough is reachable)."""
+def _intersect(sets: Sequence[frozenset[str]]) -> frozenset[str]:
+    """Return the intersection of non-empty sequence `sets`."""
+    return sets[0].intersection(*sets[1:])
+
+
+def _meet(ends: Iterable[frozenset[str] | None]) -> frozenset[str] | None:
+    """Return the names written on every path of `ends` that falls through (not None), or None
+    when none does."""
+    live = [m for m in ends if m is not None]
+    return _intersect(live) if live else None
+
+
+class _MustWrites:
+    """The state of `must_assigned`: the must-written sets at each `return`, and at each `break`
+    of the enclosing loops.
+
+    A must-written set is None after a statement that never falls through (a `return`,
+    `raise`, `break` or `continue`, or a compound statement all of whose paths end so).
+
+    tracked      the names whose writes are tracked
+    returns      one set per `return` reached
+    loop_breaks  per enclosing loop, one set per `break`
+    """
+
+    __slots__ = ("tracked", "returns", "loop_breaks")
+
+    def __init__(self, tracked: frozenset[str]) -> None:
+        """Start with no `return` or loop seen."""
+        self.tracked = tracked
+        self.returns: list[frozenset[str]] = []
+        self.loop_breaks: list[list[frozenset[str]]] = []
+
+    def walk(self, seq: Sequence[ast.stmt], cur: frozenset[str]) -> frozenset[str] | None:
+        """Return the names surely written when `seq` falls through, given `cur` written before
+        it, or None when no path falls through."""
         for s in seq:
-            if isinstance(s, ast.Return):
-                returns.append(cur)
-                return cur, False
-            if isinstance(s, ast.Raise):
-                return cur, False
-            if isinstance(s, ast.Break):
-                if loop_breaks:
-                    loop_breaks[-1].append(cur)
-                return cur, False
-            if isinstance(s, ast.Continue):
-                return cur, False
-            if isinstance(s, ast.If):
-                m1, l1 = walk(s.body, cur)
-                m2, l2 = walk(s.orelse, cur)
-                live = [m for m, ok in ((m1, l1), (m2, l2)) if ok]
-                if not live:
-                    return cur, False
-                cur = intersect(live)
-            elif isinstance(s, (ast.For, ast.AsyncFor, ast.While)):
-                head = cur - _all_deletes(s.body, tracked)
-                loop_breaks.append([])
-                walk(s.body, head)
-                breaks = loop_breaks.pop()
-                m_else, l_else = walk(s.orelse, head)
-                exits = ([m_else] if l_else else []) + breaks
-                if not exits:
-                    return cur, False
-                cur = intersect(exits)
-            elif isinstance(s, (ast.Try, ast.TryStar)):
-                ret_mark = len(returns)
-                body_dels = _all_deletes(s.body, tracked)
-                h_start = cur - body_dels
-                m_body, l_body = walk(s.body, cur)
-                if l_body:
-                    m_else, l_else = walk(s.orelse, m_body)
-                else:
-                    m_else, l_else = m_body, False
-                ends: list[tuple[frozenset[str], bool]] = [(m_else, l_else)]
-                for h in s.handlers:
-                    ends.append(walk(h.body, h_start))
-                live = [m for m, ok in ends if ok]
-                if s.finalbody:
-                    fin_dels = _all_deletes(s.finalbody, tracked)
-                    if fin_dels:
-                        for i in range(ret_mark, len(returns)):
-                            returns[i] = returns[i] - fin_dels
-                    if live:
-                        cur, ok = walk(s.finalbody, intersect(live))
-                        if not ok:
-                            return cur, False
-                    else:
-                        walk(s.finalbody, h_start)
-                        return cur, False
-                else:
-                    if not live:
-                        return cur, False
-                    cur = intersect(live)
-            elif isinstance(s, (ast.With, ast.AsyncWith)):
-                base = cur - _all_deletes(s.body, tracked)
-                m_body, l_body = walk(s.body, cur)
-                cur = (base & m_body) if l_body else base
-            elif isinstance(s, ast.Match):
-                ends = [walk(c.body, cur) for c in s.cases]
-                exhaustive = any(c.guard is None and _is_irrefutable(c.pattern) for c in s.cases)
-                if not exhaustive:
-                    ends.append((cur, True))
-                live = [m for m, ok in ends if ok]
-                if not live:
-                    return cur, False
-                cur = intersect(live)
-            elif isinstance(s, ast.Delete):
-                dels = {t.id for t in s.targets if isinstance(t, ast.Name) and t.id in tracked}
-                if dels:
-                    cur = cur - dels
-            else:
-                writes = _stmt_writes(s, tracked)
-                if writes:
-                    cur = cur | writes
-        return cur, True
+            nxt = self._stmt(s, cur)
+            if nxt is None:
+                return None
+            cur = nxt
+        return cur
 
-    end_must, falls_through = walk(stmts, frozenset())
-    exits = [*returns, *([end_must] if falls_through else [])]
-    return intersect(exits) if exits else frozenset()
+    def _stmt(self, s: ast.stmt, cur: frozenset[str]) -> frozenset[str] | None:
+        """Return the names surely written after statement `s`, given `cur` written before it,
+        or None when `s` never falls through."""
+        if isinstance(s, ast.Return):
+            self.returns.append(cur)
+            return None
+        if isinstance(s, (ast.Raise, ast.Continue)):
+            return None
+        if isinstance(s, ast.Break):
+            if self.loop_breaks:
+                self.loop_breaks[-1].append(cur)
+            return None
+        if isinstance(s, ast.If):
+            return _meet([self.walk(s.body, cur), self.walk(s.orelse, cur)])
+        if isinstance(s, (ast.For, ast.AsyncFor, ast.While)):
+            return self._loop(s, cur)
+        if isinstance(s, (ast.Try, ast.TryStar)):
+            return self._try(s, cur)
+        if isinstance(s, (ast.With, ast.AsyncWith)):
+            base = cur - _all_deletes(s.body, self.tracked)
+            m_body = self.walk(s.body, cur)
+            return base if m_body is None else base & m_body
+        if isinstance(s, ast.Match):
+            ends = [self.walk(c.body, cur) for c in s.cases]
+            if not any(c.guard is None and _is_irrefutable(c.pattern) for c in s.cases):
+                ends.append(cur)
+            return _meet(ends)
+        if isinstance(s, ast.Delete):
+            dels = {t.id for t in s.targets if isinstance(t, ast.Name) and t.id in self.tracked}
+            return cur - dels if dels else cur
+        writes = _stmt_writes(s, self.tracked)
+        return cur | writes if writes else cur
+
+    def _loop(self, s: ast.For | ast.AsyncFor | ast.While,
+              cur: frozenset[str]) -> frozenset[str] | None:
+        """Return the names surely written after loop `s`, which leaves through its `else`
+        clause or a `break`. Its body may run any number of times, so it writes nothing surely,
+        and a name it deletes is not surely written at the loop head."""
+        head = cur - _all_deletes(s.body, self.tracked)
+        self.loop_breaks.append([])
+        self.walk(s.body, head)
+        breaks = self.loop_breaks.pop()
+        return _meet([self.walk(s.orelse, head), *breaks])
+
+    def _try(self, s: ast.Try | ast.TryStar, cur: frozenset[str]) -> frozenset[str] | None:
+        """Return the names surely written after `try` statement `s`.
+
+        A handler may start after any part of the body ran, so it starts from `cur` without
+        the names the body deletes. The `finally` block runs after every path, and a name it
+        deletes is removed from the sets of the `return`s inside the statement.
+        """
+        ret_mark = len(self.returns)
+        h_start = cur - _all_deletes(s.body, self.tracked)
+        m_body = self.walk(s.body, cur)
+        ends = [None if m_body is None else self.walk(s.orelse, m_body)]
+        ends.extend(self.walk(h.body, h_start) for h in s.handlers)
+        if not s.finalbody:
+            return _meet(ends)
+        fin_dels = _all_deletes(s.finalbody, self.tracked)
+        if fin_dels:
+            for i in range(ret_mark, len(self.returns)):
+                self.returns[i] = self.returns[i] - fin_dels
+        live = _meet(ends)
+        if live is None:
+            self.walk(s.finalbody, h_start)
+            return None
+        return self.walk(s.finalbody, live)
 
 
 def annotation_head(e: ast.expr) -> str | None:

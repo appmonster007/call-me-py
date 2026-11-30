@@ -3,7 +3,7 @@
  *   Docs.CHAPTERS   the table of contents (add a chapter here: slug = file name in chapters/)
  *   Docs.STAGES     the analyzer pipeline shown in the header; a chapter highlights its stage(s)
  *   header, prev/next pager, theme toggle (built on DOMContentLoaded from <body data-chapter>)
- *   <code-ref sym="callme/analysis/interp/calls.py::CallLayer.apply">   link to real code; the
+ *   <code-ref sym="callme/analysis/interp/apply.py::ApplyLayer.apply">   link to real code; the
  *                    snippet comes from generated data, and info/build.py fails if the symbol
  *                    no longer exists
  *   <code-snippet sym="callme/stubs/builtins.py::_map">                 the same real code, inline

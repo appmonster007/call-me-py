@@ -90,14 +90,18 @@ the fixpoint.
 
 | Module | Holds |
 |---|---|
-| `state.py` | `State`, `Env`, `Writes`, `join_envs`, `mk_closure`, `MAX_DEPTH` |
-| `staging.py` | `FlatAcc`, `EnvAcc`, `WritesAcc`, `LocalEnv`: deferred mutable staging for monotonically growing `State` and interpreter tables |
+| `state/` | `State`, `Env`, `Writes`, `join_envs`, `mk_closure`, `MAX_DEPTH`, and the layers below |
 | `mro.py` | `compute_mro`: the C3 MROs of a class whose base expressions may each be one of several classes, `Mro`, `MAX_ORDERS` |
 | `interp/` | `Interp`, `analyze`, and the layers below |
 | `pipeline.py` | generic multi-pass fixpoint driver: `Pass`, `PassState`, `Facts`, `run_passes` |
 | `solver.py` | the call graph pass: `init_state`, `visit` (one node, and its fresh callees nested, up to `MAX_NEST` deep), `step` (one round), `confirm_decorators`, `CallGraphPass`, `solve`, `DEFAULT_MAX_CONTEXTS` |
 | `worklist.py` | `solve_worklist`: two-wave postorder / WTO priority fixpoint, re-analysing only the nodes whose inputs changed (`solver="worklist"`) |
-| `deps.py` | the worklist's granular dependency keys `DepKey` and per-kind deduped `Deps` |
+| `readers.py` | `DepKey` (the kinds of `State` key an analysis reads), `KeyTables` (one table per kind, of who read each key), `Slot`, `add_flat`, `add_named`, `merge_into` |
+| `deps.py` | `Deps`: the nodes that read each key, which the worklist queues when the key grows |
+| `sparse.py` | `SparseCache`, `NodePlan`, `StmtRec`: per statement of a long flow-sensitive body, what it read and wrote, to skip it on a revisit |
+| `dispatch.py` | `DispatchCache`, `DispatchEntry`: per call site, what was already dispatched, to apply only what is new |
+| `staging.py` | `FlatAcc`, `EnvAcc`, `WritesAcc`, `LocalEnv`, `WritesJoin`: growing tables kept as mutable sets until they are read |
+| `boxgraph.py` | `BoxGraph`: which boxes each box holds, transitively, with cycles collapsed |
 
 **`output/`**: results.
 
@@ -110,6 +114,25 @@ the fixpoint.
 
 `__init__.py` holds `analyze_source`, `analyze_file`, `analyze_files` and the re-exports in
 `__all__`; `__main__.py` holds `main` and `print_graph`.
+
+## The state (`analysis/state/`)
+
+`State` is built like `Interp`: a chain of layers, one class per module, each subclassing the
+one before it. `State` (in `__init__.py`, with `join_envs`, `mk_closure` and `MAX_DEPTH`) is
+the final class. In the Rust port, `state/mod.rs` declares the same modules, and each holds one
+`impl State` block.
+
+| # | Module | Class | Holds |
+|---|---|---|---|
+| 0 | `base.py` | `StateBase` | every field, `__init__`, `flush`, `read`, `grew` |
+| 1 | `tables.py` | `TableLayer` | the tables per node, closure, instance and scope: `envs`, `entry`, `ret`, `defaults`, `inst_attrs`, `extern`, `writes` |
+| 2 | `classes.py` | `ClassLayer` | class attributes and the hierarchy: `add_class_attr`, `add_bases`, `add_builtin_bases`, `container_kinds`, metaclasses, `mro` / `mros`, `lookup_class_attr` |
+| 3 | `heap.py` | `HeapLayer` | the heap and `deref`, which follows containers through the `BoxGraph`; `dict_keys`, `add_dict_keys`, `elements`, `backing_boxes` |
+| 4 | `__init__.py` | `State` | contexts (`register`, `resolve`, `union_env`), `copy`, `same_result` |
+
+`memo.py` holds `DerefMemo`: the memoised `deref` results, with indexes by box and by class
+that evict a result when something it read grows. The Rust port adds `table.rs` (`Key` and
+`Table`, the dense tables indexed by handles) and `tests.rs`.
 
 ## The interpreter (`analysis/interp/`)
 
@@ -125,14 +148,15 @@ may live in any layer.
 | 0 | `base.py` | `BaseLayer` | the fields, `__init__`, abstract `eval` and `apply`; `bind_attr`, `LoopFrame` |
 | 1 | `names.py` | `NameLayer` | `bind`, `lookup`, `nonlocal_owner`, `_apply_writes`, `set_attr`, `invoke_data_descriptor_set`, `assign`, `store`, `new_box`, `invoke_dunder`, `iterate` |
 | 2 | `modules.py` | `ModuleLayer` | `run_module`, `module_attr`, `import_any`, `s_Import`, `s_ImportFrom` |
-| 3 | `calls.py` | `CallLayer` | `bind_args`, `instantiate`, `apply` |
-| 4 | `attributes.py` | `AttributeLayer` | `attribute`, `attr_value`, `e_Attribute` |
-| 5 | `expressions.py` | `ExprLayer` | `eval`, `e_<Expr>` for names, lambdas, calls, literals, `await`, `yield`, comprehensions; `_mutate_container` |
-| 6 | `operators.py` | `OperatorLayer` | `e_BinOp`, `e_UnaryOp`, `e_Compare`, `e_Subscript`, `e_FormattedValue`, `s_AugAssign`, `*_DUNDERS` |
-| 7 | `statements.py` | `StmtLayer` | `block`, `generic_stmt`, `s_Assign`, `s_Return`, `s_Raise`, `s_Delete`, `s_Assert`, `run` |
-| 8 | `definitions.py` | `DefLayer` | `s_FunctionDef`, `s_ClassDef`, `_apply_decorator` |
-| 9 | `patterns.py` | `PatternLayer` | `match_pattern`, `_class_pattern`, `_instances_of`, `_positional`, `_match_args` |
-| 10 | `flow.py` | `FlowLayer` | `_path`, `_meet`, `_loop`, `s_If`, `s_While`, `s_For`, `s_Try`, `s_Match`, `s_With` |
+| 3 | `calls.py` | `CallLayer` | `bind_args`, `instantiate`, `_dispatch_wrapper` (bound and static methods, classes, instances, stubs), `_plain_init`, `_closure_attr` |
+| 4 | `apply.py` | `ApplyLayer` | `apply` and its three ways: `_apply_cached` (through the dispatch cache), `_apply_one` (a single callee), `_apply_each` |
+| 5 | `attributes.py` | `AttributeLayer` | `attribute`, `attr_value`, `e_Attribute` |
+| 6 | `expressions.py` | `ExprLayer` | `eval`, `e_<Expr>` for names, lambdas, calls, literals, `await`, `yield`, comprehensions; `_mutate_container` |
+| 7 | `operators.py` | `OperatorLayer` | `e_BinOp`, `e_UnaryOp`, `e_Compare`, `e_Subscript`, `e_FormattedValue`, `s_AugAssign`, `*_DUNDERS` |
+| 8 | `statements.py` | `StmtLayer` | `block`, `generic_stmt`, `s_Assign`, `s_Return`, `s_Raise`, `s_Delete`, `s_Assert`, `run` |
+| 9 | `definitions.py` | `DefLayer` | `s_FunctionDef`, `s_ClassDef`, `_apply_decorator` |
+| 10 | `patterns.py` | `PatternLayer` | `match_pattern`, `_class_pattern`, `_instances_of`, `_positional`, `_match_args` |
+| 11 | `flow.py` | `FlowLayer` | `_path`, `_meet`, `_loop`, `s_If`, `s_While`, `s_For`, `s_Try`, `s_Match`, `s_With` |
 
 A layer that assigns one of `BaseLayer`'s fields declares it again in its class body, as
 basedpyright requires for classes that are not `@final`.
@@ -225,19 +249,42 @@ and `edges`. Reads that the worklist solver must know about go through `State.re
 `has_own_class_attr`, `surely_has_own_class_attr`, `container_kinds`, `backing_boxes`,
 `inst_attr`, `deref` and `union_env` call themselves.
 
+## Caches
+
+The solvers revisit a node many times before the fixpoint, and most of a revisit repeats the
+previous one. The modules below skip that repeated work. None of them changes a result: every
+cache is either invalidated by the `State` growth that could change what it holds, or holds
+only a faster form of a table. They are never saved or compared; the box graph alone is
+copied by `State.copy` (and rebuilt from `heap` when a state is loaded), the others start empty.
+
+| Cache | Module | Skips | Invalidated by |
+|---|---|---|---|
+| staged tables | `staging.py` | rebuilding a `frozenset` at every join: a slot that grows past `PROMOTE_AT` tokens becomes a mutable set, frozen again when it is read (`State.flush`) | nothing: only the representation changes |
+| box graph | `boxgraph.py` | a search of the heap on every `deref`: it keeps what each box holds transitively, and collapses a cycle of boxes into one representative | nothing: it grows with `heap` |
+| `deref` memo | `state/memo.py` | recomputing `deref` of the same `Vals` | growth of a box it read, or of the hierarchy of a class it read |
+| node readers | `deps.py`, `readers.py` | revisiting a node whose inputs did not grow (worklist solver only) | `State.grew(key)` queues every node that read `key` |
+| statement plans | `sparse.py` | rerunning a statement of a revisited flow-sensitive body (`SPARSE_MIN_STMTS` statements or more) that read nothing that grew: its writes to `env` are replayed | growth of a key it read, or a change to a local it read earlier in the same visit |
+| dispatch cache | `dispatch.py` | applying again every callee of a call site whose arguments did not change: only new callees, and those whose return value or writes grew, are applied | growth of `defaults`, or of `__call__`, `__new__`, `__init__` or the hierarchy of a class in an entry's MROs |
+
+The reader tables are shared: `readers.KeyTables` holds, per kind of `DepKey`, the readers of
+each key, and both `Deps` (whose readers are nodes) and `SparseCache` (whose readers are
+statements) are built on it. While a statement of a sparse body runs, `Deps` records each read
+in both. The Rust port keeps the same modules; its reader tables are dense vectors indexed by
+handles instead of dicts.
+
 ## Where to look
 
 Files are relative to `callme/`; `interp/` is `analysis/interp/`.
 
 | Question | Look at |
 |---|---|
-| Which callees does a call reach, and what does it return? | `Interp.apply` (`interp/calls.py`) |
+| Which callees does a call reach, and what does it return? | `Interp.apply` (`interp/apply.py`), `Interp._dispatch_wrapper` (`interp/calls.py`) |
 | How are arguments bound (defaults, `*args`, `**kwargs`, wrong arity)? | `Interp.bind_args` (`interp/calls.py`), defaults from `State.defaults` (`Interp.s_FunctionDef`, `Interp.e_Lambda`) |
 | How is a name resolved (local, closure, module, builtin)? | `Interp.lookup`, `Interp.bind`, `Interp.nonlocal_owner` (`interp/names.py`) |
 | What value does a `def` or `lambda` produce? | `Interp.s_FunctionDef` (`interp/definitions.py`), `Interp.e_Lambda` (`interp/expressions.py`), `analysis.mk_closure` |
 | How is `obj.attr` read (methods, descriptors, property, `__getattr__`, `super`)? | `Interp.attribute`, `Interp.attr_value` (`interp/attributes.py`), `bind_attr` (`interp/base.py`) |
 | How is `obj.attr = v` written? | `Interp.set_attr`, `Interp.invoke_data_descriptor_set` (`interp/names.py`) |
-| What happens when a class is called? | `Interp.apply` (the `ClassObj` branch, metaclass `__call__`), `Interp.instantiate` (`interp/calls.py`) |
+| What happens when a class is called? | `Interp._dispatch_wrapper` (the `ClassObj` branch, metaclass `__call__`), `Interp.instantiate` (`interp/calls.py`) |
 | What happens at a `class` statement? | `Interp.s_ClassDef` (`interp/definitions.py`) |
 | Which dunders does an operator call? | `Interp.e_BinOp`, `e_UnaryOp`, `e_Compare`, `e_Subscript`, `e_FormattedValue`, `s_AugAssign`, `*_DUNDERS` (`interp/operators.py`) |
 | How are iteration and `with` handled? | `Interp.iterate`, `_iter_expr` (`interp/names.py`), `s_For`, `s_With` (`interp/flow.py`) |
@@ -245,12 +292,13 @@ Files are relative to `callme/`; `interp/` is `analysis/interp/`.
 | Where are the keys of a dict? | `keys_box` (`model/values.py`), `State.dict_keys` / `add_dict_keys` / `elements`, `Interp.iter_split` (`interp/names.py`), `stubs.with_keys` |
 | What does a `match` pattern bind? | `Interp.match_pattern` (`interp/patterns.py`), `ClassInfo.match_args` (`frontend/scopes.class_match_args`), `stubs.dataclass_match_args` |
 | How do branches, loops, `try` and `match` work in flow mode? | `Interp.block` (`interp/statements.py`), `_path`, `_meet`, `_loop`, `s_Try`, `s_Match` (`interp/flow.py`) |
-| When is a new context made, and when is it widened? | `State.resolve`, `analysis.mk_closure` (`MAX_DEPTH`) (`analysis/state.py`) |
-| How are the MRO and class attribute lookups computed? | `State.mros`, `State.lookup_class_attr` (`analysis/state.py`), `compute_mro` (`analysis/mro.py`), `ClassInfo.must_attrs` (`frontend/scopes.class_must_attrs`) |
+| When is a new context made, and when is it widened? | `State.resolve`, `analysis.mk_closure` (`MAX_DEPTH`) (`analysis/state/__init__.py`) |
+| How are the MRO and class attribute lookups computed? | `State.mros`, `State.lookup_class_attr` (`analysis/state/classes.py`), `compute_mro` (`analysis/mro.py`), `ClassInfo.must_attrs` (`frontend/scopes.class_must_attrs`) |
 | How does a builtin or stdlib callable behave? | `stubs/`, the module named after its library (the `@stub` registry is in `stubs/registry.py`) |
 | What does one round do, and what is the global loop? | `solver.step`, `pipeline.run_passes` |
 | Why is a new callee analysed in the middle of its caller? | `solver.visit` (`MAX_NEST`), `Interp.visit_fresh` (`interp/base.py`), `State.fresh` |
-| Which nodes does the worklist solver re-analyse, and why? | `worklist.solve_worklist`, `State.read`, `State.grew`, `deps.DepKey` |
+| Which nodes does the worklist solver re-analyse, and why? | `worklist.solve_worklist`, `State.read`, `State.grew`, `readers.DepKey`, `deps.Deps` |
+| Why is a statement or a call skipped on a revisit? | `Interp._run_sparse` (`interp/statements.py`), `sparse.SparseCache`, `Interp._apply_cached` (`interp/apply.py`), `dispatch.DispatchCache` ([Caches](#caches)) |
 | What are the roots, and what does `include_unreachable` do? | `solver.init_state` |
 | How are locals, signatures and qualnames computed? | `ProgramBuilder.add_module` (`frontend/builder.py`), `scope_locals`, `make_sig` (`frontend/scopes.py`) |
 | Which files are loaded, and how is a module name resolved? | `parse_files`, `_Loader.find`, `_Loader.imports`, `entry_module` (`frontend/loader.py`), `absolute_module` (`frontend/builder.py`) |

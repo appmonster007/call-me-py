@@ -54,7 +54,8 @@ EnvDoc = dict[str, Ids]
 AllocRow = tuple[str, int, int] | None  # func uid, line, col
 SiteRow = tuple[str, int, int, str, str]  # caller uid, line, col, text, kind
 Row = (  # one entry of the values table, tagged by kind
-    tuple[Literal["node"], str, list[tuple[str, Ids]], int | None, bool]  # uid, params, parent, merged
+    # uid, params, parent, merged
+    tuple[Literal["node"], str, list[tuple[str, Ids]], int | None, bool]
     | tuple[Literal["clo"], str, int | None, int]  # uid, parent node, depth
     | tuple[Literal["builtin"], str, list[Ids], list[tuple[str, Ids]]]  # name, bound, bound_kw
     | tuple[Literal["class"], str]  # class uid
@@ -212,8 +213,8 @@ def state_to_dict(state: State) -> StateDoc:
     entry = [(enc.node(n), enc.env(e)) for n, e in state.entry.items()]
     edges = sorted((enc.node(e.caller), _site(e.site), enc.node(e.callee)) for e in state.edges)
     return {"format": FORMAT, "version": VERSION, "program": state.program,
-            "max_ctx": state.max_ctx, "flow_sensitive": state.flow, "values": enc.values, "order": order,
-            "envs": envs, "ret": ret, "entry": entry,
+            "max_ctx": state.max_ctx, "flow_sensitive": state.flow, "values": enc.values,
+            "order": order, "envs": envs, "ret": ret, "entry": entry,
             "defaults": [(enc.tok(t), enc.env(e)) for t, e in state.defaults.items()],
             "edges": edges,
             "class_attrs": [(c.uid, enc.env(e)) for c, e in state.class_attrs.items()],
@@ -245,121 +246,153 @@ def state_from_dict(prog: Program, d: object) -> State:
         raise ValueError(f"not a {FORMAT} v{VERSION} document")
     if doc["program"] != prog.fingerprint:
         raise ValueError("state was produced for a different program (or another version of it)")
-    funcs = {f.uid: f for f in prog.funcs}
-    classes = {c.uid: c for c in prog.classes}
+    dec = _Decoder(prog)
+    for row in doc["values"]:
+        dec.vals.append(dec.value(row))
+    state = State(doc["max_ctx"], doc["program"], doc["flow_sensitive"])
+    _decode_tables(dec, state, doc)
+    state.changed = False
+    return state
 
-    def func(uid: str) -> FuncId:
-        """Return the function with uid `uid`; raise `ValueError` if `prog` has none."""
-        if uid not in funcs:
+
+class _Decoder:
+    """The state of decoding one `StateDoc`: the program's ids by uid and the decoded `values`.
+
+    Each method decodes one part of a row and raises `ValueError` when it is malformed or
+    names an id that `prog` (or the table so far) does not have.
+    """
+
+    __slots__ = ("prog", "funcs", "classes", "vals")
+
+    def __init__(self, prog: Program) -> None:
+        """Start decoding a document for `prog`, with an empty value table."""
+        self.prog = prog
+        self.funcs = {f.uid: f for f in prog.funcs}
+        self.classes = {c.uid: c for c in prog.classes}
+        self.vals: list[Node | Token] = []
+
+    def func(self, uid: str) -> FuncId:
+        """Return the function with uid `uid`."""
+        if uid not in self.funcs:
             raise ValueError(f"unknown function {uid}")
-        return funcs[uid]
+        return self.funcs[uid]
 
-    def cls(uid: str) -> ClassId:
-        """Return the class with uid `uid`; raise `ValueError` if `prog` has none."""
-        if uid not in classes:
+    def cls(self, uid: str) -> ClassId:
+        """Return the class with uid `uid`."""
+        if uid not in self.classes:
             raise ValueError(f"unknown class {uid}")
-        return classes[uid]
+        return self.classes[uid]
 
-    def alloc(a: AllocRow) -> Alloc | None:
+    def alloc(self, a: AllocRow) -> Alloc | None:
         """Decode an allocation site row."""
-        return None if a is None else Alloc(func(a[0]), a[1], a[2])
+        return None if a is None else Alloc(self.func(a[0]), a[1], a[2])
 
-    vals: list[Node | Token] = []
+    def site(self, s: SiteRow) -> Site:
+        """Decode a call site row."""
+        uid, line, col, text, kind = s
+        return Site(self.func(uid), line, col, text, kind)
 
-    def get[T](i: int, kind: type[T]) -> T:
-        """Return decoded value `i`, raising `ValueError` if it is not a `kind`."""
-        v = vals[i]
+    def get[T](self, i: int, kind: type[T]) -> T:
+        """Return decoded value `i`, which must be a `kind`."""
+        v = self.vals[i]
         if not isinstance(v, kind):
             raise ValueError(f"value {i} is a {type(v).__name__}, expected a {kind.__name__}")
         return v
 
-    def opt_node(i: int | None) -> Node | None:
+    def opt_node(self, i: int | None) -> Node | None:
         """Return decoded node `i`, or None when `i` is None."""
-        return None if i is None else get(i, Node)
+        return None if i is None else self.get(i, Node)
 
-    def tok(i: int) -> Token:
-        """Return decoded token `i`, raising `ValueError` if it is a node."""
-        v = vals[i]
+    def tok(self, i: int) -> Token:
+        """Return decoded token `i`, which must not be a node."""
+        v = self.vals[i]
         if isinstance(v, Node):
             raise ValueError(f"value {i} is a context node, expected a token")
         return v
 
-    def recv(i: int) -> ClassObj | Instance:
-        """Return decoded value `i`, raising `ValueError` unless it is a class or an instance."""
-        v = vals[i]
+    def recv(self, i: int) -> ClassObj | Instance:
+        """Return decoded value `i`, which must be a class or an instance."""
+        v = self.vals[i]
         if not isinstance(v, (ClassObj, Instance)):
             raise ValueError(f"value {i} is a {type(v).__name__}, expected a receiver")
         return v
 
-    def toks(ids: Iterable[int]) -> Vals:
+    def toks(self, ids: Iterable[int]) -> Vals:
         """Return the set of decoded tokens with indices `ids`."""
-        return frozenset(tok(i) for i in ids)
+        return frozenset(self.tok(i) for i in ids)
 
-    for v in doc["values"]:
+    def env(self, e: EnvDoc) -> Env:
+        """Decode an environment."""
+        return {k: self.toks(ids) for k, ids in e.items()}
+
+    def value(self, v: Row) -> Node | Token:
+        """Decode one row of the `values` table, whose parts are decoded already."""
         if ROW_LEN.get(v[0]) != len(v):
             raise ValueError(f"unknown or malformed value row {v!r}")
         match v:
             case ("node", uid, params, parent, merged):
-                ctx = Ctx(tuple((name, toks(ids)) for name, ids in params), opt_node(parent), merged)
-                vals.append(Node(func(uid), ctx))
+                ctx = Ctx(tuple((name, self.toks(ids)) for name, ids in params),
+                          self.opt_node(parent), merged)
+                return Node(self.func(uid), ctx)
             case ("clo", uid, parent, depth):
-                vals.append(Closure(func(uid), opt_node(parent), depth))
+                return Closure(self.func(uid), self.opt_node(parent), depth)
             case ("builtin", name, bound, bound_kw):
-                vals.append(Builtin(name, tuple(toks(b) for b in bound),
-                                    tuple((k, toks(b)) for k, b in bound_kw)))
+                return Builtin(name, tuple(self.toks(b) for b in bound),
+                               tuple((k, self.toks(b)) for k, b in bound_kw))
             case ("class", uid):
-                vals.append(ClassObj(cls(uid)))
+                return ClassObj(self.cls(uid))
             case ("inst", uid, a):
-                vals.append(Instance(cls(uid), alloc(a)))
+                return Instance(self.cls(uid), self.alloc(a))
             case ("box", kind, a):
-                box_alloc = alloc(a)
+                box_alloc = self.alloc(a)
                 if box_alloc is None:
                     raise ValueError("container token without an allocation site")
-                vals.append(Box(kind, box_alloc))
+                return Box(kind, box_alloc)
             case ("bound", f, r):
-                vals.append(BoundMethod(tok(f), recv(r)))
+                return BoundMethod(self.tok(f), self.recv(r))
             case ("classmethod", f):
-                vals.append(ClassMethod(tok(f)))
+                return ClassMethod(self.tok(f))
             case ("staticmethod", f):
-                vals.append(StaticMethod(tok(f)))
+                return StaticMethod(self.tok(f))
             case ("super", uid, r):
-                vals.append(Super(cls(uid), recv(r)))
+                return Super(self.cls(uid), self.recv(r))
             case ("property", fget, fset, fdel):
-                vals.append(Property(toks(fget), toks(fset), toks(fdel)))
+                return Property(self.toks(fget), self.toks(fset), self.toks(fdel))
             case ("module", name):
-                if name not in prog.modules:
+                if name not in self.prog.modules:
                     raise ValueError(f"unknown module {name!r}")
-                vals.append(Module(name))
+                return Module(name)
 
-    def env(e: EnvDoc) -> Env:
-        """Decode an environment."""
-        return {k: toks(ids) for k, ids in e.items()}
 
-    state = State(doc["max_ctx"], doc["program"], doc["flow_sensitive"])
+def _decode_tables(dec: _Decoder, state: State, doc: StateDoc) -> None:
+    """Fill the tables of the new `state` from `doc`, whose values `dec` has decoded.
+
+    The nodes of `doc["order"]` are registered as analysed (not fresh), and the box graph is
+    rebuilt from the decoded heap.
+    """
     for i in doc["order"]:
-        state.register(get(i, Node))
+        state.register(dec.get(i, Node))
     state.fresh.clear()  # a saved state's nodes have been analysed
-    state.envs = {get(i, Node): env(e) for i, e in doc["envs"]}
-    state.ret = {get(i, Node): toks(ids) for i, ids in doc["ret"]}
-    state.entry = {get(i, Node): env(e) for i, e in doc["entry"]}
-    state.defaults = {get(i, Closure): env(e) for i, e in doc["defaults"]}
-    state.edges = {Edge(get(c, Node), Site(func(uid), line, col, text, kind), get(t, Node))
-                   for c, (uid, line, col, text, kind), t in doc["edges"]}
-    state.class_attrs = {cls(c): env(e) for c, e in doc["class_attrs"]}
-    state.class_must = {cls(c): set(m) for c, m in doc["class_must"]}
-    state.inst_attrs = {get(i, Instance): env(e) for i, e in doc["inst_attrs"]}
-    state.heap = {get(i, Box): toks(ids) for i, ids in doc["heap"]}
+    state.envs = {dec.get(i, Node): dec.env(e) for i, e in doc["envs"]}
+    state.ret = {dec.get(i, Node): dec.toks(ids) for i, ids in doc["ret"]}
+    state.entry = {dec.get(i, Node): dec.env(e) for i, e in doc["entry"]}
+    state.defaults = {dec.get(i, Closure): dec.env(e) for i, e in doc["defaults"]}
+    state.edges = {Edge(dec.get(c, Node), dec.site(s), dec.get(t, Node))
+                   for c, s, t in doc["edges"]}
+    state.class_attrs = {dec.cls(c): dec.env(e) for c, e in doc["class_attrs"]}
+    state.class_must = {dec.cls(c): set(m) for c, m in doc["class_must"]}
+    state.inst_attrs = {dec.get(i, Instance): dec.env(e) for i, e in doc["inst_attrs"]}
+    state.heap = {dec.get(i, Box): dec.toks(ids) for i, ids in doc["heap"]}
     state.rebuild_box_graph()
-    state.extern = {func(f): env(e) for f, e in doc["extern"]}
-    state.writes = {get(i, Node): {func(f): env(e) for f, e in ws} for i, ws in doc["writes"]}
-    state.bases = {cls(c): tuple(tuple(None if b is None else cls(b) for b in slot) for slot in slots)
+    state.extern = {dec.func(f): dec.env(e) for f, e in doc["extern"]}
+    state.writes = {dec.get(i, Node): {dec.func(f): dec.env(e) for f, e in ws}
+                    for i, ws in doc["writes"]}
+    state.bases = {dec.cls(c): tuple(tuple(None if b is None else dec.cls(b) for b in slot)
+                                     for slot in slots)
                    for c, slots in doc["bases"]}
-    state.metaclasses = {cls(c): {cls(m) for m in ms} for c, ms in doc["metaclasses"]}
-    state.builtin_bases = {cls(c): set(k) for c, k in doc["builtin_bases"]}
-    state.unknown_decos = {(get(n, Node), Site(func(uid), line, col, text, kind))
-                           for n, (uid, line, col, text, kind) in doc["unknown_decos"]}
-    state.changed = False
-    return state
+    state.metaclasses = {dec.cls(c): {dec.cls(m) for m in ms} for c, ms in doc["metaclasses"]}
+    state.builtin_bases = {dec.cls(c): set(k) for c, k in doc["builtin_bases"]}
+    state.unknown_decos = {(dec.get(n, Node), dec.site(s)) for n, s in doc["unknown_decos"]}
 
 
 def save_state(state: State, path: Path) -> None:

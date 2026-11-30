@@ -9,7 +9,7 @@ use rustc_hash::{FxBuildHasher, FxHashSet};
 use crate::name;
 use crate::syntax::Name;
 use crate::syntax::ast::{
-    Arguments, Comprehension, Const, Constant, Ctx, Expr, FunctionDef, NameExpr, Pattern, Pos, Stmt,
+    Arguments, Comprehension, Const, Constant, Ctx, Expr, FunctionDef, NameExpr, Pattern, Pos, Stmt, Try,
 };
 use crate::syntax::walk::{NodeRef, walk};
 
@@ -127,8 +127,7 @@ pub fn make_sig(args: &Arguments) -> Sig {
         pos_order.clone()
     };
     let kw_names: NameSet = pos[posonly..].iter().chain(&kwonly).copied().collect();
-    let min_pos =
-        pos.iter().enumerate().filter(|(_, n)| required.contains(n)).map(|(i, _)| i + 1).max().unwrap_or(0);
+    let min_pos = pos.iter().enumerate().filter(|(_, n)| required.contains(n)).map(|(i, _)| i + 1).max().unwrap_or(0);
     let req_kwonly = kwonly.iter().any(|n| required.contains(n));
     let has_kw_defaults = defaults.iter().any(|(n, _)| kwonly.contains(n));
     Sig {
@@ -380,8 +379,18 @@ fn minus(a: &NameSet, b: &NameSet) -> NameSet {
     a.iter().filter(|n| !b.contains(*n)).copied().collect()
 }
 
+/// Return the names written on every path of `ends` that falls through (not None), or None
+/// when none does.
+fn meet(ends: impl IntoIterator<Item = Option<NameSet>>) -> Option<NameSet> {
+    let live: Vec<NameSet> = ends.into_iter().flatten().collect();
+    if live.is_empty() { None } else { Some(intersect(&live)) }
+}
+
 /// The state of `must_assigned`: the must-written sets at each `return`, and at each `break`
 /// of the enclosing loops.
+///
+/// A must-written set is None after a statement that never falls through (a `return`,
+/// `raise`, `break` or `continue`, or a compound statement all of whose paths end so).
 struct MustWrites<'t> {
     /// the names whose writes are tracked
     tracked: &'t NameSet,
@@ -392,124 +401,110 @@ struct MustWrites<'t> {
 }
 
 impl MustWrites<'_> {
-    /// Return (must-written set at fallthrough, whether fallthrough is reachable).
-    fn walk(&mut self, seq: &[Stmt], cur: NameSet) -> (NameSet, bool) {
+    /// Return the names surely written when `seq` falls through, given `cur` written before
+    /// it, or None when no path falls through.
+    fn walk(&mut self, seq: &[Stmt], cur: NameSet) -> Option<NameSet> {
         let mut cur = cur;
         for s in seq {
-            match s {
-                Stmt::Return(_) => {
-                    self.returns.push(cur.clone());
-                    return (cur, false);
+            cur = self.stmt(s, cur)?;
+        }
+        Some(cur)
+    }
+
+    /// Return the names surely written after statement `s`, given `cur` written before it, or
+    /// None when `s` never falls through.
+    fn stmt(&mut self, s: &Stmt, mut cur: NameSet) -> Option<NameSet> {
+        match s {
+            Stmt::Return(_) => {
+                self.returns.push(cur);
+                None
+            }
+            Stmt::Raise(_) | Stmt::Continue(_) => None,
+            Stmt::Break(_) => {
+                if let Some(b) = self.loop_breaks.last_mut() {
+                    b.push(cur);
                 }
-                Stmt::Raise(_) | Stmt::Continue(_) => return (cur, false),
-                Stmt::Break(_) => {
-                    if let Some(b) = self.loop_breaks.last_mut() {
-                        b.push(cur.clone());
-                    }
-                    return (cur, false);
+                None
+            }
+            Stmt::If(x) => {
+                let m1 = self.walk(&x.body, cur.clone());
+                let m2 = self.walk(&x.orelse, cur);
+                meet([m1, m2])
+            }
+            Stmt::For(f) => self.walk_loop(&f.body, &f.orelse, &cur),
+            Stmt::While(w) => self.walk_loop(&w.body, &w.orelse, &cur),
+            Stmt::Try(t) => self.walk_try(t, &cur),
+            Stmt::With(w) => {
+                let base = minus(&cur, &all_deletes(&w.body, self.tracked));
+                Some(match self.walk(&w.body, cur) {
+                    Some(m_body) => base.iter().filter(|n| m_body.contains(*n)).copied().collect(),
+                    None => base,
+                })
+            }
+            Stmt::Match(m) => {
+                let mut ends: Vec<Option<NameSet>> = m.cases.iter().map(|c| self.walk(&c.body, cur.clone())).collect();
+                if !m.cases.iter().any(|c| c.guard.is_none() && is_irrefutable(&c.pattern)) {
+                    ends.push(Some(cur));
                 }
-                Stmt::If(x) => {
-                    let (m1, l1) = self.walk(&x.body, cur.clone());
-                    let (m2, l2) = self.walk(&x.orelse, cur.clone());
-                    let live: Vec<NameSet> =
-                        [(m1, l1), (m2, l2)].into_iter().filter(|(_, ok)| *ok).map(|(m, _)| m).collect();
-                    if live.is_empty() {
-                        return (cur, false);
-                    }
-                    cur = intersect(&live);
-                }
-                Stmt::For(_) | Stmt::While(_) => {
-                    let (body, orelse) = match s {
-                        Stmt::For(f) => (&f.body, &f.orelse),
-                        Stmt::While(w) => (&w.body, &w.orelse),
-                        _ => unreachable!(),
-                    };
-                    let head = minus(&cur, &all_deletes(body, self.tracked));
-                    self.loop_breaks.push(Vec::new());
-                    self.walk(body, head.clone());
-                    let breaks = self.loop_breaks.pop().unwrap_or_default();
-                    let (m_else, l_else) = self.walk(orelse, head);
-                    let mut exits: Vec<NameSet> = if l_else { vec![m_else] } else { Vec::new() };
-                    exits.extend(breaks);
-                    if exits.is_empty() {
-                        return (cur, false);
-                    }
-                    cur = intersect(&exits);
-                }
-                Stmt::Try(t) => {
-                    let ret_mark = self.returns.len();
-                    let body_dels = all_deletes(&t.body, self.tracked);
-                    let h_start = minus(&cur, &body_dels);
-                    let (m_body, l_body) = self.walk(&t.body, cur.clone());
-                    let (m_else, l_else) = if l_body { self.walk(&t.orelse, m_body) } else { (m_body, false) };
-                    let mut ends: Vec<(NameSet, bool)> = vec![(m_else, l_else)];
-                    for h in &t.handlers {
-                        ends.push(self.walk(&h.body, h_start.clone()));
-                    }
-                    let live: Vec<NameSet> = ends.into_iter().filter(|(_, ok)| *ok).map(|(m, _)| m).collect();
-                    if t.finalbody.is_empty() {
-                        if live.is_empty() {
-                            return (cur, false);
-                        }
-                        cur = intersect(&live);
-                    } else {
-                        let fin_dels = all_deletes(&t.finalbody, self.tracked);
-                        if !fin_dels.is_empty() {
-                            for r in &mut self.returns[ret_mark..] {
-                                *r = minus(r, &fin_dels);
-                            }
-                        }
-                        if live.is_empty() {
-                            self.walk(&t.finalbody, h_start);
-                            return (cur, false);
-                        }
-                        let (c, ok) = self.walk(&t.finalbody, intersect(&live));
-                        cur = c;
-                        if !ok {
-                            return (cur, false);
-                        }
-                    }
-                }
-                Stmt::With(w) => {
-                    let base = minus(&cur, &all_deletes(&w.body, self.tracked));
-                    let (m_body, l_body) = self.walk(&w.body, cur.clone());
-                    cur = if l_body { base.iter().filter(|n| m_body.contains(*n)).copied().collect() } else { base };
-                }
-                Stmt::Match(m) => {
-                    let mut ends: Vec<(NameSet, bool)> =
-                        m.cases.iter().map(|c| self.walk(&c.body, cur.clone())).collect();
-                    let exhaustive = m.cases.iter().any(|c| c.guard.is_none() && is_irrefutable(&c.pattern));
-                    if !exhaustive {
-                        ends.push((cur.clone(), true));
-                    }
-                    let live: Vec<NameSet> = ends.into_iter().filter(|(_, ok)| *ok).map(|(m, _)| m).collect();
-                    if live.is_empty() {
-                        return (cur, false);
-                    }
-                    cur = intersect(&live);
-                }
-                Stmt::Delete(d) => {
-                    let dels: NameSet = d
-                        .targets
-                        .iter()
-                        .filter_map(|t| match t {
-                            Expr::Name(x) if self.tracked.contains(&x.id) => Some(x.id),
-                            _ => None,
-                        })
-                        .collect();
-                    if !dels.is_empty() {
-                        cur = minus(&cur, &dels);
-                    }
-                }
-                _ => {
-                    let writes = stmt_writes(s, self.tracked);
-                    if !writes.is_empty() {
-                        cur.extend(writes);
-                    }
-                }
+                meet(ends)
+            }
+            Stmt::Delete(d) => {
+                let dels: NameSet = d
+                    .targets
+                    .iter()
+                    .filter_map(|t| match t {
+                        Expr::Name(x) if self.tracked.contains(&x.id) => Some(x.id),
+                        _ => None,
+                    })
+                    .collect();
+                Some(if dels.is_empty() { cur } else { minus(&cur, &dels) })
+            }
+            _ => {
+                cur.extend(stmt_writes(s, self.tracked));
+                Some(cur)
             }
         }
-        (cur, true)
+    }
+
+    /// Return the names surely written after a loop with `body` and `orelse`, which leaves
+    /// through its `else` clause or a `break`. Its body may run any number of times, so it
+    /// writes nothing surely, and a name it deletes is not surely written at the loop head.
+    fn walk_loop(&mut self, body: &[Stmt], orelse: &[Stmt], cur: &NameSet) -> Option<NameSet> {
+        let head = minus(cur, &all_deletes(body, self.tracked));
+        self.loop_breaks.push(Vec::new());
+        self.walk(body, head.clone());
+        let breaks = self.loop_breaks.pop().unwrap_or_default();
+        let m_else = self.walk(orelse, head);
+        meet(std::iter::once(m_else).chain(breaks.into_iter().map(Some)))
+    }
+
+    /// Return the names surely written after `try` statement `t`.
+    ///
+    /// A handler may start after any part of the body ran, so it starts from `cur` without the
+    /// names the body deletes. The `finally` block runs after every path, and a name it deletes
+    /// is removed from the sets of the `return`s inside the statement.
+    fn walk_try(&mut self, t: &Try, cur: &NameSet) -> Option<NameSet> {
+        let ret_mark = self.returns.len();
+        let h_start = minus(cur, &all_deletes(&t.body, self.tracked));
+        let m_body = self.walk(&t.body, cur.clone());
+        let mut ends: Vec<Option<NameSet>> = vec![m_body.and_then(|m| self.walk(&t.orelse, m))];
+        for h in &t.handlers {
+            ends.push(self.walk(&h.body, h_start.clone()));
+        }
+        if t.finalbody.is_empty() {
+            return meet(ends);
+        }
+        let fin_dels = all_deletes(&t.finalbody, self.tracked);
+        if !fin_dels.is_empty() {
+            for r in &mut self.returns[ret_mark..] {
+                *r = minus(r, &fin_dels);
+            }
+        }
+        let Some(live) = meet(ends) else {
+            self.walk(&t.finalbody, h_start);
+            return None;
+        };
+        self.walk(&t.finalbody, live)
     }
 }
 
@@ -548,11 +543,9 @@ pub fn class_must_attrs(body: &[Stmt]) -> NameSet {
 /// is always an under-approximation of the guaranteed writes. A later `del` removes a name.
 pub fn must_assigned(stmts: &[Stmt], tracked: &NameSet) -> NameSet {
     let mut w = MustWrites { tracked, returns: Vec::new(), loop_breaks: Vec::new() };
-    let (end_must, falls_through) = w.walk(stmts, NameSet::default());
+    let end = w.walk(stmts, NameSet::default());
     let mut exits = w.returns;
-    if falls_through {
-        exits.push(end_must);
-    }
+    exits.extend(end);
     if exits.is_empty() { NameSet::default() } else { intersect(&exits) }
 }
 

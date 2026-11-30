@@ -1,4 +1,4 @@
-//! Layer 5 of the interpreter: expressions. `eval` dispatches on the expression's kind; names,
+//! Layer 6 of the interpreter: expressions. `eval` dispatches on the expression's kind; names,
 //! lambdas, calls, literals and containers, conditional and boolean expressions, `await`,
 //! `yield` and comprehensions live here.
 
@@ -6,7 +6,7 @@ use crate::model::{EMPTY, FuncId, SiteKind, TokId, ValBuilder, Vals};
 use crate::name;
 use crate::stubs::{Kws, MUTATOR_KINDS, boxes_of, holds_box};
 use crate::syntax::Name;
-use crate::syntax::ast::{Call, Comprehension, Ctx, Expr, Lambda, Pos};
+use crate::syntax::ast::{Call, Comprehension, Ctx, Expr, IfExp, Lambda, Pos};
 use crate::syntax::walk::NodeRef;
 
 use super::base::Interp;
@@ -25,30 +25,8 @@ impl<'a> Interp<'a> {
             }
             Expr::Lambda(l) => self.e_lambda(l),
             Expr::Call(c) => self.e_call_with(e, c, true),
-            Expr::IfExp(x) => {
-                self.eval_discard(&x.test);
-                self.weakly(|it| {
-                    let b = it.eval(&x.body);
-                    let o = it.eval(&x.orelse);
-                    it.u(b, o)
-                })
-            }
-            Expr::BoolOp(x) => {
-                let mut out = ValBuilder::new();
-                if let Some(first) = x.values.first() {
-                    let v = self.eval(first);
-                    out.push(v);
-                }
-                if x.values.len() > 1 {
-                    self.weakly(|it| {
-                        for v in &x.values[1..] {
-                            let r = it.eval(v);
-                            out.push(r);
-                        }
-                    });
-                }
-                out.finish(&mut self.state.values)
-            }
+            Expr::IfExp(x) => self.e_if_exp(x),
+            Expr::BoolOp(x) => self.e_bool_op(&x.values),
             Expr::NamedExpr(x) => {
                 // the binding is weak, since it may sit in a branch
                 let v = self.eval(&x.value);
@@ -68,44 +46,13 @@ impl<'a> Interp<'a> {
                 self.u(u, b)
             }
             Expr::Tuple(x) => self.union_of(&x.elts), // immutable: no Box needed
-            Expr::Dict(d) => {
-                // the keys, and those of **other, become the box's keys
-                let bx = self.new_box(name!("dict"), e);
-                let mut out = ValBuilder::new();
-                out.push(bx);
-                let mut keys = ValBuilder::new();
-                for (k, v) in d.keys.iter().zip(&d.values) {
-                    let r = match k {
-                        None => {
-                            // {**other}
-                            let x = self.eval(v);
-                            let ks = self.state.dict_keys(x);
-                            keys.push(ks);
-                            self.state.deref(x)
-                        }
-                        Some(k) => {
-                            let ks = self.eval(k);
-                            keys.push(ks);
-                            self.eval(v)
-                        }
-                    };
-                    out.push(r);
-                }
-                let keys = keys.finish(&mut self.state.values);
-                self.state.add_dict_keys(bx, keys);
-                out.finish(&mut self.state.values)
-            }
+            Expr::Dict(d) => self.e_dict(e, &d.keys, &d.values),
             Expr::Starred(s) => {
                 // [*xs]: the elements of xs
                 let v = self.eval(&s.value);
                 self.state.elements(v)
             }
-            Expr::Await(a) => {
-                let v = self.eval(&a.value);
-                let site = self.site(e, SiteKind::Op);
-                let (found, out) = self.invoke_dunder(v, name!("__await__"), &[], site);
-                if found { out } else { v }
-            }
+            Expr::Await(a) => self.e_await(e, &a.value),
             Expr::Yield(y) => {
                 let v = match &y.value {
                     Some(x) => self.eval(x),
@@ -133,12 +80,7 @@ impl<'a> Interp<'a> {
             }
             Expr::DictComp(c) => {
                 let b = self.new_box(name!("dict"), e);
-                let out = self.run_comp(c.pos, &c.generators, |it| {
-                    let k = it.eval(&c.key);
-                    it.state.add_dict_keys(b, k);
-                    it.eval(&c.value)
-                });
-                self.u(out, b)
+                self.e_dict_comp(b, c.pos, &c.generators, &c.key, &c.value)
             }
             Expr::Attribute(a) => self.e_attribute(e, a),
             Expr::Subscript(s) => self.e_subscript(e, s),
@@ -160,6 +102,83 @@ impl<'a> Interp<'a> {
                 EMPTY
             }
         }
+    }
+
+    /// Evaluate `body if test else orelse`: either branch may run, so both bind weakly.
+    fn e_if_exp(&mut self, x: &IfExp) -> Vals {
+        self.eval_discard(&x.test);
+        self.weakly(|it| {
+            let b = it.eval(&x.body);
+            let o = it.eval(&x.orelse);
+            it.u(b, o)
+        })
+    }
+
+    /// Evaluate `a and b ...` or `a or b ...` (operands `values`): any operand may be the
+    /// result, and the ones after the first may not run, so they bind weakly.
+    fn e_bool_op(&mut self, values: &[Expr]) -> Vals {
+        let mut out = ValBuilder::new();
+        if let Some(first) = values.first() {
+            let v = self.eval(first);
+            out.push(v);
+        }
+        if values.len() > 1 {
+            self.weakly(|it| {
+                for v in &values[1..] {
+                    let r = it.eval(v);
+                    out.push(r);
+                }
+            });
+        }
+        out.finish(&mut self.state.values)
+    }
+
+    /// Evaluate dict display `e` with `keys` and `values` (a None key is `**other`): a new dict
+    /// box, joined with the values, whose keys and those of each `other` become the box's keys.
+    fn e_dict(&mut self, e: &Expr, keys: &[Option<Expr>], values: &[Expr]) -> Vals {
+        let bx = self.new_box(name!("dict"), e);
+        let mut out = ValBuilder::new();
+        out.push(bx);
+        let mut all_keys = ValBuilder::new();
+        for (k, v) in keys.iter().zip(values) {
+            let r = match k {
+                None => {
+                    let x = self.eval(v);
+                    let ks = self.state.dict_keys(x);
+                    all_keys.push(ks);
+                    self.state.deref(x)
+                }
+                Some(k) => {
+                    let ks = self.eval(k);
+                    all_keys.push(ks);
+                    self.eval(v)
+                }
+            };
+            out.push(r);
+        }
+        let all_keys = all_keys.finish(&mut self.state.values);
+        self.state.add_dict_keys(bx, all_keys);
+        out.finish(&mut self.state.values)
+    }
+
+    /// Evaluate `await value` (expression `e`): the result of `value.__await__()`, or `value`
+    /// itself when it has no `__await__`.
+    fn e_await(&mut self, e: &Expr, value: &Expr) -> Vals {
+        let v = self.eval(value);
+        let site = self.site(e, SiteKind::Op);
+        let (found, out) = self.invoke_dunder(v, name!("__await__"), &[], site);
+        if found { out } else { v }
+    }
+
+    /// Evaluate a dict comprehension `{key: value for ...}` at `pos`, whose dict is box `b`: the
+    /// box joined with the values, whose keys become the box's keys.
+    fn e_dict_comp(&mut self, b: Vals, pos: Pos, generators: &[Comprehension], key: &Expr, value: &Expr) -> Vals {
+        let out = self.run_comp(pos, generators, |it| {
+            let k = it.eval(key);
+            it.state.add_dict_keys(b, k);
+            it.eval(value)
+        });
+        self.u(out, b)
     }
 
     /// Evaluate `e` if it is present; `None` gives `EMPTY`.

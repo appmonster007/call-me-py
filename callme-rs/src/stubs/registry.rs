@@ -144,6 +144,25 @@ pub const MAX_PARTIAL_ARGS: usize = 4;
 /// Nesting of tokens inside a partial's arguments.
 pub const MAX_PARTIAL_DEPTH: u32 = 3;
 
+/// The arguments of one call as the interpreter passes them down while it dispatches the call.
+///
+/// `Args` owns the same parts, dereferenced, for a stub.
+///
+/// ```text
+/// pos     values of the positional arguments, in order
+/// star    values passed through `*args`, or None when the call has no `*` argument
+/// kws     values of the keyword arguments, by name
+/// kwstar  values passed through `**kwargs`, or None when the call has no `**` argument
+/// ```
+#[derive(Clone, Copy, Debug)]
+#[allow(missing_docs)]
+pub struct CallArgs<'a> {
+    pub pos: &'a [Vals],
+    pub star: Option<Vals>,
+    pub kws: &'a Kws,
+    pub kwstar: Option<Vals>,
+}
+
 /// Abstract arguments of one stub call, with the token's bound arguments prepended.
 ///
 /// Containers are already dereferenced, so an argument's value includes everything stored

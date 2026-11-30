@@ -114,7 +114,7 @@ class NameLayer(BaseLayer, ABC):
         no other binding of `name` and no callee write to it can have happened since, on any
         path that reaches here. Then the closures in `env[name]` are all the values the name
         can have at runtime, and a call through it may strongly kill what they must write
-        (`CallLayer.apply`, docs/analysis.md §6).
+        (`ApplyLayer.apply`, docs/analysis.md §6).
         """
         if not (self.flow and name in self.info.def_names and not self.class_stack
                 and not (self.comp_stack and self._comp_key(name) is not None)):

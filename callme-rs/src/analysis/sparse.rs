@@ -20,13 +20,11 @@
 //! `SparseCache` is transient per `solve_worklist` run (owned by `Deps`); it is never copied,
 //! saved or compared.
 
-use rustc_hash::{FxHashMap, FxHashSet};
-
-use crate::model::{ClassId, FuncId, NodeId, TokId, Vals};
+use crate::model::{NodeId, Vals};
 use crate::syntax::Name;
 
-use super::deps::DepKey;
-use super::state::{Env, Key};
+use super::readers::{DepKey, KeyTables};
+use super::state::Env;
 
 /// Minimum top-level statement count to enable sparse statement caching for a body.
 pub const SPARSE_MIN_STMTS: usize = 8;
@@ -42,97 +40,6 @@ pub struct StmtSub {
     pub plan: PlanId,
     /// zero-based index into `FuncInfo::body`
     pub idx: u32,
-}
-
-/// Compact subscriber set for one dependency key in `SparseCache`.
-///
-/// Mirrors `deps::Readers`: stores a single subscriber inline, promotes to a small contiguous
-/// `Vec` up to 16 entries, and adds an `FxHashSet` for O(1) deduplication above that.
-#[derive(Clone, Debug)]
-enum Subs {
-    /// one subscriber stored inline
-    One(StmtSub),
-    /// 2..=16 subscribers
-    Small(Vec<StmtSub>),
-    /// >16 subscribers with hash set for O(1) dedup
-    Large {
-        /// dense iteration list
-        list: Vec<StmtSub>,
-        /// deduplication set
-        set: FxHashSet<StmtSub>,
-    },
-}
-
-impl Subs {
-    /// Insert `sub` unless already present.
-    #[inline]
-    fn insert(&mut self, sub: StmtSub) {
-        match self {
-            Subs::One(s) => {
-                if *s != sub {
-                    *self = Subs::Small(vec![*s, sub]);
-                }
-            }
-            Subs::Small(v) => {
-                if v.last() == Some(&sub) || v.contains(&sub) {
-                    return;
-                }
-                v.push(sub);
-                if v.len() > 16 {
-                    let list = std::mem::take(v);
-                    let set: FxHashSet<StmtSub> = list.iter().copied().collect();
-                    *self = Subs::Large { list, set };
-                }
-            }
-            Subs::Large { list, set } => {
-                if list.last() == Some(&sub) {
-                    return;
-                }
-                if set.insert(sub) {
-                    list.push(sub);
-                }
-            }
-        }
-    }
-
-    /// Return the subscribed statements as a contiguous slice.
-    #[inline]
-    fn as_slice(&self) -> &[StmtSub] {
-        match self {
-            Subs::One(s) => std::slice::from_ref(s),
-            Subs::Small(v) => v,
-            Subs::Large { list, .. } => list,
-        }
-    }
-}
-
-/// Insert `sub` into a dense handle-indexed subscriber vector at `id`.
-#[inline]
-fn record_dense<K: Key>(slots: &mut Vec<Option<Subs>>, id: K, sub: StmtSub) {
-    let i = id.index();
-    if i >= slots.len() {
-        slots.resize(i + 1, None);
-    }
-    match &mut slots[i] {
-        Some(s) => s.insert(sub),
-        slot @ None => *slot = Some(Subs::One(sub)),
-    }
-}
-
-/// Insert `sub` into a composite `(K, Name)` subscriber map.
-#[inline]
-fn record_named<K: Copy + Eq + std::hash::Hash>(
-    map: &mut FxHashMap<(K, Name), Subs>,
-    id: K,
-    name: Name,
-    sub: StmtSub,
-) {
-    match map.get_mut(&(id, name)) {
-        Some(s) => s.insert(sub),
-        None => {
-            map.insert((id, name), Subs::One(sub));
-        }
-    }
 }
 
 /// Cached local dependencies and environment effects of one top-level statement.
@@ -210,49 +117,17 @@ impl NodePlan {
 
 /// Per-solve reverse dependency tables mapping `DepKey`s to subscribed statements.
 ///
-/// Mirrors the layout of `deps::Deps` so `Deps::read`, `Deps::read_mro`, `Deps::merge_heap` and
-/// `Deps::mark_grew` can forward statement-level reads and invalidations with minimal overhead.
-/// Subscriptions are append-only across revisits, keeping skipped `DispatchCache` reads subscribed.
+/// `deps::Deps` records each read in `tables` too while a statement of a sparse body runs.
+/// Subscriptions are append-only across revisits, so a statement whose reads were skipped by
+/// the `DispatchCache` stays subscribed to them.
 #[derive(Clone, Debug, Default)]
 pub struct SparseCache {
     /// arena of node plans, addressed by `PlanId`
     plans: Vec<NodePlan>,
     /// dense map `NodeId -> PlanId`
     by_node: Vec<Option<PlanId>>,
-    /// dense subscriber tables for single-id keys
-    ret: Vec<Option<Subs>>,
-    /// full-env FI subscribers
-    env: Vec<Option<Subs>>,
-    /// widened entry subscribers
-    entry: Vec<Option<Subs>>,
-    /// side-effect write subscribers
-    writes: Vec<Option<Subs>>,
-    /// function context-set subscribers
-    contexts: Vec<Option<Subs>>,
-    /// whole-function extern subscribers
-    extern_: Vec<Option<Subs>>,
-    /// closure default subscribers
-    defaults: Vec<Option<Subs>>,
-    /// whole-class attribute-set subscribers
-    cls_all: Vec<Option<Subs>>,
-    /// per-class hierarchy subscribers
-    hierarchy: Vec<Option<Subs>>,
-    /// whole-instance attribute-set subscribers
-    inst_all: Vec<Option<Subs>>,
-    /// heap box subscribers
-    heap: Vec<Option<Subs>>,
-    /// builtin-container-base presence subscribers
-    builtin_bases: Option<Subs>,
-    /// composite `(NodeId, Name)` subscribers for `EnvVar`
-    env_var: FxHashMap<(NodeId, Name), Subs>,
-    /// composite `(FuncId, Name)` subscribers for `FuncEnv`
-    func_env: FxHashMap<(FuncId, Name), Subs>,
-    /// composite `(FuncId, Name)` subscribers for `ExternVar`
-    extern_var: FxHashMap<(FuncId, Name), Subs>,
-    /// composite `(ClassId, Name)` subscribers for `ClassAttr`
-    class_attr: FxHashMap<(ClassId, Name), Subs>,
-    /// composite `(TokId, Name)` subscribers for `InstAttr`
-    inst_attr: FxHashMap<(TokId, Name), Subs>,
+    /// the statements that read each key
+    pub(super) tables: KeyTables<StmtSub>,
 }
 
 impl SparseCache {
@@ -284,98 +159,13 @@ impl SparseCache {
         &mut self.plans[id.0 as usize]
     }
 
-    /// Record that statement `sub` read the merged MRO classes `merged`.
-    #[inline]
-    pub fn read_mro(&mut self, merged: &[ClassId], sub: StmtSub) {
-        for &c in merged {
-            record_dense(&mut self.hierarchy, c, sub);
-        }
-    }
-
-    /// Record that statement `sub` observed whether any class has a builtin container base.
-    #[inline]
-    pub fn read_builtin_bases(&mut self, sub: StmtSub) {
-        match &mut self.builtin_bases {
-            Some(s) => s.insert(sub),
-            slot @ None => *slot = Some(Subs::One(sub)),
-        }
-    }
-
-    /// Record that statement `sub` reads `key`.
-    #[inline]
-    pub fn read(&mut self, key: DepKey, sub: StmtSub) {
-        match key {
-            DepKey::Ret(n) => record_dense(&mut self.ret, n, sub),
-            DepKey::Env(n) => record_dense(&mut self.env, n, sub),
-            DepKey::Entry(n) => record_dense(&mut self.entry, n, sub),
-            DepKey::Writes(n) => record_dense(&mut self.writes, n, sub),
-            DepKey::Contexts(f) => record_dense(&mut self.contexts, f, sub),
-            DepKey::Extern(f) => record_dense(&mut self.extern_, f, sub),
-            DepKey::Defaults(t) => record_dense(&mut self.defaults, t, sub),
-            DepKey::Class(c) => record_dense(&mut self.cls_all, c, sub),
-            DepKey::Hierarchy(c) => record_dense(&mut self.hierarchy, c, sub),
-            DepKey::Inst(t) => record_dense(&mut self.inst_all, t, sub),
-            DepKey::Heap(b) => record_dense(&mut self.heap, b, sub),
-            DepKey::BuiltinBases => self.read_builtin_bases(sub),
-            DepKey::ClassAttr(c, name) => record_named(&mut self.class_attr, c, name, sub),
-            DepKey::InstAttr(t, name) => record_named(&mut self.inst_attr, t, name, sub),
-            DepKey::EnvVar(n, name) => record_named(&mut self.env_var, n, name, sub),
-            DepKey::FuncEnv(f, name) => record_named(&mut self.func_env, f, name, sub),
-            DepKey::ExternVar(f, name) => record_named(&mut self.extern_var, f, name, sub),
-        }
-    }
-
-    /// Move all statement subscribers of collapsed container `old` onto representative `rep`.
-    pub fn merge_heap(&mut self, old: TokId, rep: TokId) {
-        let Some(slot) = self.heap.get_mut(old.index()).and_then(Option::take) else {
-            return;
-        };
-        let i = rep.index();
-        if i >= self.heap.len() {
-            self.heap.resize(i + 1, None);
-        }
-        match &mut self.heap[i] {
-            None => self.heap[i] = Some(slot),
-            Some(dst) => {
-                for &sub in slot.as_slice() {
-                    dst.insert(sub);
-                }
-            }
-        }
-    }
-
     /// Mark every statement subscribed to `key` dirty in its `NodePlan`.
     #[inline]
     pub fn mark_grew(&mut self, key: DepKey) {
         if self.plans.is_empty() {
             return;
         }
-        let subs = match key {
-            DepKey::Ret(n) => self.ret.get(n.index()).and_then(Option::as_ref),
-            DepKey::Env(n) => self.env.get(n.index()).and_then(Option::as_ref),
-            DepKey::EnvVar(n, name) => (!self.env_var.is_empty()).then(|| self.env_var.get(&(n, name))).flatten(),
-            DepKey::Entry(n) => self.entry.get(n.index()).and_then(Option::as_ref),
-            DepKey::Writes(n) => self.writes.get(n.index()).and_then(Option::as_ref),
-            DepKey::Contexts(f) => self.contexts.get(f.index()).and_then(Option::as_ref),
-            DepKey::FuncEnv(f, name) => (!self.func_env.is_empty()).then(|| self.func_env.get(&(f, name))).flatten(),
-            DepKey::Extern(f) => self.extern_.get(f.index()).and_then(Option::as_ref),
-            DepKey::ExternVar(f, name) => {
-                (!self.extern_var.is_empty()).then(|| self.extern_var.get(&(f, name))).flatten()
-            }
-            DepKey::Defaults(t) => self.defaults.get(t.index()).and_then(Option::as_ref),
-            DepKey::Class(c) => self.cls_all.get(c.index()).and_then(Option::as_ref),
-            DepKey::ClassAttr(c, name) => {
-                (!self.class_attr.is_empty()).then(|| self.class_attr.get(&(c, name))).flatten()
-            }
-            DepKey::Hierarchy(c) => self.hierarchy.get(c.index()).and_then(Option::as_ref),
-            DepKey::BuiltinBases => self.builtin_bases.as_ref(),
-            DepKey::Inst(t) => self.inst_all.get(t.index()).and_then(Option::as_ref),
-            DepKey::InstAttr(t, name) => {
-                (!self.inst_attr.is_empty()).then(|| self.inst_attr.get(&(t, name))).flatten()
-            }
-            DepKey::Heap(b) => self.heap.get(b.index()).and_then(Option::as_ref),
-        };
-        let Some(subs) = subs else {
+        let Some(subs) = self.tables.find(key) else {
             return;
         };
         for &sub in subs.as_slice() {

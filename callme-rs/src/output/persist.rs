@@ -192,6 +192,18 @@ fn site_key(s: &Json) -> SiteKey {
     (st(0), n(1), n(2), st(3), st(4))
 }
 
+/// Return the two-item row `[a, b]`.
+fn pair(a: impl Into<Json>, b: Json) -> Json {
+    Json::List(vec![a.into(), b])
+}
+
+/// Return the strings `items` as a sorted list.
+fn sorted_strs<'s>(items: impl IntoIterator<Item = &'s str>) -> Json {
+    let mut v: Vec<&str> = items.into_iter().collect();
+    v.sort_unstable();
+    Json::List(v.into_iter().map(Json::from).collect())
+}
+
 /// Encode `state` as a "callme-state" document.
 ///
 /// prog  the program, which names the functions and classes by uid
@@ -200,12 +212,14 @@ pub fn state_to_json(state: &State, prog: &Program) -> Json {
         return state_to_json(&state.copy(), prog);
     }
     let mut enc = Encoder { state, prog, rows: Vec::new(), ids: FxHashMap::default() };
+    let cuid = |c: ClassId| prog.class_sym(c).uid();
+    let fuid = |f: FuncId| prog.func_sym(f).uid();
+    // The tables are encoded in the order of the document, which numbers the values.
     let order: Vec<Json> = state.order.iter().map(|&n| enc.node(n).into()).collect();
-    let envs: Vec<Json> = state.envs.iter().map(|(n, e)| Json::List(vec![enc.node(n).into(), enc.env(e)])).collect();
-    let ret: Vec<Json> = state.ret.iter().map(|(n, &v)| Json::List(vec![enc.node(n).into(), enc.toks(v)])).collect();
-    let entry: Vec<Json> = state.entry.iter().map(|(n, e)| Json::List(vec![enc.node(n).into(), enc.env(e)])).collect();
-    let defaults: Vec<Json> =
-        state.defaults.iter().map(|(t, e)| Json::List(vec![enc.tok(t).into(), enc.env(e)])).collect();
+    let envs: Vec<Json> = state.envs.iter().map(|(n, e)| pair(enc.node(n), enc.env(e))).collect();
+    let ret: Vec<Json> = state.ret.iter().map(|(n, &v)| pair(enc.node(n), enc.toks(v))).collect();
+    let entry: Vec<Json> = state.entry.iter().map(|(n, e)| pair(enc.node(n), enc.env(e))).collect();
+    let defaults: Vec<Json> = state.defaults.iter().map(|(t, e)| pair(enc.tok(t), enc.env(e))).collect();
     let mut edges: Vec<(usize, SiteKey, usize, Json)> = state
         .edges
         .iter()
@@ -218,69 +232,29 @@ pub fn state_to_json(state: &State, prog: &Program) -> Json {
         .collect();
     edges.sort_by(|a, b| (a.0, &a.1, a.2).cmp(&(b.0, &b.1, b.2)));
     let edges: Vec<Json> = edges.into_iter().map(|(c, _, t, s)| Json::List(vec![c.into(), s, t.into()])).collect();
-    let class_attrs: Vec<Json> =
-        state.class_attrs.iter().map(|(c, e)| Json::List(vec![prog.class_sym(c).uid().into(), enc.env(e)])).collect();
-    let class_must: Vec<Json> = state
-        .class_must
-        .iter()
-        .map(|(c, m)| {
-            let mut names: Vec<&str> = m.iter().map(|n| n.as_str()).collect();
-            names.sort_unstable();
-            Json::List(vec![prog.class_sym(c).uid().into(), Json::List(names.into_iter().map(Json::from).collect())])
-        })
-        .collect();
-    let inst_attrs: Vec<Json> =
-        state.inst_attrs.iter().map(|(i, e)| Json::List(vec![enc.tok(i).into(), enc.env(e)])).collect();
-    let heap: Vec<Json> = state.heap.iter().map(|(b, &v)| Json::List(vec![enc.tok(b).into(), enc.toks(v)])).collect();
-    let extern_: Vec<Json> =
-        state.extern_.iter().map(|(f, e)| Json::List(vec![prog.func_sym(f).uid().into(), enc.env(e)])).collect();
+    let class_attrs: Vec<Json> = state.class_attrs.iter().map(|(c, e)| pair(cuid(c), enc.env(e))).collect();
+    let class_must: Vec<Json> =
+        state.class_must.iter().map(|(c, m)| pair(cuid(c), sorted_strs(m.iter().map(|n| n.as_str())))).collect();
+    let inst_attrs: Vec<Json> = state.inst_attrs.iter().map(|(i, e)| pair(enc.tok(i), enc.env(e))).collect();
+    let heap: Vec<Json> = state.heap.iter().map(|(b, &v)| pair(enc.tok(b), enc.toks(v))).collect();
+    let extern_: Vec<Json> = state.extern_.iter().map(|(f, e)| pair(fuid(f), enc.env(e))).collect();
     let writes: Vec<Json> = state
         .writes
         .iter()
         .map(|(n, ws)| {
             let mut owners: Vec<(&FuncId, &crate::analysis::Env)> = ws.iter().collect();
-            owners.sort_by(|a, b| prog.func_sym(*a.0).uid().cmp(prog.func_sym(*b.0).uid()));
-            let items: Vec<Json> =
-                owners.into_iter().map(|(f, e)| Json::List(vec![prog.func_sym(*f).uid().into(), enc.env(e)])).collect();
-            Json::List(vec![enc.node(n).into(), Json::List(items)])
+            owners.sort_by(|a, b| fuid(*a.0).cmp(fuid(*b.0)));
+            let items: Vec<Json> = owners.into_iter().map(|(&f, e)| pair(fuid(f), enc.env(e))).collect();
+            pair(enc.node(n), Json::List(items))
         })
         .collect();
-    let bases: Vec<Json> = state
-        .bases
-        .iter()
-        .map(|(c, bs)| {
-            Json::List(vec![
-                prog.class_sym(c).uid().into(),
-                Json::List(
-                    bs.iter()
-                        .map(|slot| {
-                            Json::List(
-                                slot.iter().map(|b| b.map_or(Json::Null, |b| prog.class_sym(b).uid().into())).collect(),
-                            )
-                        })
-                        .collect(),
-                ),
-            ])
-        })
-        .collect();
-    let metaclasses: Vec<Json> = state
-        .metaclasses
-        .iter()
-        .map(|(c, ms)| {
-            let mut uids: Vec<&str> = ms.iter().map(|&m| prog.class_sym(m).uid()).collect();
-            uids.sort_unstable();
-            Json::List(vec![prog.class_sym(c).uid().into(), Json::List(uids.into_iter().map(Json::from).collect())])
-        })
-        .collect();
-    let builtin_bases: Vec<Json> = state
-        .builtin_bases
-        .iter()
-        .map(|(c, ks)| {
-            let mut kinds: Vec<&str> = ks.iter().map(|k| k.as_str()).collect();
-            kinds.sort_unstable();
-            Json::List(vec![prog.class_sym(c).uid().into(), Json::List(kinds.into_iter().map(Json::from).collect())])
-        })
-        .collect();
+    let slot_row = |slot: &Slot| Json::List(slot.iter().map(|b| b.map_or(Json::Null, |b| cuid(b).into())).collect());
+    let bases: Vec<Json> =
+        state.bases.iter().map(|(c, bs)| pair(cuid(c), Json::List(bs.iter().map(slot_row).collect()))).collect();
+    let metaclasses: Vec<Json> =
+        state.metaclasses.iter().map(|(c, ms)| pair(cuid(c), sorted_strs(ms.iter().map(|&m| cuid(m))))).collect();
+    let builtin_bases: Vec<Json> =
+        state.builtin_bases.iter().map(|(c, ks)| pair(cuid(c), sorted_strs(ks.iter().map(|k| k.as_str())))).collect();
     let mut decos: Vec<(usize, SiteKey, Json)> = state
         .unknown_decos
         .iter()
@@ -291,7 +265,7 @@ pub fn state_to_json(state: &State, prog: &Program) -> Json {
         })
         .collect();
     decos.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let unknown_decos: Vec<Json> = decos.into_iter().map(|(i, _, s)| Json::List(vec![i.into(), s])).collect();
+    let unknown_decos: Vec<Json> = decos.into_iter().map(|(i, _, s)| pair(i, s)).collect();
     obj! {
         "format" => FORMAT,
         "version" => Json::Int(VERSION),
@@ -334,6 +308,8 @@ fn bad(msg: impl Into<String>) -> Error {
 
 /// The state of decoding one document.
 struct Decoder<'p> {
+    /// the program the document is decoded for
+    prog: &'p Program,
     /// function id by uid
     funcs: FxHashMap<&'p str, FuncId>,
     /// class id by uid
@@ -445,6 +421,82 @@ impl Decoder<'_> {
         }
         Ok(out)
     }
+    /// Decode one row of the `values` table into `state`, whose parts are decoded already.
+    fn value(&self, state: &mut State, row: &Json) -> Result<Decoded> {
+        let r = row.items();
+        let kind = r.first().and_then(Json::as_str).unwrap_or_default();
+        if row_len(kind) != Some(r.len()) {
+            return Err(bad(format!("unknown or malformed value row {}", row.compact())));
+        }
+        let is_receiver = |t: &Token| matches!(t, Token::ClassObj(_) | Token::Instance { .. });
+        Ok(match kind {
+            "node" => {
+                let mut params: Vec<(Name, Vals)> = Vec::new();
+                for p in r[2].items() {
+                    let pi = p.items();
+                    let name = pi.first().and_then(Json::as_str).ok_or_else(|| bad("malformed parameter"))?;
+                    params.push((Name::new(name), self.toks(state, pi.get(1).unwrap_or(&Json::Null))?));
+                }
+                let parent = self.opt_node(&r[3])?;
+                let merged = r[4].as_bool().ok_or_else(|| bad("malformed merged flag"))?;
+                Decoded::Node(state.node_of(self.func(&r[1])?, &params, parent, merged))
+            }
+            "clo" => {
+                let depth = r[3].as_int().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad("malformed depth"))?;
+                Decoded::Tok(state.values.closure(self.func(&r[1])?, self.opt_node(&r[2])?, depth))
+            }
+            "builtin" => {
+                let name = r[1].as_str().ok_or_else(|| bad("malformed builtin"))?;
+                let bound = r[2].items().iter().map(|b| self.toks(state, b)).collect::<Result<Vec<Vals>>>()?;
+                let mut bound_kw = Vec::new();
+                for kv in r[3].items() {
+                    let it = kv.items();
+                    let k = it.first().and_then(Json::as_str).ok_or_else(|| bad("malformed keyword"))?;
+                    bound_kw.push((Name::new(k), self.toks(state, it.get(1).unwrap_or(&Json::Null))?));
+                }
+                Decoded::Tok(state.values.tok(Token::Builtin {
+                    name: Name::new(name),
+                    bound: bound.into(),
+                    bound_kw: bound_kw.into(),
+                }))
+            }
+            "class" => Decoded::Tok(state.values.tok(Token::ClassObj(self.cls(&r[1])?))),
+            "inst" => {
+                Decoded::Tok(state.values.tok(Token::Instance { cls: self.cls(&r[1])?, alloc: self.alloc(&r[2])? }))
+            }
+            "box" => {
+                let alloc = self.alloc(&r[2])?.ok_or_else(|| bad("container token without an allocation site"))?;
+                let kind = r[1].as_str().ok_or_else(|| bad("malformed box kind"))?;
+                Decoded::Tok(state.values.tok(Token::Box { kind: Name::new(kind), alloc }))
+            }
+            "bound" => {
+                let f = self.tok(&r[1])?;
+                let recv = self.tok_of(state, &r[2], "receiver", is_receiver)?;
+                Decoded::Tok(state.values.tok(Token::BoundMethod { func: f, receiver: recv }))
+            }
+            "classmethod" => Decoded::Tok(state.values.tok(Token::ClassMethod(self.tok(&r[1])?))),
+            "staticmethod" => Decoded::Tok(state.values.tok(Token::StaticMethod(self.tok(&r[1])?))),
+            "super" => {
+                let recv = self.tok_of(state, &r[2], "receiver", is_receiver)?;
+                Decoded::Tok(state.values.tok(Token::Super { start: self.cls(&r[1])?, receiver: recv }))
+            }
+            "property" => {
+                let fget = self.toks(state, &r[1])?;
+                let fset = self.toks(state, &r[2])?;
+                let fdel = self.toks(state, &r[3])?;
+                Decoded::Tok(state.values.tok(Token::Property { fget, fset, fdel }))
+            }
+            _ => {
+                // "module"
+                let name = r[1].as_str().ok_or_else(|| bad("malformed module"))?;
+                let name = Name::new(name);
+                if self.prog.module(name).is_none() {
+                    return Err(bad(format!("unknown module '{name}'")));
+                }
+                Decoded::Tok(state.values.tok(Token::Module(name)))
+            }
+        })
+    }
 }
 
 /// Return the length a row of kind `kind` must have, or None for an unknown kind.
@@ -461,9 +513,8 @@ fn row_len(kind: &str) -> Option<usize> {
 /// Decode a `state_to_json` document for `prog`.
 ///
 /// Function and class uids are resolved against `prog`. Returns `Error::Value` if the header
-/// is not "callme-state" version 7, if the document was produced for another program or
-/// version of it (the fingerprints differ), or if a row is malformed or names an unknown id.
-#[allow(clippy::too_many_lines)]
+/// is not "callme-state" version `VERSION`, if the document was produced for another program
+/// or version of it (the fingerprints differ), or if a row is malformed or names an unknown id.
 pub fn state_from_json(prog: &Program, doc: &Json) -> Result<State> {
     if doc.get("format").and_then(Json::as_str) != Some(FORMAT)
         || doc.get("version").and_then(Json::as_int) != Some(VERSION)
@@ -481,201 +532,141 @@ pub fn state_from_json(prog: &Program, doc: &Json) -> Result<State> {
     let flow = doc.get("flow_sensitive").and_then(Json::as_bool).ok_or_else(|| bad("missing flow_sensitive"))?;
     let mut state = State::new(max_ctx, Some(prog.fingerprint.clone()), flow);
     let mut d = Decoder {
+        prog,
         funcs: prog.funcs.iter().map(|f| (f.sym.uid(), f.id)).collect(),
         classes: prog.classes.iter().map(|c| (c.sym.uid(), c.id)).collect(),
         vals: Vec::new(),
     };
-    let field = |k: &str| doc.get(k).map(Json::items).unwrap_or_default();
-    let is_receiver = |t: &Token| matches!(t, Token::ClassObj(_) | Token::Instance { .. });
-    for row in field("values") {
-        let r = row.items();
-        let kind = r.first().and_then(Json::as_str).unwrap_or_default();
-        if row_len(kind) != Some(r.len()) {
-            return Err(bad(format!("unknown or malformed value row {}", row.compact())));
-        }
-        let decoded = match kind {
-            "node" => {
-                let mut params: Vec<(Name, Vals)> = Vec::new();
-                for p in r[2].items() {
-                    let pi = p.items();
-                    let name = pi.first().and_then(Json::as_str).ok_or_else(|| bad("malformed parameter"))?;
-                    params.push((Name::new(name), d.toks(&mut state, pi.get(1).unwrap_or(&Json::Null))?));
-                }
-                let parent = d.opt_node(&r[3])?;
-                let merged = r[4].as_bool().ok_or_else(|| bad("malformed merged flag"))?;
-                Decoded::Node(state.node_of(d.func(&r[1])?, &params, parent, merged))
-            }
-            "clo" => {
-                let depth = r[3].as_int().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| bad("malformed depth"))?;
-                Decoded::Tok(state.values.closure(d.func(&r[1])?, d.opt_node(&r[2])?, depth))
-            }
-            "builtin" => {
-                let name = r[1].as_str().ok_or_else(|| bad("malformed builtin"))?;
-                let bound = r[2].items().iter().map(|b| d.toks(&mut state, b)).collect::<Result<Vec<Vals>>>()?;
-                let mut bound_kw = Vec::new();
-                for kv in r[3].items() {
-                    let it = kv.items();
-                    let k = it.first().and_then(Json::as_str).ok_or_else(|| bad("malformed keyword"))?;
-                    bound_kw.push((Name::new(k), d.toks(&mut state, it.get(1).unwrap_or(&Json::Null))?));
-                }
-                Decoded::Tok(state.values.tok(Token::Builtin {
-                    name: Name::new(name),
-                    bound: bound.into(),
-                    bound_kw: bound_kw.into(),
-                }))
-            }
-            "class" => Decoded::Tok(state.values.tok(Token::ClassObj(d.cls(&r[1])?))),
-            "inst" => Decoded::Tok(state.values.tok(Token::Instance { cls: d.cls(&r[1])?, alloc: d.alloc(&r[2])? })),
-            "box" => {
-                let alloc = d.alloc(&r[2])?.ok_or_else(|| bad("container token without an allocation site"))?;
-                let kind = r[1].as_str().ok_or_else(|| bad("malformed box kind"))?;
-                Decoded::Tok(state.values.tok(Token::Box { kind: Name::new(kind), alloc }))
-            }
-            "bound" => {
-                let f = d.tok(&r[1])?;
-                let recv = d.tok_of(&state, &r[2], "receiver", is_receiver)?;
-                Decoded::Tok(state.values.tok(Token::BoundMethod { func: f, receiver: recv }))
-            }
-            "classmethod" => Decoded::Tok(state.values.tok(Token::ClassMethod(d.tok(&r[1])?))),
-            "staticmethod" => Decoded::Tok(state.values.tok(Token::StaticMethod(d.tok(&r[1])?))),
-            "super" => {
-                let recv = d.tok_of(&state, &r[2], "receiver", is_receiver)?;
-                Decoded::Tok(state.values.tok(Token::Super { start: d.cls(&r[1])?, receiver: recv }))
-            }
-            "property" => {
-                let fget = d.toks(&mut state, &r[1])?;
-                let fset = d.toks(&mut state, &r[2])?;
-                let fdel = d.toks(&mut state, &r[3])?;
-                Decoded::Tok(state.values.tok(Token::Property { fget, fset, fdel }))
-            }
-            _ => {
-                // "module"
-                let name = r[1].as_str().ok_or_else(|| bad("malformed module"))?;
-                let name = Name::new(name);
-                if prog.module(name).is_none() {
-                    return Err(bad(format!("unknown module '{name}'")));
-                }
-                Decoded::Tok(state.values.tok(Token::Module(name)))
-            }
-        };
+    for row in field(doc, "values") {
+        let decoded = d.value(&mut state, row)?;
         d.vals.push(decoded);
     }
-    let pair = |x: &Json| -> (Json, Json) {
+    decode_tables(&d, &mut state, doc)?;
+    state.changed = false;
+    Ok(state)
+}
+
+/// Return the items of list field `k` of `doc`, or none when it is missing.
+fn field<'j>(doc: &'j Json, k: &str) -> &'j [Json] {
+    doc.get(k).map(Json::items).unwrap_or_default()
+}
+
+/// Call `f` with the two items of each `[a, b]` pair in list field `k` of `doc`, in order.
+///
+/// A missing item is passed as null, which every decoder rejects where a value is needed.
+fn each_pair(doc: &Json, k: &str, mut f: impl FnMut(&Json, &Json) -> Result<()>) -> Result<()> {
+    for x in field(doc, k) {
         let it = x.items();
-        (it.first().cloned().unwrap_or(Json::Null), it.get(1).cloned().unwrap_or(Json::Null))
-    };
-    for i in field("order") {
+        f(it.first().unwrap_or(&Json::Null), it.get(1).unwrap_or(&Json::Null))?;
+    }
+    Ok(())
+}
+
+/// Return the names in list `ns`, each of which must be a string (`what` names it otherwise).
+fn names(ns: &Json, what: &str) -> Result<NameSet> {
+    ns.items().iter().map(|n| n.as_str().map(Name::new).ok_or_else(|| bad(format!("malformed {what}")))).collect()
+}
+
+/// Fill the tables of the new `state` from `doc`, whose values `d` has decoded.
+///
+/// The nodes of `order` are registered as analysed (not fresh), and the box graph is rebuilt
+/// from the decoded heap. The tables are decoded in a fixed order, as the values they intern
+/// are numbered in that order.
+fn decode_tables(d: &Decoder, state: &mut State, doc: &Json) -> Result<()> {
+    for i in field(doc, "order") {
         let n = d.node(i)?;
         state.register(n);
     }
     state.fresh.clear(); // a saved state's nodes have been analysed
-    for x in field("envs") {
-        let (i, e) = pair(x);
-        let env = d.env(&mut state, &e)?;
-        state.envs.insert(d.node(&i)?, env);
-    }
-    for x in field("ret") {
-        let (i, t) = pair(x);
-        let v = d.toks(&mut state, &t)?;
-        state.ret.insert(d.node(&i)?, v);
-    }
-    for x in field("entry") {
-        let (i, e) = pair(x);
-        let env = d.env(&mut state, &e)?;
-        state.entry.insert(d.node(&i)?, env);
-    }
-    let is_closure = |t: &Token| matches!(t, Token::Closure { .. });
-    for x in field("defaults") {
-        let (i, e) = pair(x);
-        let env = d.env(&mut state, &e)?;
-        let t = d.tok_of(&state, &i, "Closure", is_closure)?;
+    each_pair(doc, "envs", |i, e| {
+        let env = d.env(state, e)?;
+        state.envs.insert(d.node(i)?, env);
+        Ok(())
+    })?;
+    each_pair(doc, "ret", |i, t| {
+        let v = d.toks(state, t)?;
+        state.ret.insert(d.node(i)?, v);
+        Ok(())
+    })?;
+    each_pair(doc, "entry", |i, e| {
+        let env = d.env(state, e)?;
+        state.entry.insert(d.node(i)?, env);
+        Ok(())
+    })?;
+    each_pair(doc, "defaults", |i, e| {
+        let env = d.env(state, e)?;
+        let t = d.tok_of(state, i, "Closure", |t| matches!(t, Token::Closure { .. }))?;
         state.defaults.insert(t, env);
-    }
-    for x in field("edges") {
+        Ok(())
+    })?;
+    for x in field(doc, "edges") {
         let it = x.items();
         if it.len() != 3 {
             return Err(bad("malformed edge"));
         }
         state.edges.insert(Edge { caller: d.node(&it[0])?, site: d.site(&it[1])?, callee: d.node(&it[2])? });
     }
-    for x in field("class_attrs") {
-        let (c, e) = pair(x);
-        let env = d.env(&mut state, &e)?;
-        state.class_attrs.insert(d.cls(&c)?, env);
-    }
-    for x in field("class_must") {
-        let (c, ns) = pair(x);
-        let names = ns
-            .items()
-            .iter()
-            .map(|n| n.as_str().map(Name::new).ok_or_else(|| bad("malformed name")))
-            .collect::<Result<NameSet>>()?;
-        state.class_must.insert(d.cls(&c)?, names);
-    }
-    let is_inst = |t: &Token| matches!(t, Token::Instance { .. });
-    let is_box = |t: &Token| matches!(t, Token::Box { .. });
-    for x in field("inst_attrs") {
-        let (i, e) = pair(x);
-        let env = d.env(&mut state, &e)?;
-        let t = d.tok_of(&state, &i, "Instance", is_inst)?;
+    each_pair(doc, "class_attrs", |c, e| {
+        let env = d.env(state, e)?;
+        state.class_attrs.insert(d.cls(c)?, env);
+        Ok(())
+    })?;
+    each_pair(doc, "class_must", |c, ns| {
+        state.class_must.insert(d.cls(c)?, names(ns, "name")?);
+        Ok(())
+    })?;
+    each_pair(doc, "inst_attrs", |i, e| {
+        let env = d.env(state, e)?;
+        let t = d.tok_of(state, i, "Instance", |t| matches!(t, Token::Instance { .. }))?;
         state.inst_attrs.insert(t, env);
-    }
-    for x in field("heap") {
-        let (i, t) = pair(x);
-        let v = d.toks(&mut state, &t)?;
-        let b = d.tok_of(&state, &i, "Box", is_box)?;
+        Ok(())
+    })?;
+    each_pair(doc, "heap", |i, t| {
+        let v = d.toks(state, t)?;
+        let b = d.tok_of(state, i, "Box", |t| matches!(t, Token::Box { .. }))?;
         state.heap.insert(b, v);
-    }
+        Ok(())
+    })?;
     state.rebuild_box_graph();
-    for x in field("extern") {
-        let (f, e) = pair(x);
-        let env = d.env(&mut state, &e)?;
-        state.extern_.insert(d.func(&f)?, env);
-    }
-    for x in field("writes") {
-        let (i, ws) = pair(x);
+    each_pair(doc, "extern", |f, e| {
+        let env = d.env(state, e)?;
+        state.extern_.insert(d.func(f)?, env);
+        Ok(())
+    })?;
+    each_pair(doc, "writes", |i, ws| {
         let mut w = crate::analysis::Writes::default();
         for fe in ws.items() {
-            let (f, e) = pair(fe);
-            let env = d.env(&mut state, &e)?;
-            w.insert(d.func(&f)?, env);
+            let it = fe.items();
+            let env = d.env(state, it.get(1).unwrap_or(&Json::Null))?;
+            w.insert(d.func(it.first().unwrap_or(&Json::Null))?, env);
         }
-        state.writes.insert(d.node(&i)?, w);
-    }
-    for x in field("bases") {
-        let (c, bs) = pair(x);
-        let slots = bs
-            .items()
-            .iter()
-            .map(|slot| {
-                slot.items()
-                    .iter()
-                    .map(|b| if matches!(b, Json::Null) { Ok(None) } else { d.cls(b).map(Some) })
-                    .collect::<Result<Slot>>()
-            })
-            .collect::<Result<Vec<Slot>>>()?;
-        state.bases.insert(d.cls(&c)?, slots);
-    }
-    for x in field("metaclasses") {
-        let (c, ms) = pair(x);
+        state.writes.insert(d.node(i)?, w);
+        Ok(())
+    })?;
+    each_pair(doc, "bases", |c, bs| {
+        let slot = |slot: &Json| {
+            slot.items()
+                .iter()
+                .map(|b| if matches!(b, Json::Null) { Ok(None) } else { d.cls(b).map(Some) })
+                .collect::<Result<Slot>>()
+        };
+        let slots = bs.items().iter().map(slot).collect::<Result<Vec<Slot>>>()?;
+        state.bases.insert(d.cls(c)?, slots);
+        Ok(())
+    })?;
+    each_pair(doc, "metaclasses", |c, ms| {
         let metas = ms.items().iter().map(|m| d.cls(m)).collect::<Result<Vec<ClassId>>>()?;
-        state.metaclasses.insert(d.cls(&c)?, metas.into_iter().collect());
-    }
-    for x in field("builtin_bases") {
-        let (c, ks) = pair(x);
-        let kinds = ks
-            .items()
-            .iter()
-            .map(|k| k.as_str().map(Name::new).ok_or_else(|| bad("malformed box kind")))
-            .collect::<Result<NameSet>>()?;
-        state.builtin_bases.insert(d.cls(&c)?, kinds);
-    }
-    for x in field("unknown_decos") {
-        let (n, s) = pair(x);
-        state.unknown_decos.insert((d.node(&n)?, d.site(&s)?));
-    }
-    state.changed = false;
-    Ok(state)
+        state.metaclasses.insert(d.cls(c)?, metas.into_iter().collect());
+        Ok(())
+    })?;
+    each_pair(doc, "builtin_bases", |c, ks| {
+        state.builtin_bases.insert(d.cls(c)?, names(ks, "box kind")?);
+        Ok(())
+    })?;
+    each_pair(doc, "unknown_decos", |n, s| {
+        state.unknown_decos.insert((d.node(n)?, d.site(s)?));
+        Ok(())
+    })
 }
 
 /// Write `state` to the file at `path` as a "callme-state" JSON document.

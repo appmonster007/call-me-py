@@ -12,7 +12,7 @@ use std::time::Instant;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::analysis::compare::{NodeKey, TokKey, node_key, tok_key};
-use crate::analysis::deps::DepKey;
+use crate::analysis::readers::DepKey;
 use crate::analysis::trace::SolveTrace;
 use crate::analysis::{SolveOptions, Solver, State, init_state, solve};
 use crate::error::Result;
@@ -173,10 +173,9 @@ impl<'p> Tables<'p> {
             DepKey::Class(c) | DepKey::Hierarchy(c) => {
                 (Target::Class(c), self.prog.class_sym(c).render(self.style).to_owned())
             }
-            DepKey::ClassAttr(c, name) => (
-                Target::ClassAttr(c, name),
-                format!("{}.{name}", self.prog.class_sym(c).render(self.style)),
-            ),
+            DepKey::ClassAttr(c, name) => {
+                (Target::ClassAttr(c, name), format!("{}.{name}", self.prog.class_sym(c).render(self.style)))
+            }
             DepKey::Inst(t) | DepKey::Heap(t) | DepKey::Defaults(t) => {
                 (Target::Tok(tok_key(r.values, t)), r.values.label(self.prog, t, self.style))
             }

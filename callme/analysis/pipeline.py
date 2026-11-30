@@ -123,7 +123,8 @@ def run_passes(prog: Program, passes: Iterable[Pass], facts: Facts | None = None
         facts = Facts(prog.fingerprint)
     else:
         if facts.program != prog.fingerprint:
-            raise ValueError("facts were produced for a different program (or another version of it)")
+            raise ValueError(
+                "facts were produced for a different program (or another version of it)")
         if not inplace:
             facts = facts.copy()
     for p in passes:

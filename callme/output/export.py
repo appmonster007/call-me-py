@@ -122,7 +122,8 @@ def to_dot(cg: CallGraph, contexts: bool = False, returns: bool = False) -> str:
             lines.append(f"  {_q(cg.labels[n])};")
         for e in cg.edges:
             lbl = f"L{e.site.line}"
-            lines.append(f"  {_q(cg.labels[e.caller])} -> {_q(cg.labels[e.callee])} [label={_q(lbl)}];")
+            lines.append(
+                f"  {_q(cg.labels[e.caller])} -> {_q(cg.labels[e.callee])} [label={_q(lbl)}];")
             if returns:
                 lines.append(f"  {_q(cg.labels[e.callee])} -> {_q(cg.labels[e.caller])} "
                              + "[style=dotted, constraint=false];")

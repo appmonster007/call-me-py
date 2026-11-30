@@ -20,8 +20,8 @@ def node_label(node: Node, style: str = "full") -> str:
         return f"{fn}[*]"
     if not c.params:
         return fn
-    parts = ", ".join(
-        f"{n}={{{','.join(sorted({token_label(t, style) for t in toks}))}}}" for n, toks in c.params)
+    parts = ", ".join(f"{n}={{{','.join(sorted({token_label(t, style) for t in toks}))}}}"
+                      for n, toks in c.params)
     return f"{fn}[{parts}]"
 
 

@@ -121,7 +121,8 @@ class Site:
 
     def __post_init__(self) -> None:
         """Cache the hash."""
-        object.__setattr__(self, "_h", hash((self.caller, self.line, self.col, self.text, self.kind)))
+        object.__setattr__(self, "_h",
+                           hash((self.caller, self.line, self.col, self.text, self.kind)))
 
     @override
     def __hash__(self) -> int:

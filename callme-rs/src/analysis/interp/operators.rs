@@ -1,4 +1,4 @@
-//! Layer 6 of the interpreter: operators. The dunders behind binary and unary operators,
+//! Layer 7 of the interpreter: operators. The dunders behind binary and unary operators,
 //! comparisons, subscripts, f-string fields and augmented assignment.
 
 use crate::model::{Alloc, EMPTY, SiteKind, TokId, Token, ValBuilder, Vals};

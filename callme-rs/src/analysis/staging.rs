@@ -13,7 +13,8 @@
 
 use std::hash::Hash;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use indexmap::IndexMap;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::model::{EMPTY, FuncId, NodeId, TokId, Vals, Values};
 use crate::syntax::Name;
@@ -560,5 +561,47 @@ impl LocalEnv {
             }
         }
         self.env
+    }
+}
+
+/// Mutable join of the side-effect `Writes` of several callees, one `LocalEnv` per owner.
+///
+/// `apply` joins what every dispatched closure writes and applies the union once, and a
+/// `DispatchEntry` keeps the writes of the targets it dispatched so far.
+#[derive(Clone, Debug, Default)]
+pub struct WritesJoin {
+    /// the joined writes of each owner function, in first-write order
+    envs: IndexMap<FuncId, LocalEnv, FxBuildHasher>,
+}
+
+impl WritesJoin {
+    /// Return True if nothing was joined yet.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.envs.is_empty()
+    }
+
+    /// Join `writes` into the accumulated writes; return True if any variable grew.
+    pub fn join(&mut self, values: &mut Values, writes: &Writes) -> bool {
+        let mut grew = false;
+        for (&owner, env) in writes {
+            let dst = self.envs.entry(owner).or_default();
+            for (&name, &vals) in env {
+                if dst.join(values, name, vals) {
+                    grew = true;
+                }
+            }
+        }
+        grew
+    }
+
+    /// Return the accumulated writes as a plain `Writes`, keeping the accumulators.
+    pub fn finish_borrowed(&mut self, values: &mut Values) -> Writes {
+        self.envs.iter_mut().map(|(&owner, acc)| (owner, acc.finish_borrowed(values))).collect()
+    }
+
+    /// Return the accumulated writes as a plain `Writes`.
+    pub fn finish(self, values: &mut Values) -> Writes {
+        self.envs.into_iter().map(|(owner, acc)| (owner, acc.finish(values))).collect()
     }
 }

@@ -69,7 +69,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--short-ids", dest="id_style", action="store_const", const="short",
                     help="same as --id-style short")
     ap.add_argument("--print-graph", action="store_true",
-                    help="print the intermediate graph (nesting + call-site edges, source -> target) to stderr")
+                    help="print the intermediate graph (nesting + call-site edges, "
+                         "source -> target) to stderr")
     ap.add_argument("--max-contexts", type=int, default=None,
                     help="context budget per function (default 16, or the loaded state's)")
     ap.add_argument("--flow-insensitive", dest="flow_sensitive", action="store_const",

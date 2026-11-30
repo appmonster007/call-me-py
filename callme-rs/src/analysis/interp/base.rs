@@ -11,7 +11,7 @@ use crate::model::{ClassId, EMPTY, NodeId, Site, TokId, Token, ValBuilder, Vals,
 use crate::name;
 use crate::syntax::Name;
 
-use crate::analysis::deps::DepKey;
+use crate::analysis::readers::DepKey;
 use crate::analysis::staging::LocalEnv;
 use crate::analysis::state::{Env, State};
 

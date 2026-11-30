@@ -1,4 +1,4 @@
-"""Layer 8 of the interpreter, `DefLayer`: definitions."""
+"""Layer 9 of the interpreter, `DefLayer`: definitions."""
 from __future__ import annotations
 
 import ast
@@ -12,7 +12,7 @@ from .statements import StmtLayer
 
 
 class DefLayer(StmtLayer):
-    """Layer 8: definitions. `def` and `class` statements, and decorators.
+    """Layer 9: definitions. `def` and `class` statements, and decorators.
     """
 
     def _apply_decorator(self, dec: ast.expr, callee: Vals, vals: Vals) -> Vals:
@@ -88,65 +88,90 @@ class DefLayer(StmtLayer):
         """
         cid = self.prog.class_by_node[id(s)]
         decs = [self.eval(dec) for dec in s.decorator_list]
-        slots: list[list[ClassId | None]] = []  # per base, the classes it may be (`add_bases`)
+        slots, bases_val = self._eval_bases(s.bases)
+        meta_vals, kws, kwstar = self._eval_class_keywords(s.keywords)
+        self._record_hierarchy(cid, slots, bases_val, meta_vals)
+        self.class_stack.append((cid, {}))
+        self.block(s.body)
+        _, ns = self.class_stack.pop()
+        site = Site(self.info.id, s.lineno, s.col_offset, f"class {s.name}", "class")
+        self._call_class_hooks(cid, bases_val, union(ns.values()), kws, kwstar, site)
+        vals: Vals = frozenset([ClassObj(cid)])
+        for dec, callee in reversed(list(zip(s.decorator_list, decs))):
+            vals = self._apply_decorator(dec, callee, vals)
+        self.bind(s.name, vals)
+
+    def _eval_bases(self, bases: list[ast.expr]) -> tuple[list[list[ClassId | None]], Vals]:
+        """Evaluate the base expressions of a class statement; return their slots and values.
+
+        A base's slot lists the classes it may be, sorted, plus None when it may also be no
+        user class (`State.add_bases`).
+        """
+        slots: list[list[ClassId | None]] = []
         bases_acc = ValAcc()
-        for b in s.bases:
+        for b in bases:
             bv = self.eval(b)
             bases_acc.add(bv)
             slot: list[ClassId | None] = [t.cls for t in sorted(bv, key=token_label)
                                           if isinstance(t, ClassObj)]
-            if slot and len(slot) < len(bv):  # it may also be no user class
+            if slot and len(slot) < len(bv):
                 slot.append(None)
             slots.append(slot)
-        bases_val = bases_acc.finish()
+        return slots, bases_acc.finish()
+
+    def _eval_class_keywords(self, keywords: list[ast.keyword]
+                             ) -> tuple[Vals, dict[str, Vals], Vals | None]:
+        """Evaluate the keywords of a class statement; return the `metaclass` values, the other
+        keywords, and the values of its `**kwargs` (None without one)."""
         meta_acc = ValAcc()
-        extra_kws: dict[str, Vals] = {}
-        extra_kwstar_acc: ValAcc | None = None
-        for k in s.keywords:
+        kws: dict[str, Vals] = {}
+        kwstar_acc: ValAcc | None = None
+        for k in keywords:
             kv = self.eval(k.value)
             if k.arg == "metaclass":
                 meta_acc.add(kv)
             elif k.arg is None:
-                if extra_kwstar_acc is None:
-                    extra_kwstar_acc = ValAcc()
-                extra_kwstar_acc.add(kv)
+                if kwstar_acc is None:
+                    kwstar_acc = ValAcc()
+                kwstar_acc.add(kv)
             else:
-                old = extra_kws.get(k.arg)
-                extra_kws[k.arg] = kv if old is None else join_vals(old, kv)
-        meta_vals = meta_acc.finish()
-        extra_kwstar = None if extra_kwstar_acc is None else extra_kwstar_acc.finish()
+                old = kws.get(k.arg)
+                kws[k.arg] = kv if old is None else join_vals(old, kv)
+        return meta_acc.finish(), kws, None if kwstar_acc is None else kwstar_acc.finish()
+
+    def _record_hierarchy(self, cid: ClassId, slots: list[list[ClassId | None]], bases: Vals,
+                          metas: Vals) -> None:
+        """Record in `State` the base slots of class `cid`, its builtin container bases (by box
+        kind) and its metaclasses."""
         if any(slots):
             self.state.add_bases(cid, slots)
-        kinds = {CONTAINER_BASES[t.name] for t in bases_val
+        kinds = {CONTAINER_BASES[t.name] for t in bases
                  if isinstance(t, Builtin) and not t.bound and t.name in CONTAINER_BASES}
         if kinds:
             self.state.add_builtin_bases(cid, kinds)
-        for t in meta_vals:
+        for t in metas:
             if isinstance(t, ClassObj):
                 self.state.add_metaclass(cid, t.cls)
-        self.class_stack.append((cid, {}))
-        self.block(s.body)
-        _, ns = self.class_stack.pop()
-        ns_val = union(ns.values())
 
+    def _call_class_hooks(self, cid: ClassId, bases: Vals, ns: Vals, kws: dict[str, Vals],
+                          kwstar: Vals | None, site: Site) -> None:
+        """Call what Python calls once a class body has run, at the class statement's `site`.
+
+        That is the first `__init_subclass__` of a base, with the class keywords, then each
+        metaclass's `__new__` and `__init__`, with the bases and the namespace values `ns`.
+        """
         cls_obj = ClassObj(cid)
-        cls_site = Site(self.info.id, s.lineno, s.col_offset, f"class {s.name}", "class")
         init_sub = self.state.lookup_class_attr(cid, "__init_subclass__", after=cid)
         if init_sub:
             bound_sub = self.bind_all(init_sub, cid, cls_obj)
-            self.apply(bound_sub, [], None, extra_kws, extra_kwstar, cls_site, need_value=False)
+            self.apply(bound_sub, [], None, kws, kwstar, site, need_value=False)
         for meta_cid in sorted(self.state.get_metaclasses(cid), key=lambda c: c.uid):
             meta_new = self.state.lookup_class_attr(meta_cid, "__new__")
             if meta_new:
                 bound_new = self.bind_all(meta_new, meta_cid, ClassObj(meta_cid))
-                self.apply(bound_new, [frozenset([ClassObj(meta_cid)]), EMPTY, bases_val, ns_val],
-                           None, extra_kws, extra_kwstar, cls_site, need_value=False)
+                self.apply(bound_new, [frozenset([ClassObj(meta_cid)]), EMPTY, bases, ns],
+                           None, kws, kwstar, site, need_value=False)
             meta_init = self.state.lookup_class_attr(meta_cid, "__init__")
             if meta_init:
-                self.apply(meta_init, [frozenset([cls_obj]), EMPTY, bases_val, ns_val],
-                           None, extra_kws, extra_kwstar, cls_site, need_value=False)
-
-        vals: Vals = frozenset([cls_obj])
-        for dec, callee in reversed(list(zip(s.decorator_list, decs))):
-            vals = self._apply_decorator(dec, callee, vals)
-        self.bind(s.name, vals)
+                self.apply(meta_init, [frozenset([cls_obj]), EMPTY, bases, ns],
+                           None, kws, kwstar, site, need_value=False)

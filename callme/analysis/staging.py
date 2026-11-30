@@ -11,6 +11,8 @@ first write, so membership checks (`name in table[key]`) stay accurate without f
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from ..model import EMPTY, FuncId, Node, Token, Vals
 
 PROMOTE_AT = 8  # existing token count before promoting a growing slot to a mutable `set`
@@ -65,7 +67,7 @@ class FlatAcc[K]:
         return True
 
     def join_diff(self, table: dict[K, Vals], key: K, vals: Vals) -> Vals | set[Token] | None:
-        """Join non-empty `vals` into `table[key]` and return only the newly added tokens, or None."""
+        """Join non-empty `vals` into `table[key]`; return only the newly added tokens, or None."""
         if not vals:
             return None
         if self.sets:
@@ -363,3 +365,37 @@ class LocalEnv:
                 self.env[name] = frozenset(self._sets[name])
             self._dirty.clear()
         return self.env
+
+
+class WritesJoin:
+    """Mutable join of the side-effect `Writes` of several callees, one `LocalEnv` per owner.
+
+    `apply` joins what every dispatched closure writes and applies the union once, and a
+    `DispatchEntry` keeps the writes of the targets it dispatched so far.
+    """
+
+    __slots__ = ("envs",)
+
+    def __init__(self) -> None:
+        """Start with no writes."""
+        self.envs: dict[FuncId, LocalEnv] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self.envs)
+
+    def join(self, writes: Mapping[FuncId, Env]) -> bool:
+        """Join `writes` into the accumulated writes; return True if any variable grew."""
+        envs = self.envs
+        grew = False
+        for owner, env in writes.items():
+            dst = envs.get(owner)
+            if dst is None:
+                dst = envs[owner] = LocalEnv()
+            for name, vals in env.items():
+                if dst.join(name, vals):
+                    grew = True
+        return grew
+
+    def finish(self) -> Writes:
+        """Return the accumulated writes as a plain `Writes`."""
+        return {owner: acc.finish() for owner, acc in self.envs.items()}

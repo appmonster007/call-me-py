@@ -12,7 +12,8 @@ from .registry import STUBS, Args, Host, boxes_of, call, shallow, stub
 
 @stub("contextlib.contextmanager")
 def _contextmanager(it: Host, a: Args, site: Site) -> Vals:
-    """Model `@contextlib.contextmanager`: wrap a generator function as a context manager factory."""
+    """Model `@contextlib.contextmanager`: wrap a generator function as a context manager
+    factory."""
     return frozenset([Builtin("<contextmanager>", (shallow(it, a.get(0), site),))])
 
 

@@ -1,11 +1,12 @@
-//! Layer 7 of the interpreter: statements. `block` dispatches on the statement's kind;
+//! Layer 8 of the interpreter: statements. `block` dispatches on the statement's kind;
 //! assignments, `assert`, `del`, `return`, `raise`, and `run`, which runs the whole body.
 
 use rustc_hash::FxHashSet;
 
-use crate::analysis::sparse::{SPARSE_MIN_STMTS, StmtSub};
+use crate::analysis::sparse::{PlanId, SPARSE_MIN_STMTS, SparseCache, StmtSub};
+use crate::analysis::state::{Env, State};
 use crate::frontend::{Body, FuncKind};
-use crate::model::{Alloc, EMPTY, SiteKind, Token, ValBuilder};
+use crate::model::{Alloc, EMPTY, SiteKind, Token, ValBuilder, Vals};
 use crate::name;
 use crate::stubs::Kws;
 use crate::syntax::Name;
@@ -19,13 +20,7 @@ use super::base::Interp;
 fn is_compound_stmt(s: &Stmt) -> bool {
     matches!(
         s,
-        Stmt::If(_)
-            | Stmt::For(_)
-            | Stmt::While(_)
-            | Stmt::Try(_)
-            | Stmt::With(_)
-            | Stmt::Match(_)
-            | Stmt::ClassDef(_)
+        Stmt::If(_) | Stmt::For(_) | Stmt::While(_) | Stmt::Try(_) | Stmt::With(_) | Stmt::Match(_) | Stmt::ClassDef(_)
     )
 }
 
@@ -230,229 +225,142 @@ impl Interp<'_> {
         }
     }
 
-    /// Run `stmts` incrementally via `SparseCache`, replaying clean top-level statements.
-    #[allow(clippy::too_many_lines)]
+    /// Run `stmts` incrementally through the `SparseCache`, replaying the clean statements.
+    ///
+    /// The first run of a node executes every top-level statement and records, in the node's
+    /// `NodePlan`, the locals each one reads and the env entries it writes. Later runs execute
+    /// only the dirty statements: those that read a `State` key that grew since, a local that
+    /// changed earlier in this run (or, for a widened node, at entry), or that left decorators
+    /// unresolved. The others replay their recorded writes. `live` ends as a full run would
+    /// leave it.
     fn run_sparse(&mut self, stmts: &[Stmt]) {
-        let plan_id = self
-            .state
-            .deps
-            .as_deref_mut()
-            .and_then(|d| d.sparse.as_deref_mut())
-            .expect("run_sparse called without sparse cache")
-            .get_or_create(self.node, stmts.len());
-        let is_merged = self.state.ctx_of(self.node).merged;
-        let initialized = self
-            .state
-            .deps
-            .as_deref()
-            .and_then(|d| d.sparse.as_deref())
-            .expect("sparse cache present")
-            .plan(plan_id)
-            .initialized;
-        let mut reached = true;
-        if !initialized {
-            if is_merged {
-                let entry_copy = self.env.clone();
-                self.state
-                    .deps
-                    .as_deref_mut()
-                    .and_then(|d| d.sparse.as_deref_mut())
-                    .expect("sparse cache present")
-                    .plan_mut(plan_id)
-                    .entry_env = entry_copy;
+        let plan_id = sparse_mut(self.state).get_or_create(self.node, stmts.len());
+        let first = !sparse_ref(self.state).plan(plan_id).initialized;
+        let mut changed: FxHashSet<Name> = FxHashSet::default();
+        if first {
+            if self.state.ctx_of(self.node).merged {
+                sparse_mut(self.state).plan_mut(plan_id).entry_env = self.env.clone();
             }
-            let mut always_cnt: u32 = 0;
-            for (i, s) in stmts.iter().enumerate() {
-                if !self.live {
-                    reached = false;
-                    self.live = true;
-                }
-                self.stmt_deps.clear();
-                self.stmt_writes.clear();
-                self.stmt_recording = true;
-                self.stmt_weak_writes = is_compound_stmt(s);
-                let empty_before = self.empty_decos.len();
-                if let Some(d) = self.state.deps.as_deref_mut() {
-                    if let Some(sp) = d.sparse.as_deref_mut() {
-                        sp.plan_mut(plan_id).clear_dirty(i);
-                    }
-                    d.set_stmt(Some(StmtSub { plan: plan_id, idx: i as u32 }));
-                }
-                self.stmt(s);
-                self.stmt_recording = false;
-                self.stmt_weak_writes = false;
-                let ad = self.empty_decos.len() > empty_before;
-                if ad {
-                    always_cnt += 1;
-                }
-                let plan = self
-                    .state
-                    .deps
-                    .as_deref_mut()
-                    .and_then(|d| d.sparse.as_deref_mut())
-                    .expect("sparse cache present")
-                    .plan_mut(plan_id);
-                let rec = &mut plan.stmts[i];
-                rec.dep_locals.clear();
-                rec.dep_locals.extend(self.stmt_deps.iter().copied());
-                rec.effects.clear();
-                rec.effects.extend(self.stmt_writes.iter().map(|&k| (k, self.env.get(&k).copied())));
-                rec.ended_live = self.live;
-                rec.always_dirty = ad;
-            }
-            if let Some(d) = self.state.deps.as_deref_mut() {
-                d.set_stmt(None);
-                if let Some(sp) = d.sparse.as_deref_mut() {
-                    let plan = sp.plan_mut(plan_id);
-                    plan.always_dirty_count = always_cnt;
-                    plan.initialized = true;
-                }
-            }
-            if !reached {
-                self.live = false;
-            }
-            return;
-        }
-
-        let mut changed_locals: FxHashSet<Name> = FxHashSet::default();
-        if is_merged {
-            let plan = self
-                .state
-                .deps
-                .as_deref_mut()
-                .and_then(|d| d.sparse.as_deref_mut())
-                .expect("sparse cache present")
-                .plan_mut(plan_id);
-            for (&k, &v) in &self.env {
-                if plan.entry_env.get(&k).copied() != Some(v) {
-                    changed_locals.insert(k);
-                }
-            }
-            for &k in plan.entry_env.keys() {
-                if !self.env.contains_key(&k) {
-                    changed_locals.insert(k);
-                }
-            }
-            if !changed_locals.is_empty() {
-                plan.entry_env = self.env.clone();
-            }
-        }
-        {
-            let plan = self
-                .state
-                .deps
-                .as_deref()
-                .and_then(|d| d.sparse.as_deref())
-                .expect("sparse cache present")
-                .plan(plan_id);
-            if plan.dirty_is_empty() && changed_locals.is_empty() && plan.always_dirty_count == 0 {
+        } else {
+            changed = self.changed_at_entry(plan_id);
+            let plan = sparse_ref(self.state).plan(plan_id);
+            if plan.dirty_is_empty() && changed.is_empty() && plan.always_dirty_count == 0 {
                 return;
             }
         }
-
+        let mut reached = true;
         for (i, s) in stmts.iter().enumerate() {
             if !self.live {
                 reached = false;
                 self.live = true;
             }
-            let is_clean = {
-                let plan = self
-                    .state
-                    .deps
-                    .as_deref()
-                    .and_then(|d| d.sparse.as_deref())
-                    .expect("sparse cache present")
-                    .plan(plan_id);
-                let rec = &plan.stmts[i];
-                if !rec.always_dirty
-                    && !plan.is_dirty(i)
-                    && (changed_locals.is_empty() || !rec.dep_locals.iter().any(|k| changed_locals.contains(k)))
-                {
-                    for &(k, v) in &rec.effects {
-                        match v {
-                            Some(val) => {
-                                self.env.insert(k, val);
-                            }
-                            None => {
-                                self.env.shift_remove(&k);
-                            }
-                        }
-                        if !changed_locals.is_empty() {
-                            changed_locals.remove(&k);
-                        }
-                    }
-                    self.live = rec.ended_live;
-                    true
-                } else {
-                    false
-                }
-            };
-            if is_clean {
+            if !first && self.replay_if_clean(plan_id, i, &mut changed) {
                 continue;
             }
-            self.stmt_deps.clear();
-            self.stmt_writes.clear();
-            self.stmt_recording = true;
-            self.stmt_weak_writes = is_compound_stmt(s);
-            let empty_before = self.empty_decos.len();
-            if let Some(d) = self.state.deps.as_deref_mut() {
-                if let Some(sp) = d.sparse.as_deref_mut() {
-                    sp.plan_mut(plan_id).clear_dirty(i);
-                }
-                d.set_stmt(Some(StmtSub { plan: plan_id, idx: i as u32 }));
-            }
-            self.stmt(s);
-            self.stmt_recording = false;
-            self.stmt_weak_writes = false;
-            let ad = self.empty_decos.len() > empty_before;
-            let plan = self
-                .state
-                .deps
-                .as_deref_mut()
-                .and_then(|d| d.sparse.as_deref_mut())
-                .expect("sparse cache present")
-                .plan_mut(plan_id);
-            let rec = &mut plan.stmts[i];
-            for &(k, old_v) in &rec.effects {
-                if self.env.get(&k).copied() == old_v {
-                    changed_locals.remove(&k);
-                } else {
-                    changed_locals.insert(k);
-                }
-            }
-            if rec.effects.len() <= 16 {
-                for &k in &self.stmt_writes {
-                    if !rec.effects.iter().any(|&(ek, _)| ek == k) {
-                        changed_locals.insert(k);
-                    }
-                }
-            } else {
-                let old_keys: FxHashSet<Name> = rec.effects.iter().map(|&(k, _)| k).collect();
-                for &k in &self.stmt_writes {
-                    if !old_keys.contains(&k) {
-                        changed_locals.insert(k);
-                    }
-                }
-            }
-            rec.dep_locals.clear();
-            rec.dep_locals.extend(self.stmt_deps.iter().copied());
-            rec.effects.clear();
-            rec.effects.extend(self.stmt_writes.iter().map(|&k| (k, self.env.get(&k).copied())));
-            rec.ended_live = self.live;
-            if ad != rec.always_dirty {
-                rec.always_dirty = ad;
-                if ad {
-                    plan.always_dirty_count += 1;
-                } else {
-                    plan.always_dirty_count -= 1;
-                }
-            }
+            sparse_mut(self.state).plan_mut(plan_id).clear_dirty(i);
+            self.run_tracked(s, plan_id, i, (!first).then_some(&mut changed));
         }
         if let Some(d) = self.state.deps.as_deref_mut() {
             d.set_stmt(None);
         }
+        sparse_mut(self.state).plan_mut(plan_id).initialized = true;
         if !reached {
             self.live = false;
+        }
+    }
+
+    /// Return the env keys whose entry values differ from plan `plan_id`'s last run, and
+    /// remember the new entry env. Only a widened node's entry env can change; others give no
+    /// keys.
+    fn changed_at_entry(&mut self, plan_id: PlanId) -> FxHashSet<Name> {
+        let mut changed = FxHashSet::default();
+        if self.state.ctx_of(self.node).merged {
+            let plan = sparse_mut(self.state).plan_mut(plan_id);
+            for (&k, &v) in &self.env {
+                if plan.entry_env.get(&k).copied() != Some(v) {
+                    changed.insert(k);
+                }
+            }
+            for &k in plan.entry_env.keys() {
+                if !self.env.contains_key(&k) {
+                    changed.insert(k);
+                }
+            }
+            if !changed.is_empty() {
+                plan.entry_env = self.env.clone();
+            }
+        }
+        changed
+    }
+
+    /// Replay statement `i` of plan `plan_id` if it is clean, and return whether it was.
+    ///
+    /// A clean statement has no unresolved decorators, read no `State` key that grew, and
+    /// read no local in `changed`. Replaying applies its recorded writes to `env`, as running
+    /// it again would, and the keys it writes no longer count as changed.
+    fn replay_if_clean(&mut self, plan_id: PlanId, i: usize, changed: &mut FxHashSet<Name>) -> bool {
+        let plan = sparse_ref(self.state).plan(plan_id);
+        let rec = &plan.stmts[i];
+        if rec.always_dirty
+            || plan.is_dirty(i)
+            || (!changed.is_empty() && rec.dep_locals.iter().any(|k| changed.contains(k)))
+        {
+            return false;
+        }
+        for &(k, v) in &rec.effects {
+            match v {
+                Some(val) => {
+                    self.env.insert(k, val);
+                }
+                None => {
+                    self.env.shift_remove(&k);
+                }
+            }
+            if !changed.is_empty() {
+                changed.remove(&k);
+            }
+        }
+        self.live = rec.ended_live;
+        true
+    }
+
+    /// Run top-level statement `s`, statement `i` of plan `plan_id`, recording in its
+    /// `StmtRec` what it reads and writes.
+    ///
+    /// The locals it reads, or updates weakly, go to `dep_locals`, its final env writes to
+    /// `effects`, and whether it left decorators unresolved to `always_dirty` (counted in the
+    /// plan). Its `State` reads are recorded for the statement (`Deps::set_stmt`). On a re-run,
+    /// `changed` is updated from the writes (`note_changes`).
+    fn run_tracked(&mut self, s: &Stmt, plan_id: PlanId, i: usize, changed: Option<&mut FxHashSet<Name>>) {
+        self.stmt_deps.clear();
+        self.stmt_writes.clear();
+        self.stmt_recording = true;
+        self.stmt_weak_writes = is_compound_stmt(s);
+        let empty_before = self.empty_decos.len();
+        if let Some(d) = self.state.deps.as_deref_mut() {
+            d.set_stmt(Some(StmtSub { plan: plan_id, idx: i as u32 }));
+        }
+        self.stmt(s);
+        self.stmt_recording = false;
+        self.stmt_weak_writes = false;
+        let ad = self.empty_decos.len() > empty_before;
+        let plan = sparse_mut(self.state).plan_mut(plan_id);
+        let rec = &mut plan.stmts[i];
+        if let Some(changed) = changed {
+            note_changes(&self.env, &rec.effects, &self.stmt_writes, changed);
+        }
+        rec.dep_locals.clear();
+        rec.dep_locals.extend(self.stmt_deps.iter().copied());
+        rec.effects.clear();
+        rec.effects.extend(self.stmt_writes.iter().map(|&k| (k, self.env.get(&k).copied())));
+        rec.ended_live = self.live;
+        if ad != rec.always_dirty {
+            rec.always_dirty = ad;
+            if ad {
+                plan.always_dirty_count += 1;
+            } else {
+                plan.always_dirty_count -= 1;
+            }
         }
     }
 
@@ -483,6 +391,46 @@ impl Interp<'_> {
                 } else {
                     self.block(stmts);
                 }
+            }
+        }
+    }
+}
+
+/// Return the sparse statement cache of a flow-sensitive worklist solve.
+///
+/// Panics when the state has none: `run_sparse` runs only when it has one.
+fn sparse_mut(state: &mut State) -> &mut SparseCache {
+    state.deps.as_deref_mut().and_then(|d| d.sparse.as_deref_mut()).expect("sparse run without a sparse cache")
+}
+
+/// Return the sparse statement cache of a flow-sensitive worklist solve, as `sparse_mut`.
+fn sparse_ref(state: &State) -> &SparseCache {
+    state.deps.as_deref().and_then(|d| d.sparse.as_deref()).expect("sparse run without a sparse cache")
+}
+
+/// Update `changed` after a statement re-ran: a key it wrote counts as changed unless it holds
+/// the value it held after the statement's last run.
+///
+/// `old` is the statement's writes from its last run, `writes` the keys it wrote this run.
+fn note_changes(env: &Env, old: &[(Name, Option<Vals>)], writes: &FxHashSet<Name>, changed: &mut FxHashSet<Name>) {
+    for &(k, old_v) in old {
+        if env.get(&k).copied() == old_v {
+            changed.remove(&k);
+        } else {
+            changed.insert(k);
+        }
+    }
+    if old.len() <= 16 {
+        for &k in writes {
+            if !old.iter().any(|&(ok, _)| ok == k) {
+                changed.insert(k);
+            }
+        }
+    } else {
+        let old_keys: FxHashSet<Name> = old.iter().map(|&(k, _)| k).collect();
+        for &k in writes {
+            if !old_keys.contains(&k) {
+                changed.insert(k);
             }
         }
     }

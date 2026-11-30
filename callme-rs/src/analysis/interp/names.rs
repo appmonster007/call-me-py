@@ -82,9 +82,7 @@ impl Interp<'_> {
     /// (`apply_exact`, docs/analysis.md §6). The marker key `"\0" + name` is set while it may
     /// hold anything else; being a key of the environment, it is copied and joined with it.
     pub fn holds_its_def(&mut self, name: Name) -> bool {
-        if !(self.flow
-            && self.class_stack.is_empty()
-            && (self.comp_stack.is_empty() || self.comp_key(name).is_none()))
+        if !(self.flow && self.class_stack.is_empty() && (self.comp_stack.is_empty() || self.comp_key(name).is_none()))
         {
             return false;
         }

@@ -1,4 +1,4 @@
-"""Layer 6 of the interpreter, `OperatorLayer`: operators."""
+"""Layer 7 of the interpreter, `OperatorLayer`: operators."""
 from __future__ import annotations
 
 import ast
@@ -49,7 +49,7 @@ _CONTAINER_BINOPS: dict[type[ast.operator], tuple[frozenset[str], bool]] = {
 
 
 class OperatorLayer(ExprLayer):
-    """Layer 6: operators. The dunders behind binary and unary operators,
+    """Layer 7: operators. The dunders behind binary and unary operators,
     comparisons, subscripts, f-string fields and augmented assignment.
     """
 
@@ -71,8 +71,8 @@ class OperatorLayer(ExprLayer):
                         out.add(self.apply(bound, [slc], None, {}, None, site))
                         continue
                 elif isinstance(t, Builtin) and f"{t.name}.__getitem__" in STUBS:
-                    out.add(self.apply(frozenset([Builtin(f"{t.name}.__getitem__", t.bound, t.bound_kw)]),
-                                       [slc], None, {}, None, site))
+                    getitem = Builtin(f"{t.name}.__getitem__", t.bound, t.bound_kw)
+                    out.add(self.apply(frozenset([getitem]), [slc], None, {}, None, site))
                     continue
                 rest.add(t)
         finally:

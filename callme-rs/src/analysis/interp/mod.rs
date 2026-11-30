@@ -25,9 +25,10 @@
 //! re-run until that union stops changing.
 //!
 //! `Interp` is one struct; the Python version's layers are its `impl` blocks, one per module:
-//! `base`, `names`, `modules`, `calls`, `attributes`, `expressions`, `operators`,
+//! `base`, `names`, `modules`, `calls`, `apply`, `attributes`, `expressions`, `operators`,
 //! `statements`, `definitions`, `patterns` and `flow`.
 
+pub mod apply;
 pub mod attributes;
 pub mod base;
 pub mod calls;

@@ -92,7 +92,8 @@ class ModuleLayer(NameLayer, ABC):
                 self.bind(a.asname or top, frozenset([Module(a.name if a.asname else top)]))
             elif a.asname and (a.name in STUB_MODULES or a.name in STUB_PACKAGES):
                 self.bind(a.asname, frozenset([Builtin(a.name)]))
-            elif not a.asname and (a.name in STUB_MODULES or top in STUB_MODULES or top in STUB_PACKAGES):
+            elif not a.asname and (a.name in STUB_MODULES or top in STUB_MODULES
+                                   or top in STUB_PACKAGES):
                 self.bind(top, frozenset([Builtin(top)]))
 
     def s_ImportFrom(self, s: ast.ImportFrom) -> None:

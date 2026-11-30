@@ -23,7 +23,7 @@ use rustc_hash::FxHashSet;
 
 use crate::model::NodeId;
 
-use super::deps::DepKey;
+use super::readers::DepKey;
 use super::state::State;
 
 /// What the solver is doing during a run of consecutive visits.

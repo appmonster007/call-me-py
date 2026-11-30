@@ -32,9 +32,9 @@ use crate::syntax::Name;
 pub use collections::defaultdict_hook;
 pub use dataclasses::dataclass_match_args;
 pub use registry::{
-    Args, CONTAINER_BASES, CONTAINER_DUNDERS, Host, HostState, Kws, MAX_PARTIAL_ARGS, MAX_PARTIAL_DEPTH, METHOD_KINDS,
-    METHOD_STUBS, MUTATOR_KINDS, Registry, STUB_MODULES, STUB_PACKAGES, StubFn, boxes_of, builtin, builtin_val, call,
-    fold, holds_box, shallow, shallow_kind,
+    Args, CONTAINER_BASES, CONTAINER_DUNDERS, CallArgs, Host, HostState, Kws, MAX_PARTIAL_ARGS, MAX_PARTIAL_DEPTH,
+    METHOD_KINDS, METHOD_STUBS, MUTATOR_KINDS, Registry, STUB_MODULES, STUB_PACKAGES, StubFn, boxes_of, builtin,
+    builtin_val, call, fold, holds_box, shallow, shallow_kind,
 };
 
 /// Every stub, by name, in registration order.

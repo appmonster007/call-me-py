@@ -26,15 +26,15 @@ python -m visualize FILE --rust           # the same for the Rust port's solvers
 | `callme/model/` | every data type: `ids.py` (ids, `Site`), `values.py` (tokens, `Vals`, `Ctx`, `Node`), `graphs.py` (`Edge`, CFG types) |
 | `callme/frontend/` | loading files into a `Program`: `loader.py` (finding files, module names), `builder.py` (ids, star imports), `scopes.py`, `sites.py`, `cfg.py` (one CFG per function), `program.py` (the types) |
 | `callme/stubs/` | models of builtin and stdlib functions: `registry.py` (`@stub`, `Args`, `Host`), then one module per library (`builtins.py`, `functools.py`, `asyncio.py`, ...) |
-| `callme/analysis/` | `state.py` (`State`, the global tables), `mro.py` (the MROs a class may have), `interp/` (`Interp`, the abstract interpreter, one layer per module), `pipeline.py` (multi-pass driver), `solver.py` (the call graph pass, `solve`), `worklist.py` (`solver="worklist"`: re-analyse only nodes whose inputs changed), `deps.py` (its dependency keys) |
+| `callme/analysis/` | `state/` (`State`, the global tables, one layer per module), `mro.py` (the MROs a class may have), `interp/` (`Interp`, the abstract interpreter, one layer per module), `pipeline.py` (multi-pass driver), `solver.py` (the call graph pass, `solve`), `worklist.py` (`solver="worklist"`: re-analyse only nodes whose inputs changed), `readers.py` and `deps.py` (its dependency keys, and who read each), and the caches that make revisits cheap: `sparse.py` (per statement), `dispatch.py` (per call site), `staging.py`, `boxgraph.py` (see "Caches" in docs/architecture.md) |
 | `callme/output/` | `callgraph.py` (the `CallGraph` result), `icfg.py`, `export.py` (JSON / DOT), `persist.py` (saving and loading state) |
 | `callme/__init__.py`, `__main__.py` | public API, CLI |
 | `visualize/` | `python -m visualize`: traces both solvers (`rounds`, `worklist`) on a program and draws them on one HTML page (see `visualize/README.md`). It wraps `solver.visit`/`step`, `worklist.solve_worklist` and `State.grew`, expects nested visits to come from the `nest` function inside `solver.visit`, and reads `queued` from `solve_worklist`'s frame, so renaming these needs `visualize/trace.py` updated; `tests/test_visualize.py` catches it. `--rust` runs `callme-dump visits` instead, whose trace the Rust solvers record themselves (`callme-rs/src/analysis/trace.rs`, hooked into `solver.rs`, `worklist.rs` and `State::grew`) |
 | `callme-rs/` | the Rust port, module for module (see `callme-rs/README.md`); after a behaviour change in `callme/`, port it and run `python3 callme-rs/tools/parity.py` |
 
 `Interp` is a chain of classes, each subclassing the one below: `base.py` → `names.py` →
-`modules.py` → `calls.py` → `attributes.py` → `expressions.py` → `operators.py` →
-`statements.py` → `definitions.py` → `patterns.py` → `flow.py` → `Interp` in
+`modules.py` → `calls.py` → `apply.py` → `attributes.py` → `expressions.py` →
+`operators.py` → `statements.py` → `definitions.py` → `patterns.py` → `flow.py` → `Interp` in
 `interp/__init__.py`. A layer may call any method of the layers below it. `eval` and `apply`
 are also called from layers below the ones that define them, so `BaseLayer` declares them as
 abstract methods.

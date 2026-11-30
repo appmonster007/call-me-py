@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, Result};
 use crate::model::{ClassId, FuncId, SymId, module_name};
 use crate::syntax::Name;
-use crate::syntax::ast::{Expr, Module, ScopeKey, Stmt};
+use crate::syntax::ast::{ClassDef, Expr, FunctionDef, Lambda, Module, ScopeKey, Stmt};
 use crate::syntax::parse_module;
 use crate::syntax::walk::{NodeRef, walk};
 
@@ -232,102 +232,122 @@ impl ModuleWalk<'_> {
     ) {
         match node {
             NodeRef::Expr(e @ (Expr::ListComp(_) | Expr::SetComp(_) | Expr::GeneratorExp(_) | Expr::DictComp(_))) => {
-                let (pos, gens, parts): (_, _, Vec<&Expr>) = match e {
-                    Expr::ListComp(c) | Expr::SetComp(c) | Expr::GeneratorExp(c) => {
-                        (c.pos, &c.generators, vec![&*c.elt])
-                    }
-                    Expr::DictComp(c) => (c.pos, &c.generators, vec![&*c.key, &*c.value]),
-                    _ => unreachable!(),
-                };
-                let frame = comp_frame(pos, gens);
-                let mut inner: CompFrame =
-                    comps.iter().filter(|(n, _)| !frame.iter().any(|(m, _)| m == n)).copied().collect();
-                inner.extend(frame.iter().copied());
-                self.b.funcs[parent.index()].comps.insert(pos, frame);
-                for n in parts {
-                    // in the order of the AST's fields
-                    self.walk(NodeRef::Expr(n), prefix, parent, owner, &inner);
-                }
-                for (i, g) in gens.iter().enumerate() {
-                    self.walk(NodeRef::Expr(&g.target), prefix, parent, owner, &inner);
-                    // the first iterable runs outside
-                    self.walk(NodeRef::Expr(&g.iter), prefix, parent, owner, if i > 0 { &inner } else { comps });
-                    for c in &g.ifs {
-                        self.walk(NodeRef::Expr(c), prefix, parent, owner, &inner);
-                    }
-                }
+                self.walk_comp(e, prefix, parent, owner, comps);
             }
-            NodeRef::Stmt(Stmt::FunctionDef(d)) => {
-                let fid = self.add(ScopeNode::Def(d.clone()), format!("{prefix}{}", d.name), parent, owner);
-                let inner = format!("{}.", self.b.funcs[fid.index()].sym.qualname);
-                for n in &d.decorator_list {
-                    self.walk(NodeRef::Expr(n), prefix, parent, None, &[]);
-                }
-                for n in &outer_parts(node)[d.decorator_list.len()..] {
-                    // lambdas in default values are named def.<lambda>
-                    self.walk(*n, &inner, parent, None, &[]);
-                }
-                for s in &d.body {
-                    self.walk(NodeRef::Stmt(s), &inner, fid, None, &[]);
-                }
-            }
-            NodeRef::Expr(Expr::Lambda(l)) => {
-                let fid =
-                    self.add(ScopeNode::Lambda(l.clone()), format!("{prefix}<lambda>@{}", l.pos.line), parent, None);
-                if !comps.is_empty() {
-                    // the variables its body reads (its defaults run in the parent)
-                    let info = &self.b.funcs[fid.index()];
-                    let mut keys = CompFrame::new();
-                    for n in walk(NodeRef::Expr(&l.body)) {
-                        if let NodeRef::Expr(Expr::Name(x)) = n
-                            && !info.locals.contains(&x.id)
-                            && !keys.iter().any(|(m, _)| *m == x.id)
-                            && let Some(&(_, key)) = comps.iter().find(|(m, _)| *m == x.id)
-                        {
-                            keys.push((x.id, key));
-                        }
-                    }
-                    self.b.funcs[parent.index()].comp_captured.extend(keys.iter().map(|(_, k)| *k));
-                    self.b.funcs[fid.index()].comp_keys = keys;
-                }
-                for n in outer_parts(node) {
-                    self.walk(n, prefix, parent, None, comps);
-                }
-                self.walk(NodeRef::Expr(&l.body), prefix, fid, None, &[]);
-            }
-            NodeRef::Stmt(Stmt::ClassDef(c)) => {
-                let cid = ClassId(u32::try_from(self.b.classes.len()).expect("fewer than 2^32 classes"));
-                let sym = SymId::new(
-                    format!("{prefix}{}", c.name),
-                    self.filename.to_owned(),
-                    c.pos.line,
-                    c.pos.col,
-                    self.name,
-                );
-                let (c_glob, c_nonloc) = scope_decls(c.body.iter().map(NodeRef::Stmt));
-                self.own_class_globals.extend(c_glob.iter().copied());
-                self.b.classes.push(ClassInfo {
-                    id: cid,
-                    sym,
-                    node: c.clone(),
-                    parent,
-                    known_attrs: class_known_attrs(&c.body),
-                    globals: c_glob,
-                    nonlocals: c_nonloc,
-                    fields: class_fields(&c.body),
-                    must_attrs: class_must_attrs(&c.body),
-                    match_args: class_match_args(&c.body),
-                });
-                self.b.class_by_node.insert(c.key, cid);
-                for n in outer_parts(node) {
-                    self.walk(n, prefix, parent, None, &[]);
-                }
-                let inner = format!("{prefix}{}.", c.name);
-                for s in &c.body {
-                    self.walk(NodeRef::Stmt(s), &inner, parent, Some(cid), &[]);
-                }
-            }
+            NodeRef::Stmt(Stmt::FunctionDef(d)) => self.walk_def(node, d, prefix, parent, owner),
+            NodeRef::Expr(Expr::Lambda(l)) => self.walk_lambda(node, l, prefix, parent, comps),
+            NodeRef::Stmt(Stmt::ClassDef(c)) => self.walk_class(node, c, prefix, parent),
             other => other.for_each_child(&mut |c| self.walk(c, prefix, parent, owner, comps)),
+        }
+    }
+
+    /// Record comprehension `e`'s variables on `parent` and walk its parts, each with the
+    /// variables it sees: the first iterable runs outside, before any of them is bound.
+    fn walk_comp(&mut self, e: &Expr, prefix: &str, parent: FuncId, owner: Option<ClassId>, comps: &[(Name, Name)]) {
+        let (pos, gens, parts): (_, _, Vec<&Expr>) = match e {
+            Expr::ListComp(c) | Expr::SetComp(c) | Expr::GeneratorExp(c) => (c.pos, &c.generators, vec![&*c.elt]),
+            Expr::DictComp(c) => (c.pos, &c.generators, vec![&*c.key, &*c.value]),
+            _ => unreachable!("walk_comp takes a comprehension"),
+        };
+        let frame = comp_frame(pos, gens);
+        let mut inner: CompFrame = comps.iter().filter(|(n, _)| !frame.iter().any(|(m, _)| m == n)).copied().collect();
+        inner.extend(frame.iter().copied());
+        self.b.funcs[parent.index()].comps.insert(pos, frame);
+        for n in parts {
+            // in the order of the AST's fields
+            self.walk(NodeRef::Expr(n), prefix, parent, owner, &inner);
+        }
+        for (i, g) in gens.iter().enumerate() {
+            self.walk(NodeRef::Expr(&g.target), prefix, parent, owner, &inner);
+            self.walk(NodeRef::Expr(&g.iter), prefix, parent, owner, if i > 0 { &inner } else { comps });
+            for c in &g.ifs {
+                self.walk(NodeRef::Expr(c), prefix, parent, owner, &inner);
+            }
+        }
+    }
+
+    /// Register def `d` (the statement `node`) and walk its decorators and defaults (run by
+    /// `parent`) and its body. Lambdas in its default values are named `def.<lambda>`.
+    fn walk_def(
+        &mut self,
+        node: NodeRef<'_>,
+        d: &Arc<FunctionDef>,
+        prefix: &str,
+        parent: FuncId,
+        owner: Option<ClassId>,
+    ) {
+        let fid = self.add(ScopeNode::Def(d.clone()), format!("{prefix}{}", d.name), parent, owner);
+        let inner = format!("{}.", self.b.funcs[fid.index()].sym.qualname);
+        for n in &d.decorator_list {
+            self.walk(NodeRef::Expr(n), prefix, parent, None, &[]);
+        }
+        for n in &outer_parts(node)[d.decorator_list.len()..] {
+            self.walk(*n, &inner, parent, None, &[]);
+        }
+        for s in &d.body {
+            self.walk(NodeRef::Stmt(s), &inner, fid, None, &[]);
+        }
+    }
+
+    /// Register lambda `l` (the expression `node`), with the comprehension variables of `comps`
+    /// its body reads, and walk its defaults (run by `parent`) and its body.
+    fn walk_lambda(
+        &mut self,
+        node: NodeRef<'_>,
+        l: &Arc<Lambda>,
+        prefix: &str,
+        parent: FuncId,
+        comps: &[(Name, Name)],
+    ) {
+        let fid = self.add(ScopeNode::Lambda(l.clone()), format!("{prefix}<lambda>@{}", l.pos.line), parent, None);
+        if !comps.is_empty() {
+            // the variables its body reads (its defaults run in the parent)
+            let info = &self.b.funcs[fid.index()];
+            let mut keys = CompFrame::new();
+            for n in walk(NodeRef::Expr(&l.body)) {
+                if let NodeRef::Expr(Expr::Name(x)) = n
+                    && !info.locals.contains(&x.id)
+                    && !keys.iter().any(|(m, _)| *m == x.id)
+                    && let Some(&(_, key)) = comps.iter().find(|(m, _)| *m == x.id)
+                {
+                    keys.push((x.id, key));
+                }
+            }
+            self.b.funcs[parent.index()].comp_captured.extend(keys.iter().map(|(_, k)| *k));
+            self.b.funcs[fid.index()].comp_keys = keys;
+        }
+        for n in outer_parts(node) {
+            self.walk(n, prefix, parent, None, comps);
+        }
+        self.walk(NodeRef::Expr(&l.body), prefix, fid, None, &[]);
+    }
+
+    /// Register class `c` (the statement `node`) and walk its decorators, bases and keywords
+    /// (run by `parent`) and its body, whose defs become its methods.
+    fn walk_class(&mut self, node: NodeRef<'_>, c: &Arc<ClassDef>, prefix: &str, parent: FuncId) {
+        let cid = ClassId(u32::try_from(self.b.classes.len()).expect("fewer than 2^32 classes"));
+        let sym = SymId::new(format!("{prefix}{}", c.name), self.filename.to_owned(), c.pos.line, c.pos.col, self.name);
+        let (c_glob, c_nonloc) = scope_decls(c.body.iter().map(NodeRef::Stmt));
+        self.own_class_globals.extend(c_glob.iter().copied());
+        self.b.classes.push(ClassInfo {
+            id: cid,
+            sym,
+            node: c.clone(),
+            parent,
+            known_attrs: class_known_attrs(&c.body),
+            globals: c_glob,
+            nonlocals: c_nonloc,
+            fields: class_fields(&c.body),
+            must_attrs: class_must_attrs(&c.body),
+            match_args: class_match_args(&c.body),
+        });
+        self.b.class_by_node.insert(c.key, cid);
+        for n in outer_parts(node) {
+            self.walk(n, prefix, parent, None, &[]);
+        }
+        let inner = format!("{prefix}{}.", c.name);
+        for s in &c.body {
+            self.walk(NodeRef::Stmt(s), &inner, parent, Some(cid), &[]);
         }
     }
 }
@@ -399,13 +419,8 @@ impl ProgramBuilder {
             comp_captured: NameSet::default(),
         });
         self.by_node.insert(tree.key, mod_id);
-        let mut w = ModuleWalk {
-            b: self,
-            filename,
-            name: &name,
-            own: vec![mod_id],
-            own_class_globals: NameSet::default(),
-        };
+        let mut w =
+            ModuleWalk { b: self, filename, name: &name, own: vec![mod_id], own_class_globals: NameSet::default() };
         for s in &tree.body {
             w.walk(NodeRef::Stmt(s), "", mod_id, None, &[]);
         }

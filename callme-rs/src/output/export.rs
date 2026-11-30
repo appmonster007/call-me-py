@@ -70,10 +70,8 @@ pub fn to_dict(cg: &CallGraph, icfg: bool) -> Json {
         .map(|s| {
             let mut items = vec![("caller".to_owned(), Json::from(cg.name(s.caller)))];
             items.extend(site_json(s));
-            let targets = cg
-                .targets_ref(s)
-                .map(|ts| ts.iter().map(|t| Json::Str(t.clone())).collect())
-                .unwrap_or_default();
+            let targets =
+                cg.targets_ref(s).map(|ts| ts.iter().map(|t| Json::Str(t.clone())).collect()).unwrap_or_default();
             items.push(("targets".into(), Json::List(targets)));
             Json::Obj(items)
         })

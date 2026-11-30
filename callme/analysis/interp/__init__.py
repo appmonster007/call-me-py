@@ -25,9 +25,9 @@ With `flow=False` a local is the union of all its bindings (weak updates) and
 the body is re-run until that union stops changing.
 
 The interpreter is split into layers, one class per module, each subclassing the one below
-(`base.BaseLayer` documents the chain): `names`, `modules`, `calls`, `attributes`,
-`expressions`, `operators`, `statements`, `definitions`, `patterns` and `flow`. `Interp` is
-the last.
+(`base.BaseLayer` documents the chain): `names`, `modules`, `calls`, `apply`,
+`attributes`, `expressions`, `operators`, `statements`, `definitions`, `patterns` and
+`flow`. `Interp` is the last.
 """
 from __future__ import annotations
 
@@ -130,7 +130,8 @@ def analyze(node: Node, state: State, prog: Program, env: Env | None = None,
         it.run()
         if it.env == snapshot:
             if it.empty_decos:
-                pending = {site for site in it.empty_decos if (node, site) not in state.unknown_decos}
+                pending = {site for site in it.empty_decos
+                           if (node, site) not in state.unknown_decos}
                 if pending:
                     state.pending_decos.setdefault(node, set()).update(pending)
             for tok, defaults in it.pending_defaults.items():

@@ -1,4 +1,4 @@
-"""Layer 10 of the interpreter, `FlowLayer`: control flow."""
+"""Layer 11 of the interpreter, `FlowLayer`: control flow."""
 from __future__ import annotations
 
 import ast
@@ -14,7 +14,7 @@ from .patterns import PatternLayer
 
 
 class FlowLayer(PatternLayer):
-    """Layer 10: control flow. Branches, loops, `break` / `continue`, `try`,
+    """Layer 11: control flow. Branches, loops, `break` / `continue`, `try`,
     `match` and `with`, each joining the environments of its paths in flow mode.
     """
 

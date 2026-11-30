@@ -56,10 +56,12 @@ def bind_attr(tok: Token, owner_cls: ClassId, receiver: ClassObj | Instance) -> 
     if isinstance(tok, StaticMethod):
         return tok.func
     if isinstance(receiver, Instance):
-        if isinstance(tok, Closure) or (isinstance(tok, Builtin) and tok.name == "<dataclass_init>"):
+        if isinstance(tok, Closure) or (isinstance(tok, Builtin)
+                                        and tok.name == "<dataclass_init>"):
             return BoundMethod(tok, receiver)
         if isinstance(tok, Builtin) and tok.name == "<partialmethod>":
-            return Builtin("<partial>", (tok.bound[0], frozenset([receiver]), *tok.bound[1:]), tok.bound_kw)
+            return Builtin("<partial>", (tok.bound[0], frozenset([receiver]), *tok.bound[1:]),
+                           tok.bound_kw)
         if isinstance(tok, Builtin) and tok.name == "<partialmethod*>":
             return Builtin("<partial*>", (tok.bound[0], frozenset([receiver]) | tok.bound[1],
                                           tok.bound[2]), tok.bound_kw)
@@ -72,11 +74,11 @@ class BaseLayer(ABC):
     """The interpreter's fields, and the two methods that lower layers call before they are defined.
 
     The interpreter is a chain of layers, one class per module, each subclassing the one below:
-    names, modules, calls, attributes, expressions, operators, statements, definitions, patterns
-    and flow. A layer may call any method of the layers below it. Evaluating an expression and
-    calling a value are needed everywhere, so `eval` (`ExprLayer`) and `apply` (`CallLayer`)
-    are declared here as abstract methods; the layers below `ExprLayer` are therefore abstract
-    too. `Interp` is the top of the chain.
+    names, modules, calls, apply, attributes, expressions, operators, statements, definitions,
+    patterns and flow. A layer may call any method of the layers below it. Evaluating an
+    expression and calling a value are needed everywhere, so `eval` (`ExprLayer`) and `apply`
+    (`ApplyLayer`) are declared here as abstract methods; the layers below `ExprLayer` are
+    therefore abstract too. `Interp` is the top of the chain.
     """
 
     prog: Program
@@ -93,12 +95,12 @@ class BaseLayer(ABC):
     summary: LocalEnv  # flow mode: every value each local takes anywhere (what State.envs stores)
     live: bool  # flow mode: False after return / raise / break / continue (until a live path joins)
     loops: list[LoopFrame]  # enclosing loops, innermost last
-    tries: list[LocalEnv]  # enclosing try / with bodies: union of every state seen inside (may raise)
+    tries: list[LocalEnv]  # enclosing try / with bodies: every state seen inside (may raise)
     empty_decos: set[Site]  # decorator sites that evaluated to EMPTY in this run
     pending_defaults: dict[Closure, Env]  # fi mode: defaults kept until the body is stable
     nest: Callable[[Node], None] | None  # analyses a fresh callee at once (`analyze`'s `nest`)
     _dirty_env: set[str]  # locals changed since the last `visit_fresh` flush into `State.envs`
-    _weak_depth: int  # > 0 inside conditional expressions, stubs, or implicit calls: no strong kills
+    _weak_depth: int  # > 0 in conditional expressions, stubs or implicit calls: no strong kills
     _active_apply: set[Token]  # wrapper tokens currently being dispatched in `apply` (cycle guard)
     _widened_apply: set[Token]  # wrapper tokens that already ran a widened cycle-breaking pass
     _dispatch_sites: dict[Site, DispatchEntry] | None  # cached per-site entries for `self.node`
@@ -218,4 +220,4 @@ class BaseLayer(ABC):
     def apply(self, callee: Vals, pos: Sequence[Vals], star: Vals | None,
               kws: Mapping[str, Vals], kwstar: Vals | None, site: Site, *,
               exact: bool = False, need_value: bool = True) -> Vals:
-        """Call every callable in `callee` at `site`; return the results (`CallLayer.apply`)."""
+        """Call every callable in `callee` at `site`; return the results (`ApplyLayer.apply`)."""

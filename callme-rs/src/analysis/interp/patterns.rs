@@ -1,4 +1,4 @@
-//! Layer 9 of the interpreter: `match` patterns. What each part of a pattern is matched
+//! Layer 10 of the interpreter: `match` patterns. What each part of a pattern is matched
 //! against, and what its captures bind.
 
 use indexmap::{IndexMap, IndexSet};

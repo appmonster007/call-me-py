@@ -1,4 +1,4 @@
-//! Layer 10 of the interpreter: control flow. Branches, loops, `break` / `continue`, `try`,
+//! Layer 11 of the interpreter: control flow. Branches, loops, `break` / `continue`, `try`,
 //! `match` and `with`, each joining the environments of its paths in flow mode.
 
 use indexmap::IndexSet;

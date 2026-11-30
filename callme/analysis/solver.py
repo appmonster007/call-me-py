@@ -51,11 +51,14 @@ def init_state(prog: Program, state: State | None = None, *,
                       prog.fingerprint, True if flow_sensitive is None else flow_sensitive)
     else:
         if state.program is not None and state.program != prog.fingerprint:
-            raise ValueError("state was produced for a different program (or another version of it)")
+            raise ValueError(
+                "state was produced for a different program (or another version of it)")
         if max_contexts is not None and max_contexts != state.max_ctx:
-            raise ValueError(f"max_contexts={max_contexts} conflicts with state.max_ctx={state.max_ctx}")
+            raise ValueError(
+                f"max_contexts={max_contexts} conflicts with state.max_ctx={state.max_ctx}")
         if flow_sensitive is not None and flow_sensitive != state.flow:
-            raise ValueError(f"flow_sensitive={flow_sensitive} conflicts with state.flow={state.flow}")
+            raise ValueError(
+                f"flow_sensitive={flow_sensitive} conflicts with state.flow={state.flow}")
         state.program = prog.fingerprint
     for entry in prog.entries or (prog.module,):
         state.register(Node(entry, Ctx()))
@@ -129,7 +132,8 @@ def confirm_decorators(state: State) -> bool:
     and clears `pending_decos`. Call it after a round that changed nothing else. Returns True
     if any site is new.
     """
-    new_unknown = {(n, s) for n, sites in state.pending_decos.items() for s in sites} - state.unknown_decos
+    new_unknown = ({(n, s) for n, sites in state.pending_decos.items() for s in sites}
+                   - state.unknown_decos)
     state.pending_decos.clear()
     if not new_unknown:
         return False
@@ -194,7 +198,8 @@ class CallGraphPass:
         return self.solver == "worklist"
 
     def step(self, prog: Program, facts: Facts) -> bool:
-        """Run one solver round (or, with the worklist, the whole fixpoint); return True if it changed."""
+        """Run one solver round (or, with the worklist, the whole fixpoint); return True if it
+        changed."""
         state = facts.get(self.name, State)
         if self.solver == "worklist":
             from .worklist import solve_worklist  # worklist imports this module

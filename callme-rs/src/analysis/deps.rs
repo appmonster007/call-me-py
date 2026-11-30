@@ -1,184 +1,20 @@
-//! Dependency tracking for the worklist solver: the keys of the state a node's analysis
-//! reads, and who read them.
+//! Dependency tracking for the worklist solver: which nodes read which `DepKey`s of the
+//! `State`.
+//!
+//! The keys and the tables that hold their readers are in `readers`. `Deps` records the node
+//! being analysed as a reader of everything it reads, and when a key grows it moves the key's
+//! readers into the stale list, from where `worklist::solve_worklist` queues them. While a
+//! statement of a sparse body runs (`stmt_sub`), every read is recorded for that statement in
+//! `sparse` as well.
 
-use rustc_hash::{FxHashMap, FxHashSet};
-
-use crate::model::{ClassId, FuncId, NodeId, TokId, Vals};
+use crate::model::{ClassId, NodeId, TokId, Vals};
 use crate::syntax::Name;
 
+use super::readers::{DepKey, KeyTables};
 use super::sparse::{SparseCache, StmtSub};
-use super::state::Key;
 
 /// Unseen rank sentinel in `Deps::post_order` and SCC ceiling tables.
 pub const UNSEEN_RANK: u32 = u32::MAX;
-
-/// A part of the state that a node's analysis may read.
-///
-/// The worklist solver records, while a node is analysed, which keys it reads; when a join
-/// grows a key, the nodes that read it are analysed again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DepKey {
-    /// the return value of a node
-    Ret(NodeId),
-    /// the full summary environment of a node (flow-insensitive mode)
-    Env(NodeId),
-    /// one variable in the summary environment of a node
-    EnvVar(NodeId, Name),
-    /// the entry state of a widened node
-    Entry(NodeId),
-    /// the side-effect writes of a node
-    Writes(NodeId),
-    /// the set of contexts (nodes) of a function
-    Contexts(FuncId),
-    /// one variable across every context of a function
-    FuncEnv(FuncId, Name),
-    /// all writes from other scopes into a function
-    Extern(FuncId),
-    /// writes from other scopes into one variable of a function
-    ExternVar(FuncId, Name),
-    /// the default values of a closure token
-    Defaults(TokId),
-    /// the set of attribute names defined on a class itself
-    Class(ClassId),
-    /// one attribute (and must-binding) defined on a class itself
-    ClassAttr(ClassId, Name),
-    /// bases, metaclasses and builtin container bases of a class
-    Hierarchy(ClassId),
-    /// whether any class in the program has a builtin container base
-    BuiltinBases,
-    /// the set of attribute names stored on an instance token
-    Inst(TokId),
-    /// one attribute stored on an instance token
-    InstAttr(TokId, Name),
-    /// the contents (or dict keys) of a container token
-    Heap(TokId),
-}
-
-impl DepKey {
-    /// Return the key's kind as Python spells it: "ret", "env_var", "class_attr", ...
-    pub fn kind(self) -> &'static str {
-        match self {
-            DepKey::Ret(_) => "ret",
-            DepKey::Env(_) => "env",
-            DepKey::EnvVar(_, _) => "env_var",
-            DepKey::Entry(_) => "entry",
-            DepKey::Writes(_) => "writes",
-            DepKey::Contexts(_) => "contexts",
-            DepKey::FuncEnv(_, _) => "func_env",
-            DepKey::Extern(_) => "extern",
-            DepKey::ExternVar(_, _) => "extern_var",
-            DepKey::Defaults(_) => "defaults",
-            DepKey::Class(_) => "class",
-            DepKey::ClassAttr(_, _) => "class_attr",
-            DepKey::Hierarchy(_) => "hierarchy",
-            DepKey::BuiltinBases => "builtin_bases",
-            DepKey::Inst(_) => "inst",
-            DepKey::InstAttr(_, _) => "inst_attr",
-            DepKey::Heap(_) => "heap",
-        }
-    }
-}
-
-/// Compact, deterministic reader set for one dependency key.
-///
-/// Most keys have a single reader, which is stored inline without allocating. Keys with up to
-/// 16 readers use a contiguous `Vec`; larger sets add an `FxHashSet` for O(1) deduplication
-/// while keeping a dense slice for fast deterministic wakeups.
-#[derive(Clone, Debug)]
-enum Readers {
-    /// a single reader, stored inline
-    One(NodeId),
-    /// 2..=16 readers in insertion order
-    Small(Vec<NodeId>),
-    /// >16 readers in insertion order, with a hash set for O(1) dedup
-    Large {
-        /// readers in insertion order
-        list: Vec<NodeId>,
-        /// membership index
-        set: FxHashSet<NodeId>,
-    },
-}
-
-impl Readers {
-    /// Add `cur` to this reader set if not already present.
-    #[inline]
-    fn insert(&mut self, cur: NodeId) {
-        match self {
-            Readers::One(n) => {
-                if *n != cur {
-                    *self = Readers::Small(vec![*n, cur]);
-                }
-            }
-            Readers::Small(v) => {
-                if v.last() == Some(&cur) || v.contains(&cur) {
-                    return;
-                }
-                v.push(cur);
-                if v.len() > 16 {
-                    let list = std::mem::take(v);
-                    let set: FxHashSet<NodeId> = list.iter().copied().collect();
-                    *self = Readers::Large { list, set };
-                }
-            }
-            Readers::Large { list, set } => {
-                if list.last() == Some(&cur) {
-                    return;
-                }
-                if set.insert(cur) {
-                    list.push(cur);
-                }
-            }
-        }
-    }
-
-    /// Return the readers in insertion order as a contiguous slice.
-    #[inline]
-    fn as_slice(&self) -> &[NodeId] {
-        match self {
-            Readers::One(n) => std::slice::from_ref(n),
-            Readers::Small(v) => v,
-            Readers::Large { list, .. } => list,
-        }
-    }
-}
-
-/// Insert `cur` into a dense handle-indexed reader vector at `id`.
-#[inline]
-fn record_dense<K: Key>(slots: &mut Vec<Option<Readers>>, id: K, cur: NodeId) {
-    let i = id.index();
-    if i >= slots.len() {
-        slots.resize(i + 1, None);
-    }
-    match &mut slots[i] {
-        Some(r) => r.insert(cur),
-        slot @ None => *slot = Some(Readers::One(cur)),
-    }
-}
-
-/// Insert `cur` into a composite `(K, Name)` reader map.
-#[inline]
-fn record_named<K: Copy + Eq + std::hash::Hash>(
-    map: &mut FxHashMap<(K, Name), Readers>,
-    id: K,
-    name: Name,
-    cur: NodeId,
-) {
-    match map.get_mut(&(id, name)) {
-        Some(r) => r.insert(cur),
-        None => {
-            map.insert((id, name), Readers::One(cur));
-        }
-    }
-}
-
-/// Insert `cur` into a singleton `Option<Readers>` slot.
-#[inline]
-fn record_slot(slot: &mut Option<Readers>, cur: NodeId) {
-    match slot {
-        Some(r) => r.insert(cur),
-        None => *slot = Some(Readers::One(cur)),
-    }
-}
 
 /// Size of the per-visit direct-mapped cache for composite `(id, name)` reads (power of two).
 const VISIT_CACHE_LEN: usize = 64;
@@ -187,8 +23,7 @@ const VISIT_CACHE_LEN: usize = 64;
 #[inline]
 fn cache_slot(tag: u32, id: u32, name: Name) -> usize {
     let ptr = name.as_str().as_ptr() as usize;
-    let x = (tag as usize)
-        .wrapping_mul(0x9e37_79b9)
+    let x = (tag as usize).wrapping_mul(0x9e37_79b9)
         ^ (id as usize).wrapping_mul(0x85eb_ca6b)
         ^ (ptr >> 3).wrapping_mul(0xc2b2_ae35);
     (x ^ (x >> 16)) & (VISIT_CACHE_LEN - 1)
@@ -196,10 +31,11 @@ fn cache_slot(tag: u32, id: u32, name: Name) -> usize {
 
 /// What the worklist solver tracks while it runs: who read which key, what grew, and DFS order.
 ///
-/// Single-id keys are stored in dense vectors indexed directly by handle (`NodeId`, `FuncId`,
-/// `ClassId`, `TokId`); composite `(id, name)` keys use per-kind hash maps fronted by a small
-/// per-visit direct-mapped cache. `stale` is epoch-marked into a dense vector so draining and
-/// deduplicating wakeups needs no hashing.
+/// `read` records `current` as a reader of a key; reads made while `current` is None (outside
+/// the solver's visits) are not recorded. Repeated reads of a composite `(id, name)` key within
+/// one visit are filtered by a small direct-mapped cache, and repeated MRO reads by an epoch
+/// mark per class. `stale` is epoch-marked into a dense vector so draining and deduplicating
+/// wakeups needs no hashing.
 #[derive(Clone, Debug)]
 pub struct Deps {
     /// the node being analysed, whose reads are recorded (set by `solver::visit_at`)
@@ -230,42 +66,10 @@ pub struct Deps {
     stale_mark: Vec<u32>,
     /// current stale epoch (bumped when `stale_list` is drained)
     stale_epoch: u32,
-    /// dense reader tables for single-id keys
-    ret: Vec<Option<Readers>>,
-    /// dense reader table for full-env FI reads
-    env: Vec<Option<Readers>>,
-    /// dense reader table for widened entry reads
-    entry: Vec<Option<Readers>>,
-    /// dense reader table for side-effect write reads
-    writes: Vec<Option<Readers>>,
-    /// dense reader table for function context-set reads
-    contexts: Vec<Option<Readers>>,
-    /// dense reader table for whole-function extern reads
-    extern_: Vec<Option<Readers>>,
-    /// dense reader table for closure default reads
-    defaults: Vec<Option<Readers>>,
-    /// dense reader table for whole-class attribute-set reads
-    cls_all: Vec<Option<Readers>>,
-    /// dense reader table for per-class hierarchy reads
-    hierarchy: Vec<Option<Readers>>,
-    /// dense reader table for whole-instance attribute-set reads
-    inst_all: Vec<Option<Readers>>,
-    /// dense reader table for heap box reads
-    heap: Vec<Option<Readers>>,
-    /// readers of whether any class has builtin container bases
-    builtin_bases: Option<Readers>,
-    /// last node that read `builtin_bases` (O(1) repeat fast-path)
+    /// the readers of every key
+    tables: KeyTables<NodeId>,
+    /// last node that read `BuiltinBases` (O(1) repeat fast-path)
     builtin_bases_last: Option<NodeId>,
-    /// composite `(NodeId, Name)` reader table for `EnvVar`
-    env_var: FxHashMap<(NodeId, Name), Readers>,
-    /// composite `(FuncId, Name)` reader table for `FuncEnv`
-    func_env: FxHashMap<(FuncId, Name), Readers>,
-    /// composite `(FuncId, Name)` reader table for `ExternVar`
-    extern_var: FxHashMap<(FuncId, Name), Readers>,
-    /// composite `(ClassId, Name)` reader table for `ClassAttr`
-    class_attr: FxHashMap<(ClassId, Name), Readers>,
-    /// composite `(TokId, Name)` reader table for `InstAttr`
-    inst_attr: FxHashMap<(TokId, Name), Readers>,
 }
 
 impl Default for Deps {
@@ -285,24 +89,8 @@ impl Default for Deps {
             stale_list: Vec::new(),
             stale_mark: Vec::new(),
             stale_epoch: 1,
-            ret: Vec::new(),
-            env: Vec::new(),
-            entry: Vec::new(),
-            writes: Vec::new(),
-            contexts: Vec::new(),
-            extern_: Vec::new(),
-            defaults: Vec::new(),
-            cls_all: Vec::new(),
-            hierarchy: Vec::new(),
-            inst_all: Vec::new(),
-            heap: Vec::new(),
-            builtin_bases: None,
+            tables: KeyTables::default(),
             builtin_bases_last: None,
-            env_var: FxHashMap::default(),
-            func_env: FxHashMap::default(),
-            extern_var: FxHashMap::default(),
-            class_attr: FxHashMap::default(),
-            inst_attr: FxHashMap::default(),
         }
     }
 }
@@ -312,14 +100,7 @@ impl Deps {
     #[inline]
     pub fn set_current(&mut self, node: Option<NodeId>) -> Option<NodeId> {
         let prev = std::mem::replace(&mut self.current, node);
-        self.visit_epoch = self.visit_epoch.wrapping_add(1);
-        if self.visit_epoch == 0 {
-            self.seen_deref.fill(0);
-            self.visit_cache.fill((0, DepKey::BuiltinBases));
-            self.visit_epoch = 1;
-        }
-        self.bump_mro_epoch();
-        self.builtin_bases_last = None;
+        self.clear_seen();
         prev
     }
 
@@ -329,15 +110,21 @@ impl Deps {
     pub fn set_stmt(&mut self, sub: Option<StmtSub>) {
         self.stmt_sub = sub;
         if sub.is_some() {
-            self.visit_epoch = self.visit_epoch.wrapping_add(1);
-            if self.visit_epoch == 0 {
-                self.seen_deref.fill(0);
-                self.visit_cache.fill((0, DepKey::BuiltinBases));
-                self.visit_epoch = 1;
-            }
-            self.bump_mro_epoch();
-            self.builtin_bases_last = None;
+            self.clear_seen();
         }
+    }
+
+    /// Forget which reads were deduplicated, so that the next ones are recorded again.
+    #[inline]
+    fn clear_seen(&mut self) {
+        self.visit_epoch = self.visit_epoch.wrapping_add(1);
+        if self.visit_epoch == 0 {
+            self.seen_deref.fill(0);
+            self.visit_cache.fill((0, DepKey::BuiltinBases));
+            self.visit_epoch = 1;
+        }
+        self.bump_mro_epoch();
+        self.builtin_bases_last = None;
     }
 
     /// Invalidate the per-visit MRO dedup cache (called when `current` changes or `bases` grows).
@@ -393,7 +180,53 @@ impl Deps {
         }
     }
 
-    /// Record that `current` read the MRO of `cls` (`merged` classes), deduplicated per visit.
+    /// Record `cur`, and the running statement in `sparse`, as readers of `key`.
+    #[inline]
+    fn record(&mut self, key: DepKey, cur: NodeId) {
+        if let Some(sub) = self.stmt_sub
+            && let Some(sp) = self.sparse.as_deref_mut()
+        {
+            sp.tables.record(key, sub);
+        }
+        self.tables.record(key, cur);
+    }
+
+    /// Return true if `current` already read the composite key `key` in this visit (or
+    /// statement), and mark it read otherwise. Keys without a name always return false.
+    #[inline]
+    fn seen_this_visit(&mut self, key: DepKey) -> bool {
+        let (tag, id, name) = match key {
+            DepKey::ClassAttr(c, name) => (1, c.0, name),
+            DepKey::InstAttr(t, name) => (2, t.0, name),
+            DepKey::EnvVar(n, name) => (3, n.0, name),
+            DepKey::FuncEnv(f, name) => (4, f.0, name),
+            DepKey::ExternVar(f, name) => (5, f.0, name),
+            _ => return false,
+        };
+        let s = cache_slot(tag, id, name);
+        if self.visit_cache[s] == (self.visit_epoch, key) {
+            return true;
+        }
+        self.visit_cache[s] = (self.visit_epoch, key);
+        false
+    }
+
+    /// Record that `current` reads `key`.
+    #[inline]
+    pub fn read(&mut self, key: DepKey) {
+        let Some(cur) = self.current else {
+            return;
+        };
+        if matches!(key, DepKey::BuiltinBases) {
+            self.read_builtin_bases();
+        } else if !self.seen_this_visit(key) {
+            self.record(key, cur);
+        }
+    }
+
+    /// Record that `current` read the MRO of `cls`, deduplicated per visit (or statement).
+    ///
+    /// `merged` is every class that some MRO of `cls` may contain; each one's hierarchy is read.
     #[inline]
     pub fn read_mro(&mut self, cls: ClassId, merged: &[ClassId]) {
         let Some(cur) = self.current else {
@@ -410,11 +243,9 @@ impl Deps {
         if let Some(sub) = self.stmt_sub
             && let Some(sp) = self.sparse.as_deref_mut()
         {
-            sp.read_mro(merged, sub);
+            sp.tables.record_mro(merged, sub);
         }
-        for &c in merged {
-            record_dense(&mut self.hierarchy, c, cur);
-        }
+        self.tables.record_mro(merged, cur);
     }
 
     /// Record that `current` observed whether any class has a builtin container base.
@@ -423,227 +254,27 @@ impl Deps {
         let Some(cur) = self.current else {
             return;
         };
-        if self.builtin_bases_last == Some(cur) {
-            return;
-        }
-        self.builtin_bases_last = Some(cur);
-        if let Some(sub) = self.stmt_sub
-            && let Some(sp) = self.sparse.as_deref_mut()
-        {
-            sp.read_builtin_bases(sub);
-        }
-        record_slot(&mut self.builtin_bases, cur);
-    }
-
-    /// Record that `current` reads `key`.
-    #[inline]
-    pub fn read(&mut self, key: DepKey) {
-        let Some(cur) = self.current else {
-            return;
-        };
-        match key {
-            DepKey::Ret(n) => {
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_dense(&mut self.ret, n, cur);
-            }
-            DepKey::Env(n) => {
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_dense(&mut self.env, n, cur);
-            }
-            DepKey::Entry(n) => {
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_dense(&mut self.entry, n, cur);
-            }
-            DepKey::Writes(n) => {
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_dense(&mut self.writes, n, cur);
-            }
-            DepKey::Contexts(f) => {
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_dense(&mut self.contexts, f, cur);
-            }
-            DepKey::Extern(f) => {
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_dense(&mut self.extern_, f, cur);
-            }
-            DepKey::Defaults(t) => {
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_dense(&mut self.defaults, t, cur);
-            }
-            DepKey::Class(c) => {
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_dense(&mut self.cls_all, c, cur);
-            }
-            DepKey::Hierarchy(c) => {
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_dense(&mut self.hierarchy, c, cur);
-            }
-            DepKey::Inst(t) => {
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_dense(&mut self.inst_all, t, cur);
-            }
-            DepKey::Heap(b) => {
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_dense(&mut self.heap, b, cur);
-            }
-            DepKey::BuiltinBases => self.read_builtin_bases(),
-            DepKey::ClassAttr(c, name) => {
-                let s = cache_slot(1, c.0, name);
-                if self.visit_cache[s] == (self.visit_epoch, key) {
-                    return;
-                }
-                self.visit_cache[s] = (self.visit_epoch, key);
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_named(&mut self.class_attr, c, name, cur);
-            }
-            DepKey::InstAttr(t, name) => {
-                let s = cache_slot(2, t.0, name);
-                if self.visit_cache[s] == (self.visit_epoch, key) {
-                    return;
-                }
-                self.visit_cache[s] = (self.visit_epoch, key);
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_named(&mut self.inst_attr, t, name, cur);
-            }
-            DepKey::EnvVar(n, name) => {
-                let s = cache_slot(3, n.0, name);
-                if self.visit_cache[s] == (self.visit_epoch, key) {
-                    return;
-                }
-                self.visit_cache[s] = (self.visit_epoch, key);
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_named(&mut self.env_var, n, name, cur);
-            }
-            DepKey::FuncEnv(f, name) => {
-                let s = cache_slot(4, f.0, name);
-                if self.visit_cache[s] == (self.visit_epoch, key) {
-                    return;
-                }
-                self.visit_cache[s] = (self.visit_epoch, key);
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_named(&mut self.func_env, f, name, cur);
-            }
-            DepKey::ExternVar(f, name) => {
-                let s = cache_slot(5, f.0, name);
-                if self.visit_cache[s] == (self.visit_epoch, key) {
-                    return;
-                }
-                self.visit_cache[s] = (self.visit_epoch, key);
-                if let Some(sub) = self.stmt_sub
-                    && let Some(sp) = self.sparse.as_deref_mut()
-                {
-                    sp.read(key, sub);
-                }
-                record_named(&mut self.extern_var, f, name, cur);
-            }
+        if self.builtin_bases_last != Some(cur) {
+            self.builtin_bases_last = Some(cur);
+            self.record(DepKey::BuiltinBases, cur);
         }
     }
 
     /// Move all recorded readers of collapsed container `old` onto representative `rep`.
     pub fn merge_heap(&mut self, old: TokId, rep: TokId) {
         if let Some(sp) = self.sparse.as_deref_mut() {
-            sp.merge_heap(old, rep);
+            sp.tables.merge_heap(old, rep);
         }
-        let Some(slot) = self.heap.get_mut(old.index()).and_then(Option::take) else {
-            return;
-        };
-        let i = rep.index();
-        if i >= self.heap.len() {
-            self.heap.resize(i + 1, None);
-        }
-        match &mut self.heap[i] {
-            None => self.heap[i] = Some(slot),
-            Some(dst) => {
-                for &n in slot.as_slice() {
-                    dst.insert(n);
-                }
-            }
-        }
+        self.tables.merge_heap(old, rep);
     }
 
     /// Snapshot every current reader of `key` into the stale list and dirty subscribed statements.
+    ///
+    /// Every statement that `sparse` records as reading `key` also made its node a reader of
+    /// `key` here, so `sparse` is only consulted when `key` has readers.
     #[inline]
     pub fn mark_grew(&mut self, key: DepKey) {
-        let readers = match key {
-            DepKey::Ret(n) => self.ret.get(n.index()).and_then(Option::as_ref),
-            DepKey::Env(n) => self.env.get(n.index()).and_then(Option::as_ref),
-            DepKey::EnvVar(n, name) => self.env_var.get(&(n, name)),
-            DepKey::Entry(n) => self.entry.get(n.index()).and_then(Option::as_ref),
-            DepKey::Writes(n) => self.writes.get(n.index()).and_then(Option::as_ref),
-            DepKey::Contexts(f) => self.contexts.get(f.index()).and_then(Option::as_ref),
-            DepKey::FuncEnv(f, name) => self.func_env.get(&(f, name)),
-            DepKey::Extern(f) => self.extern_.get(f.index()).and_then(Option::as_ref),
-            DepKey::ExternVar(f, name) => self.extern_var.get(&(f, name)),
-            DepKey::Defaults(t) => self.defaults.get(t.index()).and_then(Option::as_ref),
-            DepKey::Class(c) => self.cls_all.get(c.index()).and_then(Option::as_ref),
-            DepKey::ClassAttr(c, name) => self.class_attr.get(&(c, name)),
-            DepKey::Hierarchy(c) => self.hierarchy.get(c.index()).and_then(Option::as_ref),
-            DepKey::BuiltinBases => self.builtin_bases.as_ref(),
-            DepKey::Inst(t) => self.inst_all.get(t.index()).and_then(Option::as_ref),
-            DepKey::InstAttr(t, name) => self.inst_attr.get(&(t, name)),
-            DepKey::Heap(b) => self.heap.get(b.index()).and_then(Option::as_ref),
-        };
-        let Some(readers) = readers else {
+        let Some(readers) = self.tables.find(key) else {
             return;
         };
         let epoch = self.stale_epoch;

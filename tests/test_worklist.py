@@ -85,7 +85,7 @@ def test_worklist_resumes_a_round_solver_state() -> None:
 
 
 def test_worklist_resumes_rounds_state_inplace_with_cached_deref() -> None:
-    """A `_deref_cache` entry populated during a rounds run still records hierarchy reads."""
+    """A memoised `deref` result populated during a rounds run still records hierarchy reads."""
     src = """
 def f(): pass
 def sink(a=None): pass
@@ -414,7 +414,7 @@ def dead():
 
 
 def test_targeted_deref_cache_eviction() -> None:
-    """Growing one box or class hierarchy evicts only the `_deref_cache` entries that read it."""
+    """Growing one box or class hierarchy evicts only the memoised `deref` results that read it."""
     from callme.model import Alloc, Box, Builtin, Instance
 
     prog = build_program("class A: pass\nclass B: pass\nclass L(list): pass\n", "deref.py")
@@ -427,11 +427,11 @@ def test_targeted_deref_cache_eviction() -> None:
 
     assert st.deref(v1) == v1
     assert st.deref(v2) == v2
-    assert v1 in st._deref_cache and v2 in st._deref_cache
+    assert v1 in st._deref_memo and v2 in st._deref_memo
 
     st.add_heap(b1, tok1)
-    assert v1 not in st._deref_cache
-    assert v2 in st._deref_cache  # unrelated box stays cached
+    assert v1 not in st._deref_memo
+    assert v2 in st._deref_memo  # unrelated box stays cached
     assert st.deref(v1) == (v1 | tok1)
 
     # Instance deref cached while builtin_bases is empty is evicted when builtin_bases becomes non-empty
@@ -440,15 +440,15 @@ def test_targeted_deref_cache_eviction() -> None:
     assert st.deref(ia) == ia
     assert st.deref(ib) == ib
     st.add_builtin_bases(by_name["L"], ["list"])
-    assert ia not in st._deref_cache and ib not in st._deref_cache
-    assert v2 in st._deref_cache  # box-only entry unaffected
+    assert ia not in st._deref_memo and ib not in st._deref_memo
+    assert v2 in st._deref_memo  # box-only entry unaffected
 
     # Now with builtin_bases non-empty, add_bases(A, ...) evicts ia but keeps ib
     assert st.deref(ia) == ia
     assert st.deref(ib) == ib
     st.add_bases(by_name["A"], [(by_name["L"],)])
-    assert ia not in st._deref_cache
-    assert ib in st._deref_cache
+    assert ia not in st._deref_memo
+    assert ib in st._deref_memo
     st.add_heap(Box("list", Alloc(prog.module, 3, 0)), tok2)
     assert tok2 <= st.deref(ia)
 
@@ -638,7 +638,7 @@ def test_box_graph_cycle_collapse_suppression_and_binop() -> None:
     # Redundant add: storing t1 directly into a does NOT grow closure(a) -> no eviction or wakeup
     st.add_heap(a, frozenset([t1]))
     assert not deps.stale
-    assert frozenset([a]) in st._deref_cache
+    assert frozenset([a]) in st._deref_memo
 
     # Close cycle c -> a (a -> b -> c -> a): all three collapse to one rep
     st.add_heap(c, frozenset([a]))

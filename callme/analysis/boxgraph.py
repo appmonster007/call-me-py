@@ -20,6 +20,10 @@ _NO_BOXES: tuple[Box, ...] = ()
 _NO_MERGES: tuple[tuple[Box, Box], ...] = ()
 _EMPTY_BOX_SET: frozenset[Box] = frozenset()
 
+# What `BoxGraph.add_tokens` returns: `(grown_reps, merges, grown_merged)`.
+type AddResult = tuple[Collection[Box], Collection[tuple[Box, Box]], Collection[Box]]
+_UNCHANGED: AddResult = (_NO_BOXES, _NO_MERGES, _EMPTY_BOX_SET)
+
 
 class BoxGraph:
     """Maintains the transitive stored contents of container `Box`es over a condensed DAG.
@@ -103,9 +107,7 @@ class BoxGraph:
         self.frozen[rep] = val
         return val
 
-    def add_tokens(
-        self, box: Box, diff: Iterable[Token]
-    ) -> tuple[Collection[Box], Collection[tuple[Box, Box]], Collection[Box]]:
+    def add_tokens(self, box: Box, diff: Iterable[Token]) -> AddResult:
         """Record newly stored tokens `diff` in `box` and propagate transitive closure growth.
 
         Returns `(grown_reps, merges, grown_merged)`:
@@ -123,9 +125,7 @@ class BoxGraph:
             return self._add_plain(u, diff)
         return self._add_with_boxes(box, diff)
 
-    def _add_plain(
-        self, u: Box, diff: Iterable[Token]
-    ) -> tuple[Collection[Box], Collection[tuple[Box, Box]], Collection[Box]]:
+    def _add_plain(self, u: Box, diff: Iterable[Token]) -> AddResult:
         """Fast path for `add_tokens` when `diff` contains no `Box` tokens."""
         pts = self.pts
         u_pts = pts.get(u)
@@ -136,13 +136,13 @@ class BoxGraph:
             )
         elif isinstance(diff, (set, frozenset)):
             if diff <= u_pts:
-                return (_NO_BOXES, _NO_MERGES, _EMPTY_BOX_SET)
+                return _UNCHANGED
             added = diff - u_pts
             u_pts.update(added)
         else:
             added_list = [t for t in diff if t not in u_pts]
             if not added_list:
-                return (_NO_BOXES, _NO_MERGES, _EMPTY_BOX_SET)
+                return _UNCHANGED
             u_pts.update(added_list)
             added = added_list
         self.frozen.pop(u, None)
@@ -154,10 +154,13 @@ class BoxGraph:
         self._propagate(queue, grown_reps)
         return (grown_reps, _NO_MERGES, _EMPTY_BOX_SET)
 
-    def _add_with_boxes(
-        self, box: Box, diff: Iterable[Token]
-    ) -> tuple[Collection[Box], Collection[tuple[Box, Box]], Collection[Box]]:
-        """Full path for `add_tokens` when `diff` contains one or more `Box` tokens."""
+    def _add_with_boxes(self, box: Box, diff: Iterable[Token]) -> AddResult:
+        """Full path for `add_tokens` when `diff` contains one or more `Box` tokens.
+
+        First every new `Box -> Box` edge is inserted, collapsing any cycle it closes
+        (`_add_edge`); then the direct tokens and the newly linked children's contents are
+        added to `box`'s representative, and the growth is pushed up to its ancestors.
+        """
         direct_toks: list[Token] = []
         edge_boxes: list[Box] = []
         for t in diff:
@@ -174,7 +177,6 @@ class BoxGraph:
         new_children: list[Box] = []
         collapse_pulls: list[tuple[Box, Box]] = []
 
-        # Step 1: insert every new Box -> Box edge, collapsing cycles immediately.
         parent = self.parent
         u = self.find(box) if box in parent else box
         for child_box in edge_boxes:
@@ -189,10 +191,33 @@ class BoxGraph:
             else:
                 u = self.find(box) if box in parent else box
 
-        # Step 2: add direct non-widen tokens and newly linked children's closures into u.
+        delta_u = self._pull_children(u, direct_toks, new_children)
+        queue: list[tuple[Box, Collection[Token]]] = []
+        if delta_u:
+            self.frozen.pop(u, None)
+            grown_reps.add(u)
+            u_rev = self.rev.get(u)
+            if u_rev:
+                for par in u_rev:
+                    queue.append((par, delta_u))
+        pts = self.pts
+        for par, src in collapse_pulls:
+            p = self.find(par)
+            s = self.find(src)
+            if p != s:
+                s_pts = pts.get(s)
+                if s_pts:
+                    queue.append((p, s_pts))
+        if queue:
+            self._propagate(queue, grown_reps)
+        return (grown_reps, merges, grown_merged)
+
+    def _pull_children(self, u: Box, direct_toks: list[Token],
+                       new_children: list[Box]) -> Collection[Token]:
+        """Add `direct_toks` and the contents of `new_children` to representative `u`, and
+        return the tokens `u` did not hold before."""
         pts = self.pts
         u_pts = pts.get(u)
-        delta_u: list[Token] | set[Token] = []
         if u_pts is None:
             acc: set[Token] = set(direct_toks)
             for child in new_children:
@@ -203,48 +228,25 @@ class BoxGraph:
                         acc.update(c_pts)
             if acc:
                 pts[u] = acc
-                delta_u = acc
-        else:
-            added_set: set[Token] = set()
-            for t in direct_toks:
-                if t not in u_pts:
-                    added_set.add(t)
-            for child in new_children:
-                c = self.find(child)
-                if c != u:
-                    c_pts = pts.get(c)
-                    if c_pts:
-                        if len(c_pts) <= len(u_pts):
-                            for t in c_pts:
-                                if t not in u_pts:
-                                    added_set.add(t)
-                        else:
-                            added_set.update(c_pts - u_pts)
-            if added_set:
-                u_pts.update(added_set)
-                delta_u = added_set
-
-        queue: list[tuple[Box, Collection[Token]]] = []
-        if delta_u:
-            self.frozen.pop(u, None)
-            grown_reps.add(u)
-            u_rev = self.rev.get(u)
-            if u_rev:
-                for par in u_rev:
-                    queue.append((par, delta_u))
-
-        for par, src in collapse_pulls:
-            p = self.find(par)
-            s = self.find(src)
-            if p != s:
-                s_pts = pts.get(s)
-                if s_pts:
-                    queue.append((p, s_pts))
-
-        if queue:
-            self._propagate(queue, grown_reps)
-
-        return (grown_reps, merges, grown_merged)
+            return acc
+        added: set[Token] = set()
+        for t in direct_toks:
+            if t not in u_pts:
+                added.add(t)
+        for child in new_children:
+            c = self.find(child)
+            if c != u:
+                c_pts = pts.get(c)
+                if c_pts:
+                    if len(c_pts) <= len(u_pts):
+                        for t in c_pts:
+                            if t not in u_pts:
+                                added.add(t)
+                    else:
+                        added.update(c_pts - u_pts)
+        if added:
+            u_pts.update(added)
+        return added
 
     def _add_edge(
         self,
@@ -255,18 +257,27 @@ class BoxGraph:
         grown_merged: set[Box],
         collapse_pulls: list[tuple[Box, Box]],
     ) -> bool:
-        """Add edge `u -> v` to the DAG; collapse SCC if it forms a cycle.
+        """Add edge `u -> v` to the DAG, collapsing the cycle it closes into `u`.
 
-        Returns True if the edge stayed acyclic (caller should pull `pts[v]` into `pts[u]`),
-        or False if a cycle was collapsed (contents already merged into the new representative).
+        Returns True if the edge stayed acyclic, so the caller must pull `pts[v]` into `pts[u]`,
+        or False if a cycle was collapsed, whose contents are then merged already. A collapse
+        appends to `merges`, `grown_merged` and `collapse_pulls` as `_merge_contents` says.
+
+        u, v  active representatives, not already linked
         """
-        v_out = self.fwd.get(v)
-        if not v_out:
+        visited = self._reach(v, u) if self.fwd.get(v) else None
+        if visited is None:
             self.fwd.setdefault(u, set()).add(v)
             self.rev.setdefault(v, set()).add(u)
             return True
+        cycle_set, cycle_list = self._cycle(u, visited)
+        self._merge_contents(u, cycle_list, cycle_set, grown_reps, merges, grown_merged,
+                             collapse_pulls)
+        self._redirect_edges(u, cycle_list, cycle_set)
+        return False
 
-        # Check if `u` is reachable from `v` in the current DAG.
+    def _reach(self, v: Box, u: Box) -> set[Box] | None:
+        """Return every box reachable from `v` in the DAG if `u` is one of them, else None."""
         visited: set[Box] = {v}
         stack: list[Box] = [v]
         found = False
@@ -280,27 +291,41 @@ class BoxGraph:
                 elif nxt not in visited:
                     visited.add(nxt)
                     stack.append(nxt)
+        return visited if found else None
 
-        if not found:
-            fwd.setdefault(u, set()).add(v)
-            self.rev.setdefault(v, set()).add(u)
-            return True
-
-        # Collect the exact SCC: nodes reachable from `v` that can also reach `u`.
+    def _cycle(self, u: Box, visited: set[Box]) -> tuple[set[Box], list[Box]]:
+        """Return the members of the cycle that a new edge `u -> v` closes, as a set and as a
+        list starting with `u`: the boxes reachable from `v` (`visited`) that can reach `u`."""
         cycle_set: set[Box] = {u}
         cycle_list: list[Box] = [u]
-        bstack: list[Box] = [u]
+        stack: list[Box] = [u]
         rev = self.rev
-        while bstack:
-            cur = bstack.pop()
+        while stack:
+            cur = stack.pop()
             for prev in rev.get(cur, _NO_BOXES):
                 if prev in visited and prev not in cycle_set:
                     cycle_set.add(prev)
                     cycle_list.append(prev)
-                    bstack.append(prev)
+                    stack.append(prev)
+        return cycle_set, cycle_list
 
-        # Contract `cycle_list` into canonical representative `r = u`, reusing the largest set.
-        r = u
+    def _merge_contents(
+        self,
+        r: Box,
+        cycle_list: list[Box],
+        cycle_set: set[Box],
+        grown_reps: set[Box],
+        merges: list[tuple[Box, Box]],
+        grown_merged: set[Box],
+        collapse_pulls: list[tuple[Box, Box]],
+    ) -> None:
+        """Union the contents of the cycle's members into `pts[r]` and point them at `r`.
+
+        The largest member set is reused. Each other member is appended to `merges` as
+        `(member, r)`, and if its contents grew (or it had grown already in this call) it moves
+        from `grown_reps` to `grown_merged`. The parents outside the cycle of every member that
+        grew are appended to `collapse_pulls` as `(parent, r)`, to receive the new contents.
+        """
         pts = self.pts
         old_lens: dict[Box, int] = {}
         biggest = r
@@ -312,7 +337,7 @@ class BoxGraph:
             if xl > biggest_len:
                 biggest_len = xl
                 biggest = x
-
+        new_len = 0
         if biggest_len > 0:
             merged = pts[biggest]
             for x in cycle_list:
@@ -322,11 +347,10 @@ class BoxGraph:
                         merged.update(xp)
             pts[r] = merged
             new_len = len(merged)
-        else:
-            new_len = 0
 
         parent = self.parent
         frozen = self.frozen
+        rev = self.rev
         for x in cycle_list:
             x_grew = old_lens[x] < new_len
             if x == r:
@@ -348,7 +372,11 @@ class BoxGraph:
                         if par not in cycle_set:
                             collapse_pulls.append((par, r))
 
-        # Redirect incoming and outgoing edges of collapsed members onto `r`.
+    def _redirect_edges(self, r: Box, cycle_list: list[Box], cycle_set: set[Box]) -> None:
+        """Move the edges of the cycle's members onto representative `r`, dropping the edges
+        inside the cycle, so that `fwd` and `rev` stay acyclic."""
+        fwd = self.fwd
+        rev = self.rev
         for x in cycle_list:
             if x == r:
                 continue
@@ -370,7 +398,6 @@ class BoxGraph:
                         p_fwd.discard(x)
                         p_fwd.add(r)
                         r_rev.add(par)
-
         r_fwd = fwd.get(r)
         if r_fwd is not None:
             r_fwd.difference_update(cycle_set)
@@ -382,12 +409,13 @@ class BoxGraph:
             if not r_rev:
                 del rev[r]
 
-        return False
+    def _propagate(self, queue: list[tuple[Box, Collection[Token]]], grown_reps: set[Box]) -> None:
+        """Push newly arrived tokens up through `rev` until every ancestor already holds them.
 
-    def _propagate(
-        self, queue: list[tuple[Box, Collection[Token]]], grown_reps: set[Box]
-    ) -> None:
-        """Push newly arrived tokens upward through `rev` until every ancestor already holds them."""
+        Each ancestor that grew is added to `grown_reps` and its `frozen` copy dropped.
+
+        queue  `(rep, tokens)` pairs still to add, consumed by the call
+        """
         pts = self.pts
         rev = self.rev
         frozen = self.frozen

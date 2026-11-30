@@ -1,4 +1,4 @@
-"""Semi-naive (`delta`) call-dispatch cache for `CallLayer.apply`.
+"""Semi-naive (`delta`) call-dispatch cache for `ApplyLayer.apply`.
 
 During a fixpoint solve (`worklist.solve_worklist` or `solver.CallGraphPass`), many call sites
 are re-executed on node revisits and loop fixpoint checks with identical arguments and an
@@ -18,24 +18,49 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import final
 
-from ..model import EMPTY, ClassId, FuncId, Node, Site, Token, Vals
-from .staging import Env, LocalEnv, Writes
+from ..model import EMPTY, ClassId, Closure, FuncId, Node, Site, Token, Vals
+from .readers import Slot, add_flat
+from .staging import Env, Writes, WritesJoin
 
-SubSlot = "DispatchEntry | set[DispatchEntry]"
 
-
-def _sub_add[K](table: dict[K, DispatchEntry | set[DispatchEntry]], key: K,
-                entry: DispatchEntry) -> None:
-    """Subscribe `entry` to invalidations or dirty notifications on `key`."""
+def _alive[K](table: dict[K, Slot[DispatchEntry]], key: K) -> Sequence[DispatchEntry]:
+    """Return the alive entries subscribed to `key`, unsubscribing the dead ones from `table`."""
     slot = table.get(key)
     if slot is None:
-        table[key] = entry
-    elif slot is entry:
+        return ()
+    if not isinstance(slot, dict):
+        if slot.alive:
+            return (slot,)
+        del table[key]
+        return ()
+    alive = [e for e in slot if e.alive]
+    if len(alive) < len(slot):
+        if alive:
+            table[key] = dict.fromkeys(alive)
+        else:
+            del table[key]
+    return alive
+
+
+def _kill[K](table: dict[K, Slot[DispatchEntry]], key: K) -> None:
+    """Mark every entry subscribed to `key` dead, and drop the subscriptions of `key`."""
+    slot = table.pop(key, None)
+    if slot is None:
         return
-    elif type(slot) is set:
-        slot.add(entry)
+    if isinstance(slot, dict):
+        for e in slot:
+            e.alive = False
     else:
-        table[key] = {slot, entry}
+        slot.alive = False
+
+
+def _push_dirty(dirty: list[Node] | None, target: Node) -> list[Node]:
+    """Return the dirty list `dirty` with `target` appended unless it is already last."""
+    if dirty is None:
+        return [target]
+    if not dirty or dirty[-1] != target:
+        dirty.append(target)
+    return dirty
 
 
 @final
@@ -81,7 +106,7 @@ class DispatchEntry:
     dynamic: list[Token]
     all_closures: bool
     ret: Vals
-    writes: dict[FuncId, LocalEnv] | None
+    writes: WritesJoin | None
     writes_cache: Writes | None
     kills: frozenset[str] | None
     fresh_pending: list[Node] | None
@@ -149,21 +174,48 @@ class DispatchEntry:
                 return False
         return True
 
+    def delta(self, callee: Vals, pos: Sequence[Vals], star: Vals | None,
+              kws: Mapping[str, Vals], kwstar: Vals | None, need_value: bool, can_kill: bool,
+              defaults_ver: int) -> Vals | None:
+        """Return the tokens of `callee` this entry has not dispatched, or None if it cannot serve.
+
+        The entry serves a call with the same arguments (`matches`) whose callee is the callee
+        set it dispatched last, or a superset of it. For a superset, `callee` becomes the last
+        callee set.
+        """
+        if not self.matches(pos, star, kws, kwstar, need_value, can_kill, defaults_ver):
+            return None
+        last = self.last_callee
+        if callee is last or callee == last:
+            return EMPTY
+        if len(last) < len(callee) and last <= callee:
+            self.last_callee = callee
+            return callee - last
+        return None
+
+    def is_clean(self) -> bool:
+        """Return True if replaying the cached result is all a matching call needs to do.
+
+        That is when no token must run on every call and no target is still fresh or has a
+        result or writes that grew since they were cached.
+        """
+        return not (self.dynamic or self.dirty_ret or self.dirty_writes or self.fresh_pending)
+
+    def note_kinds(self, delta: Vals) -> None:
+        """Clear `all_closures`, and the kills that rely on it, if `delta` has a non-closure."""
+        if self.all_closures:
+            for t in delta:
+                if type(t) is not Closure:
+                    self.all_closures = False
+                    self.kills = None
+                    return
+
     def add_writes(self, tw: Mapping[FuncId, Env]) -> None:
         """Join callee side-effect writes `tw` into this entry's accumulated writes."""
         ws = self.writes
         if ws is None:
-            ws = self.writes = {}
-        changed = False
-        for owner, env in tw.items():
-            dst = ws.get(owner)
-            if dst is None:
-                dst = LocalEnv()
-                ws[owner] = dst
-            for name, vals in env.items():
-                if dst.join(name, vals):
-                    changed = True
-        if changed:
+            ws = self.writes = WritesJoin()
+        if ws.join(tw):
             self.writes_cache = None
 
     def finished_writes(self) -> Writes:
@@ -171,7 +223,7 @@ class DispatchEntry:
         cached = self.writes_cache
         if cached is None:
             ws = self.writes
-            cached = {} if ws is None else {owner: acc.finish() for owner, acc in ws.items()}
+            cached = {} if ws is None else ws.finish()
             self.writes_cache = cached
         return cached
 
@@ -196,11 +248,11 @@ class DispatchCache:
     )
 
     by_node: dict[Node, dict[Site, DispatchEntry]]
-    ret_subs: dict[Node, DispatchEntry | set[DispatchEntry]]
-    writes_subs: dict[Node, DispatchEntry | set[DispatchEntry]]
-    call_subs: dict[ClassId, DispatchEntry | set[DispatchEntry]]
-    init_subs: dict[ClassId, DispatchEntry | set[DispatchEntry]]
-    hier_subs: dict[ClassId, DispatchEntry | set[DispatchEntry]]
+    ret_subs: dict[Node, Slot[DispatchEntry]]
+    writes_subs: dict[Node, Slot[DispatchEntry]]
+    call_subs: dict[ClassId, Slot[DispatchEntry]]
+    init_subs: dict[ClassId, Slot[DispatchEntry]]
+    hier_subs: dict[ClassId, Slot[DispatchEntry]]
     pending_by_node: dict[Node, list[DispatchEntry]]
     defaults_ver: int
 
@@ -224,27 +276,28 @@ class DispatchCache:
 
     def sub_ret(self, target: Node, entry: DispatchEntry) -> None:
         """Subscribe `entry` to growth of `State.ret[target]`."""
-        _sub_add(self.ret_subs, target, entry)
+        add_flat(self.ret_subs, target, entry)
 
     def sub_writes(self, target: Node, entry: DispatchEntry) -> None:
         """Subscribe `entry` to growth of `State.writes[target]`."""
-        _sub_add(self.writes_subs, target, entry)
+        add_flat(self.writes_subs, target, entry)
 
     def sub_call(self, mro: tuple[ClassId, ...], entry: DispatchEntry) -> None:
         """Subscribe `entry` to `__call__` and hierarchy changes on every class in `mro`."""
         call_subs = self.call_subs
         hier_subs = self.hier_subs
         for c in mro:
-            _sub_add(call_subs, c, entry)
-            _sub_add(hier_subs, c, entry)
+            add_flat(call_subs, c, entry)
+            add_flat(hier_subs, c, entry)
 
     def sub_init(self, mro: tuple[ClassId, ...], entry: DispatchEntry) -> None:
-        """Subscribe `entry` to `__new__`, `__init__` and hierarchy changes on every class in `mro`."""
+        """Subscribe `entry` to `__new__`, `__init__` and hierarchy changes on every class in
+        `mro`."""
         init_subs = self.init_subs
         hier_subs = self.hier_subs
         for c in mro:
-            _sub_add(init_subs, c, entry)
-            _sub_add(hier_subs, c, entry)
+            add_flat(init_subs, c, entry)
+            add_flat(hier_subs, c, entry)
 
     def add_pending(self, node: Node, entry: DispatchEntry, target: Node) -> None:
         """Record an uncommitted edge target for flow-insensitive local fixpoint retries."""
@@ -260,7 +313,8 @@ class DispatchCache:
             pt.append(target)
 
     def commit_node(self, node: Node) -> None:
-        """Clear uncommitted edge targets for `node` once `solver.visit` adds them to `State.edges`."""
+        """Clear the uncommitted edge targets of `node`, once `solver.visit` has added them to
+        `State.edges`."""
         entries = self.pending_by_node.pop(node, None)
         if entries is not None:
             for e in entries:
@@ -268,69 +322,13 @@ class DispatchCache:
 
     def on_ret_grew(self, target: Node) -> None:
         """Notify every alive entry subscribed to `target`'s return value."""
-        slot = self.ret_subs.get(target)
-        if slot is None:
-            return
-        if type(slot) is set:
-            dead: list[DispatchEntry] | None = None
-            for e in slot:
-                if e.alive:
-                    dr = e.dirty_ret
-                    if dr is None:
-                        e.dirty_ret = [target]
-                    elif not dr or dr[-1] != target:
-                        dr.append(target)
-                else:
-                    if dead is None:
-                        dead = [e]
-                    else:
-                        dead.append(e)
-            if dead is not None:
-                for e in dead:
-                    slot.discard(e)
-                if not slot:
-                    self.ret_subs.pop(target, None)
-        elif slot.alive:
-            dr = slot.dirty_ret
-            if dr is None:
-                slot.dirty_ret = [target]
-            elif not dr or dr[-1] != target:
-                dr.append(target)
-        else:
-            self.ret_subs.pop(target, None)
+        for e in _alive(self.ret_subs, target):
+            e.dirty_ret = _push_dirty(e.dirty_ret, target)
 
     def on_writes_grew(self, target: Node) -> None:
         """Notify every alive entry subscribed to `target`'s side-effect writes."""
-        slot = self.writes_subs.get(target)
-        if slot is None:
-            return
-        if type(slot) is set:
-            dead: list[DispatchEntry] | None = None
-            for e in slot:
-                if e.alive:
-                    dw = e.dirty_writes
-                    if dw is None:
-                        e.dirty_writes = [target]
-                    elif not dw or dw[-1] != target:
-                        dw.append(target)
-                else:
-                    if dead is None:
-                        dead = [e]
-                    else:
-                        dead.append(e)
-            if dead is not None:
-                for e in dead:
-                    slot.discard(e)
-                if not slot:
-                    self.writes_subs.pop(target, None)
-        elif slot.alive:
-            dw = slot.dirty_writes
-            if dw is None:
-                slot.dirty_writes = [target]
-            elif not dw or dw[-1] != target:
-                dw.append(target)
-        else:
-            self.writes_subs.pop(target, None)
+        for e in _alive(self.writes_subs, target):
+            e.dirty_writes = _push_dirty(e.dirty_writes, target)
 
     def on_defaults_grew(self) -> None:
         """Bump the defaults version so entries that read closure defaults rebuild."""
@@ -338,33 +336,14 @@ class DispatchCache:
 
     def invalidate_call(self, cls: ClassId) -> None:
         """Invalidate every entry whose cached `Instance` dispatch depended on `cls.__call__`."""
-        slot = self.call_subs.pop(cls, None)
-        if slot is None:
-            return
-        if type(slot) is set:
-            for e in slot:
-                e.alive = False
-        else:
-            slot.alive = False
+        _kill(self.call_subs, cls)
 
     def invalidate_init(self, cls: ClassId) -> None:
-        """Invalidate every entry whose cached `ClassObj` dispatch depended on `cls.__new__`/`__init__`."""
-        slot = self.init_subs.pop(cls, None)
-        if slot is None:
-            return
-        if type(slot) is set:
-            for e in slot:
-                e.alive = False
-        else:
-            slot.alive = False
+        """Invalidate every entry whose cached `ClassObj` dispatch depended on `cls.__new__` or
+        `cls.__init__`."""
+        _kill(self.init_subs, cls)
 
     def invalidate_hier(self, cls: ClassId) -> None:
-        """Invalidate every entry whose cached class/instance dispatch depended on `cls`'s hierarchy."""
-        slot = self.hier_subs.pop(cls, None)
-        if slot is None:
-            return
-        if type(slot) is set:
-            for e in slot:
-                e.alive = False
-        else:
-            slot.alive = False
+        """Invalidate every entry whose cached class or instance dispatch depended on `cls`'s
+        hierarchy."""
+        _kill(self.hier_subs, cls)
