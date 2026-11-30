@@ -41,45 +41,42 @@ impl ICFG {
         out
     }
 
-    /// Return one edge per call: from the caller's CALL point to the callee's entry.
-    pub fn call_edges(&self, prog: &Program, values: &Values) -> Vec<IEdge> {
-        self.calls
-            .iter()
-            .map(|e| {
-                let (call_pt, _) = self.cfg(prog, values, e.caller).calls[&e.site];
-                let entry = self.cfg(prog, values, e.callee).entry;
-                IEdge {
-                    src: e.caller,
-                    src_pt: call_pt,
-                    dst: e.callee,
-                    dst_pt: entry,
-                    kind: EdgeKind::Call,
-                    site: Some(e.site),
-                }
-            })
-            .collect()
+    /// Return the edge of call `e` (one of `calls`) from the caller's CALL point to the callee's
+    /// entry.
+    pub fn call_edge(&self, prog: &Program, values: &Values, e: &Edge) -> IEdge {
+        let (call_pt, _) = self.cfg(prog, values, e.caller).calls[&e.site];
+        let entry = self.cfg(prog, values, e.callee).entry;
+        IEdge { src: e.caller, src_pt: call_pt, dst: e.callee, dst_pt: entry, kind: EdgeKind::Call, site: Some(e.site) }
     }
 
-    /// Return one edge per call: from the callee's exit to the caller's AFTER_CALL point.
+    /// Return the edge of call `e` (one of `calls`) from the callee's exit to the caller's
+    /// AFTER_CALL point.
     ///
     /// A return goes back only to the caller node that made the call, so only paths with
     /// matching calls and returns exist between contexts.
+    pub fn return_edge(&self, prog: &Program, values: &Values, e: &Edge) -> IEdge {
+        let (_, ret_pt) = self.cfg(prog, values, e.caller).calls[&e.site];
+        let exit = self.cfg(prog, values, e.callee).exit;
+        IEdge { src: e.callee, src_pt: exit, dst: e.caller, dst_pt: ret_pt, kind: EdgeKind::Return, site: Some(e.site) }
+    }
+
+    /// Return the `i`-th of the `2 * calls.len()` call and return edges: the call edges in the
+    /// order of `calls`, then the return edges in the same order.
+    pub fn call_or_return_edge(&self, prog: &Program, values: &Values, i: usize) -> IEdge {
+        match self.calls.get(i) {
+            Some(e) => self.call_edge(prog, values, e),
+            None => self.return_edge(prog, values, &self.calls[i - self.calls.len()]),
+        }
+    }
+
+    /// Return one edge per call: from the caller's CALL point to the callee's entry.
+    pub fn call_edges(&self, prog: &Program, values: &Values) -> Vec<IEdge> {
+        self.calls.iter().map(|e| self.call_edge(prog, values, e)).collect()
+    }
+
+    /// Return one edge per call: from the callee's exit to the caller's AFTER_CALL point.
     pub fn return_edges(&self, prog: &Program, values: &Values) -> Vec<IEdge> {
-        self.calls
-            .iter()
-            .map(|e| {
-                let (_, ret_pt) = self.cfg(prog, values, e.caller).calls[&e.site];
-                let exit = self.cfg(prog, values, e.callee).exit;
-                IEdge {
-                    src: e.callee,
-                    src_pt: exit,
-                    dst: e.caller,
-                    dst_pt: ret_pt,
-                    kind: EdgeKind::Return,
-                    site: Some(e.site),
-                }
-            })
-            .collect()
+        self.calls.iter().map(|e| self.return_edge(prog, values, e)).collect()
     }
 
     /// Return every edge: intraprocedural, then call, then return edges.

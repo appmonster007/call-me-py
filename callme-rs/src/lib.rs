@@ -8,13 +8,15 @@
 //! The packages follow the pipeline, and each one only uses the packages before it:
 //! `syntax` (CPython-shaped syntax trees) ← `model` (ids, values, graphs) ← `frontend`
 //! (source → `Program`) ← `stubs` (builtin and stdlib models) ← `analysis` (the interpreter
-//! and the fixpoint) ← `output` (call graph, JSON, DOT, saved states).
+//! and the fixpoint) ← `output` (call graph, JSON, DOT, saved states). Beside them, `error`
+//! is shared by all, and `par` holds the thread helpers of `frontend` and `output`.
 
 pub mod analysis;
 pub mod error;
 pub mod frontend;
 pub mod model;
 pub mod output;
+pub(crate) mod par;
 pub mod stubs;
 pub mod syntax;
 

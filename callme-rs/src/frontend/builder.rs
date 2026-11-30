@@ -2,16 +2,23 @@
 //!
 //! `ProgramBuilder` takes one module at a time (`add_module`) and then links them (`finish`).
 //! `build_program` uses it for a single source string; `loader` for files on disk.
+//!
+//! A module is parsed and walked on its own (`parse_and_walk_module`), with ids counted from 0,
+//! and then merged (`ProgramBuilder::merge_module`), which shifts its ids past those of the
+//! modules merged before. The loader parses the files of an import wave on several threads
+//! this way and merges them in discovery order, so the ids are those of a sequential load.
+//! `finish` builds the CFGs on several threads too.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
-use crate::model::{ClassId, FuncId, SymId, module_name};
+use crate::model::{CFG, ClassId, FuncId, SymId, module_name};
+use crate::par;
 use crate::syntax::Name;
 use crate::syntax::ast::{ClassDef, Expr, FunctionDef, Lambda, Module, ScopeKey, Stmt};
 use crate::syntax::parse_module;
@@ -127,6 +134,49 @@ pub fn fingerprint(files: &BTreeMap<String, String>) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Programs with fewer functions than this build their CFGs on one thread.
+const CFG_PAR_MIN: usize = 128;
+
+/// Number of consecutive functions a CFG thread takes at a time.
+const CFG_CHUNK: usize = 16;
+
+/// What `link_star_imports` and the loader need from a module's syntax tree, taken when the
+/// module is parsed.
+#[derive(Default)]
+pub(crate) struct StarFacts {
+    /// the module's literal `__all__`, if it has one
+    pub literal_all: Option<NameSet>,
+    /// `(level, module)` of each `from ... import *` in the module body
+    pub star_imports: Vec<(u32, Option<Name>)>,
+}
+
+/// One parsed and walked module, with function and class ids counted from 0.
+///
+/// `parse_and_walk_module` builds it without a `ProgramBuilder`, so that several threads can
+/// build them at once, and `ProgramBuilder::merge_module` adds it to the program.
+pub(crate) struct ParsedModule {
+    /// module dotted name
+    pub name: Name,
+    /// source file path recorded in ids
+    pub filename: String,
+    /// normalised source text
+    pub source: String,
+    /// whether this module is a package (`__init__.py`)
+    pub package: bool,
+    /// whether `from __future__ import annotations` is active
+    pub future_annotations: bool,
+    /// functions of this module, module body first, with 0-based local ids
+    pub funcs: Vec<FuncInfo>,
+    /// `(scope_key, local_func_id)` pairs for `by_node`
+    pub by_node: Vec<(ScopeKey, FuncId)>,
+    /// classes of this module, with 0-based local ids
+    pub classes: Vec<ClassInfo>,
+    /// `(scope_key, local_class_id)` pairs for `class_by_node`
+    pub class_by_node: Vec<(ScopeKey, ClassId)>,
+    /// its literal `__all__` and star imports
+    pub stars: StarFacts,
+}
+
 /// Collects the functions, classes and modules of a program while its files are parsed.
 #[derive(Default)]
 pub struct ProgramBuilder {
@@ -144,30 +194,36 @@ pub struct ProgramBuilder {
     pub module_infos: Vec<ModuleInfo>,
     /// source by file name
     sources: BTreeMap<String, String>,
+    /// the literal `__all__` and star imports of each module, by module index
+    stars: Vec<StarFacts>,
 }
 
-/// The state of registering one module's functions and classes.
+/// The state of registering one module's functions and classes into 0-based local tables.
 struct ModuleWalk<'b> {
-    /// the builder being filled
-    b: &'b mut ProgramBuilder,
+    /// functions collected for this module, module body at index 0
+    funcs: Vec<FuncInfo>,
+    /// `(scope_key, local_func_id)` entries for this module
+    by_node: Vec<(ScopeKey, FuncId)>,
+    /// classes collected for this module
+    classes: Vec<ClassInfo>,
+    /// `(scope_key, local_class_id)` entries for this module
+    class_by_node: Vec<(ScopeKey, ClassId)>,
     /// the module's file name, recorded in every id
     filename: &'b str,
     /// the module's dotted name, recorded in every id
     name: &'b str,
-    /// the functions of this module, module body first
-    own: Vec<FuncId>,
     /// names declared `global` inside class bodies of this module
     own_class_globals: NameSet,
 }
 
 impl ModuleWalk<'_> {
-    /// Register a def or lambda under `qualname` and return its new id.
+    /// Register a def or lambda under `qualname` and return its new local id.
     fn add(&mut self, node: ScopeNode, qualname: String, parent: FuncId, owner: Option<ClassId>) -> FuncId {
-        let fid = FuncId(u32::try_from(self.b.funcs.len()).expect("fewer than 2^32 functions"));
+        let fid = FuncId(u32::try_from(self.funcs.len()).expect("fewer than 2^32 functions"));
         let (pos, key, kind) = match &node {
             ScopeNode::Def(d) => (d.pos, d.key, FuncKind::Def),
             ScopeNode::Lambda(l) => (l.pos, l.key, FuncKind::Lambda),
-            ScopeNode::Module(_) => unreachable!("module bodies are added by add_module"),
+            ScopeNode::Module(_) => unreachable!("module bodies are added by parse_and_walk_module"),
         };
         let info = {
             let (args, body, is_plain_def) = match &node {
@@ -205,9 +261,8 @@ impl ModuleWalk<'_> {
                 comp_captured: NameSet::default(),
             }
         };
-        self.b.funcs.push(info);
-        self.b.by_node.insert(key, fid);
-        self.own.push(fid);
+        self.funcs.push(info);
+        self.by_node.push((key, fid));
         fid
     }
 
@@ -252,7 +307,7 @@ impl ModuleWalk<'_> {
         let frame = comp_frame(pos, gens);
         let mut inner: CompFrame = comps.iter().filter(|(n, _)| !frame.iter().any(|(m, _)| m == n)).copied().collect();
         inner.extend(frame.iter().copied());
-        self.b.funcs[parent.index()].comps.insert(pos, frame);
+        self.funcs[parent.index()].comps.insert(pos, frame);
         for n in parts {
             // in the order of the AST's fields
             self.walk(NodeRef::Expr(n), prefix, parent, owner, &inner);
@@ -277,7 +332,7 @@ impl ModuleWalk<'_> {
         owner: Option<ClassId>,
     ) {
         let fid = self.add(ScopeNode::Def(d.clone()), format!("{prefix}{}", d.name), parent, owner);
-        let inner = format!("{}.", self.b.funcs[fid.index()].sym.qualname);
+        let inner = format!("{}.", self.funcs[fid.index()].sym.qualname);
         for n in &d.decorator_list {
             self.walk(NodeRef::Expr(n), prefix, parent, None, &[]);
         }
@@ -302,7 +357,7 @@ impl ModuleWalk<'_> {
         let fid = self.add(ScopeNode::Lambda(l.clone()), format!("{prefix}<lambda>@{}", l.pos.line), parent, None);
         if !comps.is_empty() {
             // the variables its body reads (its defaults run in the parent)
-            let info = &self.b.funcs[fid.index()];
+            let info = &self.funcs[fid.index()];
             let mut keys = CompFrame::new();
             for n in walk(NodeRef::Expr(&l.body)) {
                 if let NodeRef::Expr(Expr::Name(x)) = n
@@ -313,8 +368,8 @@ impl ModuleWalk<'_> {
                     keys.push((x.id, key));
                 }
             }
-            self.b.funcs[parent.index()].comp_captured.extend(keys.iter().map(|(_, k)| *k));
-            self.b.funcs[fid.index()].comp_keys = keys;
+            self.funcs[parent.index()].comp_captured.extend(keys.iter().map(|(_, k)| *k));
+            self.funcs[fid.index()].comp_keys = keys;
         }
         for n in outer_parts(node) {
             self.walk(n, prefix, parent, None, comps);
@@ -325,11 +380,11 @@ impl ModuleWalk<'_> {
     /// Register class `c` (the statement `node`) and walk its decorators, bases and keywords
     /// (run by `parent`) and its body, whose defs become its methods.
     fn walk_class(&mut self, node: NodeRef<'_>, c: &Arc<ClassDef>, prefix: &str, parent: FuncId) {
-        let cid = ClassId(u32::try_from(self.b.classes.len()).expect("fewer than 2^32 classes"));
+        let cid = ClassId(u32::try_from(self.classes.len()).expect("fewer than 2^32 classes"));
         let sym = SymId::new(format!("{prefix}{}", c.name), self.filename.to_owned(), c.pos.line, c.pos.col, self.name);
         let (c_glob, c_nonloc) = scope_decls(c.body.iter().map(NodeRef::Stmt));
         self.own_class_globals.extend(c_glob.iter().copied());
-        self.b.classes.push(ClassInfo {
+        self.classes.push(ClassInfo {
             id: cid,
             sym,
             node: c.clone(),
@@ -341,7 +396,7 @@ impl ModuleWalk<'_> {
             must_attrs: class_must_attrs(&c.body),
             match_args: class_match_args(&c.body),
         });
-        self.b.class_by_node.insert(c.key, cid);
+        self.class_by_node.push((c.key, cid));
         for n in outer_parts(node) {
             self.walk(n, prefix, parent, None, &[]);
         }
@@ -350,6 +405,105 @@ impl ModuleWalk<'_> {
             self.walk(NodeRef::Stmt(s), &inner, parent, Some(cid), &[]);
         }
     }
+}
+
+/// Return the `FuncInfo` of the body of module `name`, parsed as `tree`, with id 0.
+fn module_func(tree: &Arc<Module>, filename: &str, name: Name) -> FuncInfo {
+    let body: Vec<NodeRef<'_>> = tree.body.iter().map(NodeRef::Stmt).collect();
+    let locals = scope_locals(body.iter().copied(), &[]);
+    let def_names = scope_def_names(body.iter().copied(), &locals);
+    FuncInfo {
+        id: FuncId(0),
+        sym: SymId::new(MODULE_NAME.to_owned(), filename.to_owned(), 1, 0, &name),
+        kind: FuncKind::Module,
+        node: ScopeNode::Module(tree.clone()),
+        parent: None,
+        sig: Sig::default(),
+        locals,
+        owner: None,
+        globals: NameSet::default(),
+        nonlocals: NameSet::default(),
+        must_writes: NameSet::default(),
+        def_names,
+        comps: FxHashMap::default(),
+        comp_keys: CompFrame::new(),
+        comp_captured: NameSet::default(),
+    }
+}
+
+/// Return the literal `__all__` and the star imports of a module whose body is `body`.
+fn star_facts(body: &[Stmt]) -> StarFacts {
+    let mut star_imports = Vec::new();
+    for n in walk_scope(body.iter().map(NodeRef::Stmt)) {
+        if let NodeRef::Stmt(Stmt::ImportFrom(f)) = n
+            && f.names.iter().any(|a| &*a.name == "*")
+        {
+            star_imports.push((f.level, f.module));
+        }
+    }
+    StarFacts { literal_all: module_all(body), star_imports }
+}
+
+/// Parse `source` as module `name` and register its functions and classes in a `ParsedModule`,
+/// with ids counted from 0; see `ProgramBuilder::add_module`.
+///
+/// It needs no `ProgramBuilder`, so several threads can parse modules at once. Returns
+/// `Error::Syntax` for invalid source.
+pub(crate) fn parse_and_walk_module(
+    source: String,
+    filename: String,
+    name: Name,
+    package: bool,
+) -> Result<ParsedModule> {
+    let tree = Arc::new(parse_module(&source).map_err(|err| Error::Syntax { file: filename.clone(), err })?);
+    let mod_id = FuncId(0);
+    let mut w = ModuleWalk {
+        funcs: vec![module_func(&tree, &filename, name)],
+        by_node: vec![(tree.key, mod_id)],
+        classes: Vec::new(),
+        class_by_node: Vec::new(),
+        filename: &filename,
+        name: &name,
+        own_class_globals: NameSet::default(),
+    };
+    for s in &tree.body {
+        w.walk(NodeRef::Stmt(s), "", mod_id, None, &[]);
+    }
+    let ModuleWalk { mut funcs, by_node, classes, class_by_node, own_class_globals, .. } = w;
+    // `global x` makes x a module variable even if the module itself never assigns it
+    let globals: Vec<Name> = funcs.iter().flat_map(|f| f.globals.iter().copied()).collect();
+    funcs[0].locals.extend(globals);
+    funcs[0].locals.extend(own_class_globals);
+    Ok(ParsedModule {
+        name,
+        future_annotations: future_annotations(&tree.body),
+        stars: star_facts(&tree.body),
+        filename,
+        source,
+        package,
+        funcs,
+        by_node,
+        classes,
+        class_by_node,
+    })
+}
+
+/// Return the CFG of each function in `funcs` and the fingerprint of `sources`.
+///
+/// `runs[i]` tells whether `funcs[i]` evaluates its annotations. Large programs build the CFGs
+/// on several threads, and the fingerprint on one more.
+fn build_cfgs_and_fingerprint(
+    funcs: &[FuncInfo],
+    runs: &[bool],
+    sources: &BTreeMap<String, String>,
+) -> (Vec<CFG>, String) {
+    let parallel = funcs.len() >= CFG_PAR_MIN;
+    let (fp, cfgs) = par::join(
+        parallel,
+        || fingerprint(sources),
+        || par::map(funcs.len(), CFG_CHUNK, parallel, |i| build_cfg(&funcs[i], runs[i])),
+    );
+    (cfgs, fp)
 }
 
 impl ProgramBuilder {
@@ -361,14 +515,6 @@ impl ProgramBuilder {
     /// Return the module record at index `i`.
     pub fn module_info(&self, i: usize) -> &ModuleInfo {
         &self.module_infos[i]
-    }
-
-    /// Return the syntax tree of module `info`, or None for a namespace package.
-    pub fn tree(&self, info: &ModuleInfo) -> Option<Arc<Module>> {
-        match &self.funcs[info.func?.index()].node {
-            ScopeNode::Module(m) => Some(m.clone()),
-            _ => None,
-        }
     }
 
     /// Register namespace package `name`, which has no source of its own, and return its index.
@@ -383,7 +529,57 @@ impl ProgramBuilder {
             star_externals: NameSet::default(),
             future_annotations: false,
         });
+        self.stars.push(StarFacts::default());
         self.modules.insert(name, i);
+        i
+    }
+
+    /// Return the literal `__all__` of module `i`, if it has one.
+    pub(crate) fn literal_all(&self, i: usize) -> Option<&NameSet> {
+        self.stars[i].literal_all.as_ref()
+    }
+
+    /// Add module `pm` to the program and return its index.
+    ///
+    /// Its function and class ids, counted from 0, are shifted past those already registered.
+    pub(crate) fn merge_module(&mut self, pm: ParsedModule) -> usize {
+        let f_base = u32::try_from(self.funcs.len()).expect("fewer than 2^32 functions");
+        let c_base = u32::try_from(self.classes.len()).expect("fewer than 2^32 classes");
+        let mod_id = FuncId(f_base);
+        self.funcs.reserve(pm.funcs.len());
+        for mut f in pm.funcs {
+            f.id = FuncId(f.id.0 + f_base);
+            f.parent = f.parent.map(|p| FuncId(p.0 + f_base));
+            f.owner = f.owner.map(|c| ClassId(c.0 + c_base));
+            self.funcs.push(f);
+        }
+        self.by_node.reserve(pm.by_node.len());
+        for (k, fid) in pm.by_node {
+            self.by_node.insert(k, FuncId(fid.0 + f_base));
+        }
+        self.classes.reserve(pm.classes.len());
+        for mut c in pm.classes {
+            c.id = ClassId(c.id.0 + c_base);
+            c.parent = FuncId(c.parent.0 + f_base);
+            self.classes.push(c);
+        }
+        self.class_by_node.reserve(pm.class_by_node.len());
+        for (k, cid) in pm.class_by_node {
+            self.class_by_node.insert(k, ClassId(cid.0 + c_base));
+        }
+        let i = self.module_infos.len();
+        self.module_infos.push(ModuleInfo {
+            name: pm.name,
+            file: Some(pm.filename.clone()),
+            func: Some(mod_id),
+            package: pm.package,
+            exports: NameSet::default(),
+            star_externals: NameSet::default(),
+            future_annotations: pm.future_annotations,
+        });
+        self.stars.push(pm.stars);
+        self.modules.insert(pm.name, i);
+        self.sources.insert(pm.filename, pm.source);
         i
     }
 
@@ -396,53 +592,8 @@ impl ProgramBuilder {
     /// `filename` and `name` are recorded in every id. Returns `Error::Syntax` for invalid
     /// source.
     pub fn add_module(&mut self, source: &str, filename: &str, name: Name, package: bool) -> Result<usize> {
-        let tree = Arc::new(parse_module(source).map_err(|err| Error::Syntax { file: filename.to_owned(), err })?);
-        let mod_id = FuncId(u32::try_from(self.funcs.len()).expect("fewer than 2^32 functions"));
-        let body: Vec<NodeRef<'_>> = tree.body.iter().map(NodeRef::Stmt).collect();
-        let locals = scope_locals(body.iter().copied(), &[]);
-        let def_names = scope_def_names(body.iter().copied(), &locals);
-        self.funcs.push(FuncInfo {
-            id: mod_id,
-            sym: SymId::new(MODULE_NAME.to_owned(), filename.to_owned(), 1, 0, &name),
-            kind: FuncKind::Module,
-            node: ScopeNode::Module(tree.clone()),
-            parent: None,
-            sig: Sig::default(),
-            locals,
-            owner: None,
-            globals: NameSet::default(),
-            nonlocals: NameSet::default(),
-            must_writes: NameSet::default(),
-            def_names,
-            comps: FxHashMap::default(),
-            comp_keys: CompFrame::new(),
-            comp_captured: NameSet::default(),
-        });
-        self.by_node.insert(tree.key, mod_id);
-        let mut w =
-            ModuleWalk { b: self, filename, name: &name, own: vec![mod_id], own_class_globals: NameSet::default() };
-        for s in &tree.body {
-            w.walk(NodeRef::Stmt(s), "", mod_id, None, &[]);
-        }
-        let own = w.own;
-        let own_class_globals = w.own_class_globals;
-        // `global x` makes x a module variable even if the module itself never assigns it
-        let globals: Vec<Name> = own.iter().flat_map(|f| self.funcs[f.index()].globals.iter().copied()).collect();
-        self.funcs[mod_id.index()].locals.extend(globals);
-        self.funcs[mod_id.index()].locals.extend(own_class_globals);
-        let i = self.module_infos.len();
-        self.module_infos.push(ModuleInfo {
-            name,
-            file: Some(filename.to_owned()),
-            func: Some(mod_id),
-            package,
-            exports: NameSet::default(),
-            star_externals: NameSet::default(),
-            future_annotations: future_annotations(&tree.body),
-        });
-        self.modules.insert(name, i);
-        self.sources.insert(filename.to_owned(), source.to_owned());
-        Ok(i)
+        let pm = parse_and_walk_module(source.to_owned(), filename.to_owned(), name, package)?;
+        Ok(self.merge_module(pm))
     }
 
     /// Bind the names of every `from m import *` of a program module, and set `exports`.
@@ -453,44 +604,40 @@ impl ProgramBuilder {
     /// and propagated transitively so the interpreter can re-export stub module names.
     pub fn link_star_imports(&mut self) {
         let mut bodies: IndexMap<Name, FuncId, FxBuildHasher> = IndexMap::default();
-        let mut literal: FxHashMap<Name, Option<NameSet>> = FxHashMap::default();
+        let mut literal: FxHashMap<Name, Option<&NameSet>> = FxHashMap::default();
         let mut stars: IndexMap<Name, Vec<Name>, FxBuildHasher> = IndexMap::default();
         let mut ext_stars: IndexMap<Name, NameSet, FxBuildHasher> = IndexMap::default();
         for (&name, &i) in &self.modules {
             let info = &self.module_infos[i];
-            let (Some(tree), Some(func)) = (self.tree(info), info.func) else {
+            let Some(func) = info.func else {
                 continue;
             };
             bodies.insert(name, func);
-            literal.insert(name, module_all(&tree.body));
+            literal.insert(name, self.stars[i].literal_all.as_ref());
             let mut bases = Vec::new();
             let mut exts = NameSet::default();
-            for n in walk_scope(tree.body.iter().map(NodeRef::Stmt)) {
-                if let NodeRef::Stmt(Stmt::ImportFrom(f)) = n
-                    && f.names.iter().any(|a| &*a.name == "*")
+            for &(level, module) in &self.stars[i].star_imports {
+                if let Some(base) = absolute_module(info, level, module)
+                    && self.modules.contains_key(&base)
                 {
-                    if let Some(base) = absolute_module(info, f.level, f.module)
-                        && self.modules.contains_key(&base)
-                    {
-                        bases.push(base);
-                    } else if f.level == 0
-                        && let Some(m) = f.module
-                    {
-                        exts.insert(m);
-                    }
+                    bases.push(base);
+                } else if level == 0
+                    && let Some(m) = module
+                {
+                    exts.insert(m);
                 }
             }
             stars.insert(name, bases);
             ext_stars.insert(name, exts);
         }
-        let exports = |b: &ProgramBuilder, name: Name| -> NameSet {
+        let exports = |funcs: &[FuncInfo], name: Name| -> NameSet {
             let Some(&func) = bodies.get(&name) else {
                 return NameSet::default(); // a namespace package
             };
             if let Some(Some(lit)) = literal.get(&name) {
-                return lit.clone();
+                return (*lit).clone();
             }
-            b.funcs[func.index()].locals.iter().filter(|n| !n.starts_with('_')).copied().collect()
+            funcs[func.index()].locals.iter().filter(|n| !n.starts_with('_')).copied().collect()
         };
         let mut changed = true;
         while changed {
@@ -499,7 +646,7 @@ impl ProgramBuilder {
                 let body = bodies[&name];
                 let mut new = NameSet::default();
                 for &b in bases {
-                    new.extend(exports(self, b));
+                    new.extend(exports(&self.funcs, b));
                 }
                 let locals = &self.funcs[body.index()].locals;
                 new.retain(|n| !locals.contains(n));
@@ -525,7 +672,7 @@ impl ProgramBuilder {
         }
         let names: Vec<(Name, usize)> = self.modules.iter().map(|(n, i)| (*n, *i)).collect();
         for (name, i) in names {
-            let e = exports(self, name);
+            let e = exports(&self.funcs, name);
             self.module_infos[i].exports = e;
             self.module_infos[i].star_externals = if literal.get(&name).is_some_and(Option::is_some) {
                 NameSet::default()
@@ -535,14 +682,25 @@ impl ProgramBuilder {
         }
     }
 
+    /// Return, for each function, whether it evaluates its annotations: whether its module
+    /// lacks `from __future__ import annotations`.
+    fn annotation_runs(&self) -> Vec<bool> {
+        let future: FxHashSet<&str> = self
+            .modules
+            .iter()
+            .filter_map(|(&name, &i)| self.module_infos[i].future_annotations.then_some(name.as_str()))
+            .collect();
+        if future.is_empty() {
+            return vec![true; self.funcs.len()];
+        }
+        self.funcs.iter().map(|f| !future.contains(f.sym.module.as_str())).collect()
+    }
+
     /// Link star imports, build every CFG, and return the `Program` rooted at `entries`
     /// (module indices).
     pub fn finish(mut self, entries: &[usize]) -> Program {
         self.link_star_imports();
-        let modules = &self.modules;
-        let infos = &self.module_infos;
-        let runs = |f: &FuncInfo| !modules.get(&Name::new(&f.sym.module)).is_some_and(|&i| infos[i].future_annotations);
-        let cfgs = self.funcs.iter().map(|f| build_cfg(f, runs(f))).collect();
+        let (cfgs, fp) = build_cfgs_and_fingerprint(&self.funcs, &self.annotation_runs(), &self.sources);
         let first = &self.module_infos[entries[0]];
         let file = first.file.clone().expect("entries are files");
         let module = first.func.expect("entries have bodies");
@@ -555,7 +713,7 @@ impl ProgramBuilder {
             classes: self.classes,
             class_by_node: self.class_by_node,
             cfgs,
-            fingerprint: fingerprint(&self.sources),
+            fingerprint: fp,
             modules: self.modules,
             module_infos: self.module_infos,
             entries: entry_funcs,

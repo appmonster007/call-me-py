@@ -4,16 +4,45 @@
 //! is a `Name`. Two names are equal exactly when they are the same interned string, so
 //! comparing and hashing a name costs one pointer operation, and copying it costs nothing.
 //! Interned strings are never freed; the set of distinct names in a run is small.
+//!
+//! The loader parses files on several threads, so the table is split into shards, each behind
+//! its own lock, and each thread keeps a cache of the names it has already looked up.
 
+use std::cell::RefCell;
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Deref;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, PoisonError, RwLock};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 
-/// The process-wide table of interned strings.
-static TABLE: LazyLock<Mutex<FxHashSet<&'static str>>> = LazyLock::new(Default::default);
+/// Number of shards of `TABLE` (a power of two); a string's hash picks its shard.
+const SHARDS: usize = 64;
+
+/// The process-wide table of interned strings, in shards.
+static TABLE: LazyLock<[RwLock<FxHashSet<&'static str>>; SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| RwLock::new(FxHashSet::default())));
+
+thread_local! {
+    /// The strings of `TABLE` this thread has looked up, found again without locking.
+    static LOCAL: RefCell<FxHashSet<&'static str>> = RefCell::new(FxHashSet::default());
+}
+
+/// Return the copy of `text` in `TABLE`, adding one if there is none.
+fn intern(text: &str) -> &'static str {
+    let shard = &TABLE[(FxBuildHasher.hash_one(text) as usize) & (SHARDS - 1)];
+    if let Some(&s) = shard.read().unwrap_or_else(PoisonError::into_inner).get(text) {
+        return s;
+    }
+    let mut table = shard.write().unwrap_or_else(PoisonError::into_inner);
+    // another thread may have added it between the two locks
+    if let Some(&s) = table.get(text) {
+        return s;
+    }
+    let s: &'static str = Box::leak(text.to_owned().into_boxed_str());
+    table.insert(s);
+    s
+}
 
 /// An interned string: an identifier, a dotted module name, an attribute or a stub name.
 ///
@@ -24,13 +53,15 @@ pub struct Name(&'static str);
 
 impl Name {
     /// Return the interned name for `text`, adding it to the table on first use.
+    ///
+    /// A name this thread has looked up before is found without locking. The cache is skipped
+    /// while the thread's locals are being destroyed.
     pub fn new(text: &str) -> Name {
-        let mut table = TABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(&s) = table.get(text) {
+        if let Ok(Some(s)) = LOCAL.try_with(|c| c.borrow().get(text).copied()) {
             return Name(s);
         }
-        let s: &'static str = Box::leak(text.to_owned().into_boxed_str());
-        table.insert(s);
+        let s = intern(text);
+        let _ = LOCAL.try_with(|c| c.borrow_mut().insert(s));
         Name(s)
     }
 
@@ -116,5 +147,21 @@ mod tests {
         assert_ne!(a, Name::new("beta"));
         assert!(a < Name::new("beta"));
         assert_eq!(a.as_str(), "alpha");
+    }
+
+    #[test]
+    fn concurrent_interning_shares_canonical_pointers() {
+        let keys: Vec<String> = (0..256).map(|i| format!("concurrent_name_{i}")).collect();
+        let results: Vec<Vec<Name>> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let keys = &keys;
+                handles.push(s.spawn(move || keys.iter().map(|k| Name::new(k)).collect::<Vec<_>>()));
+            }
+            handles.into_iter().map(|h| h.join().expect("thread panicked")).collect()
+        });
+        for row in &results[1..] {
+            assert_eq!(row, &results[0]);
+        }
     }
 }

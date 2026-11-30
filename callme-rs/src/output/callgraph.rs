@@ -1,15 +1,28 @@
 //! Call graph: context-sensitive nodes and edges, plus the collapsed function-level view.
+//!
+//! `build_callgraph` formats the node labels and collects the call sites of large graphs on
+//! several threads (`crate::par`); the result does not depend on the number of threads.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::analysis::State;
 use crate::frontend::{Program, call_sites};
 use crate::model::{Edge, FuncId, IdTable, NodeId, Site, Style, Values};
+use crate::par;
 
 use super::icfg::{ICFG, build_icfg};
+
+/// Graphs with fewer nodes than this format their labels on one thread.
+const LABEL_PAR_MIN: usize = 512;
+/// Number of consecutive nodes a label thread takes at a time.
+const LABEL_CHUNK: usize = 64;
+/// Graphs with fewer reachable functions than this collect their call sites on one thread.
+const SITES_PAR_MIN: usize = 256;
+/// Number of consecutive functions a call-site thread takes at a time.
+const SITES_CHUNK: usize = 16;
 
 /// Return the printable label of a node, with ids rendered in `style`.
 ///
@@ -61,8 +74,8 @@ pub struct CallGraph {
     pub style: Style,
     /// the ICFG, built on first use
     icfg: OnceLock<ICFG>,
-    /// the callee ids of each site, built on first use
-    targets: OnceLock<FxHashMap<Site, BTreeSet<String>>>,
+    /// the callee function ids of each site, sorted and deduped by rendered name, built on first use
+    targets: OnceLock<FxHashMap<Site, Vec<FuncId>>>,
 }
 
 impl CallGraph {
@@ -79,6 +92,11 @@ impl CallGraph {
     /// Return the functions that have at least one analysed node.
     pub fn reachable(&self) -> FxHashSet<FuncId> {
         self.nodes.iter().map(|&n| self.state.values.node_func(n)).collect()
+    }
+
+    /// Return whether each function is reachable, by `FuncId` index; see `reachable`.
+    pub(crate) fn reachable_mask(&self) -> Vec<bool> {
+        reach_mask(&self.state.values, &self.nodes, self.prog.funcs.len())
     }
 
     /// Return the call edges with contexts merged, as (caller id, callee id) pairs, sorted.
@@ -104,27 +122,131 @@ impl CallGraph {
         })
     }
 
-    /// Return the cached map from call site to sorted callee function ids.
-    fn targets_map(&self) -> &FxHashMap<Site, BTreeSet<String>> {
+    /// Return the callees of each site that has an edge, built once and then cached.
+    ///
+    /// Each site's callees are sorted by `name`, and a callee whose name an earlier one has is
+    /// left out.
+    fn targets_map(&self) -> &FxHashMap<Site, Vec<FuncId>> {
         self.targets.get_or_init(|| {
-            let mut m: FxHashMap<Site, BTreeSet<String>> = FxHashMap::default();
+            let mut m: FxHashMap<Site, Vec<FuncId>> =
+                FxHashMap::with_capacity_and_hasher(self.sites.len(), FxBuildHasher);
             for e in &self.edges {
-                let callee = self.name(self.state.values.node_func(e.callee)).to_owned();
-                m.entry(e.site).or_default().insert(callee);
+                let fid = self.state.values.node_func(e.callee);
+                m.entry(e.site).or_default().push(fid);
+            }
+            for ts in m.values_mut() {
+                if ts.len() > 1 {
+                    ts.sort_unstable_by(|&a, &b| self.name(a).cmp(self.name(b)));
+                    ts.dedup_by(|a, b| self.name(*a) == self.name(*b));
+                }
             }
             m
         })
     }
 
-    /// Borrow the sorted callee ids of `site`, if any edge leaves it.
-    pub(crate) fn targets_ref(&self, site: &Site) -> Option<&BTreeSet<String>> {
-        self.targets_map().get(site)
+    /// Build the map that `targets_ids` reads, so that it can be built on another thread.
+    pub(crate) fn warm_targets(&self) {
+        let _ = self.targets_map();
+    }
+
+    /// Return the callees of `site` sorted by name, without repeated names, if it has an edge.
+    pub(crate) fn targets_ids(&self, site: &Site) -> Option<&[FuncId]> {
+        self.targets_map().get(site).map(Vec::as_slice)
     }
 
     /// Return the ids of the functions that the call at `site` may call, sorted.
     pub fn targets(&self, site: &Site) -> BTreeSet<String> {
-        self.targets_map().get(site).cloned().unwrap_or_default()
+        self.targets_ids(site).map(|ts| ts.iter().map(|&fid| self.name(fid).to_owned()).collect()).unwrap_or_default()
     }
+}
+
+/// Return whether each of `n_funcs` functions is analysed by some node of `nodes`, by
+/// `FuncId` index.
+fn reach_mask(values: &Values, nodes: &[NodeId], n_funcs: usize) -> Vec<bool> {
+    let mut mask = vec![false; n_funcs];
+    for &n in nodes {
+        mask[values.node_func(n).index()] = true;
+    }
+    mask
+}
+
+/// Return the label of each node of `nodes` in `style`, formatted on several threads for
+/// large graphs.
+fn labels_of(values: &Values, prog: &Program, nodes: &[NodeId], style: Style) -> Vec<String> {
+    par::map(nodes.len(), LABEL_CHUNK, nodes.len() >= LABEL_PAR_MIN, |i| node_label(values, prog, nodes[i], style))
+}
+
+/// Return the full-style label of every node in `nodes` or at an end of `edges`, by node index
+/// (None for the other indices).
+fn full_labels(values: &Values, prog: &Program, nodes: &[NodeId], edges: &[Edge]) -> Vec<Option<String>> {
+    let ends = || nodes.iter().copied().chain(edges.iter().flat_map(|e| [e.caller, e.callee]));
+    let max_idx = ends().map(|n| n.index() + 1).max().unwrap_or(0);
+    let mut seen = vec![false; max_idx];
+    let mut todo = Vec::with_capacity(nodes.len());
+    for n in ends() {
+        if !std::mem::replace(&mut seen[n.index()], true) {
+            todo.push(n);
+        }
+    }
+    let mut out = vec![None; max_idx];
+    for (n, label) in todo.iter().zip(labels_of(values, prog, &todo, Style::Full)) {
+        out[n.index()] = Some(label);
+    }
+    out
+}
+
+/// Sort `edges` by caller, site position and kind, callee and caller label, site text and
+/// node ids; `full` holds the full-style label of each node, by node index.
+fn sort_edges(prog: &Program, values: &Values, full: &[Option<String>], edges: &mut [Edge]) {
+    let mut uids = vec![""; full.len()];
+    for e in edges.iter() {
+        uids[e.caller.index()] = prog.func_sym(values.node_func(e.caller)).uid();
+    }
+    let label = |n: NodeId| full[n.index()].as_deref().unwrap_or("");
+    let key = |e: &Edge| {
+        let s = &e.site;
+        let site = (s.line, s.col, s.kind.as_str());
+        (uids[e.caller.index()], site, label(e.callee), label(e.caller), s.text.as_str(), e.caller.0, e.callee.0)
+    };
+    par::sort_by(edges, &|a, b| key(a).cmp(&key(b)));
+}
+
+/// Return the call sites of the graph: those of the CFGs of the reachable functions (`reach`,
+/// by `FuncId` index), in function order, and then the other sites of `edges`, sorted.
+fn graph_sites(prog: &Program, reach: &[bool], edges: &[Edge]) -> Vec<Site> {
+    let funcs: Vec<FuncId> = prog.funcs.iter().map(|f| f.id).filter(|f| reach[f.index()]).collect();
+    let per_func = par::map(funcs.len(), SITES_CHUNK, funcs.len() >= SITES_PAR_MIN, |i| call_sites(prog, funcs[i]));
+    let mut sites: Vec<Site> = per_func.into_iter().flatten().collect();
+    let syntactic: FxHashSet<Site> = sites.iter().copied().collect();
+    let implicit: FxHashSet<Site> = edges.iter().map(|e| e.site).filter(|s| !syntactic.contains(s)).collect();
+    let mut implicit: Vec<Site> = implicit.into_iter().collect();
+    implicit.sort_by(|a, b| {
+        let ka = (prog.func_sym(a.caller).uid(), a.line, a.col, a.kind.as_str(), a.text.as_str());
+        let kb = (prog.func_sym(b.caller).uid(), b.line, b.col, b.kind.as_str(), b.text.as_str());
+        ka.cmp(&kb)
+    });
+    sites.extend(implicit);
+    sites
+}
+
+/// Return a unique label per node of `nodes`, given their `labels` in the same order: nodes
+/// that share a label get "#1", "#2", ... appended, in node order.
+fn unique_labels(nodes: &[NodeId], labels: Vec<String>) -> FxHashMap<NodeId, String> {
+    let mut by_label: FxHashMap<String, Vec<NodeId>> = FxHashMap::with_capacity_and_hasher(nodes.len(), FxBuildHasher);
+    for (&n, label) in nodes.iter().zip(labels) {
+        by_label.entry(label).or_default().push(n);
+    }
+    let mut out = FxHashMap::with_capacity_and_hasher(nodes.len(), FxBuildHasher);
+    for (label, group) in by_label {
+        if let [n] = group[..] {
+            out.insert(n, label);
+        } else {
+            for (i, n) in group.into_iter().enumerate() {
+                out.insert(n, format!("{label}#{}", i + 1));
+            }
+        }
+    }
+    out
 }
 
 /// Build the `CallGraph` of a solved `state`, naming functions in id style `style`.
@@ -135,78 +257,15 @@ impl CallGraph {
 pub fn build_callgraph(prog: Program, state: State, style: Style) -> CallGraph {
     let v = &state.values;
     let nodes = state.order.clone();
-    let max_idx = nodes
-        .iter()
-        .map(|n| n.index())
-        .chain(state.edges.iter().flat_map(|e| [e.caller.index(), e.callee.index()]))
-        .max()
-        .map_or(0, |m| m + 1);
-    let mut full_labels: Vec<Option<String>> = vec![None; max_idx];
-    for &n in &nodes {
-        full_labels[n.index()] = Some(node_label(v, &prog, n, Style::Full));
-    }
-    for e in &state.edges {
-        if full_labels[e.caller.index()].is_none() {
-            full_labels[e.caller.index()] = Some(node_label(v, &prog, e.caller, Style::Full));
-        }
-        if full_labels[e.callee.index()].is_none() {
-            full_labels[e.callee.index()] = Some(node_label(v, &prog, e.callee, Style::Full));
-        }
-    }
     let mut edges: Vec<Edge> = state.edges.iter().copied().collect();
-    edges.sort_by(|a, b| {
-        let ka = (
-            prog.func_sym(v.node_func(a.caller)).uid(),
-            a.site.line,
-            a.site.col,
-            a.site.kind.as_str(),
-            full_labels[a.callee.index()].as_deref().unwrap_or(""),
-            full_labels[a.caller.index()].as_deref().unwrap_or(""),
-            a.site.text.as_str(),
-            a.caller.0,
-            a.callee.0,
-        );
-        let kb = (
-            prog.func_sym(v.node_func(b.caller)).uid(),
-            b.site.line,
-            b.site.col,
-            b.site.kind.as_str(),
-            full_labels[b.callee.index()].as_deref().unwrap_or(""),
-            full_labels[b.caller.index()].as_deref().unwrap_or(""),
-            b.site.text.as_str(),
-            b.caller.0,
-            b.callee.0,
-        );
-        ka.cmp(&kb)
-    });
-    let reach: FxHashSet<FuncId> = nodes.iter().map(|&n| v.node_func(n)).collect();
-    let syntactic: Vec<Site> =
-        prog.funcs.iter().filter(|f| reach.contains(&f.id)).flat_map(|f| call_sites(&prog, f.id)).collect();
-    let syn_set: FxHashSet<Site> = syntactic.iter().copied().collect();
-    let mut implicit: Vec<Site> =
-        edges.iter().map(|e| e.site).filter(|s| !syn_set.contains(s)).collect::<FxHashSet<_>>().into_iter().collect();
-    implicit.sort_by(|a, b| {
-        let ka = (prog.func_sym(a.caller).uid(), a.line, a.col, a.kind.as_str(), a.text.as_str());
-        let kb = (prog.func_sym(b.caller).uid(), b.line, b.col, b.kind.as_str(), b.text.as_str());
-        ka.cmp(&kb)
-    });
-    let mut sites = syntactic;
-    sites.extend(implicit);
-    let mut by_label: indexmap::IndexMap<String, Vec<NodeId>> = indexmap::IndexMap::new();
-    for &n in &nodes {
-        let lbl = if style == Style::Full {
-            full_labels[n.index()].take().unwrap_or_else(|| node_label(v, &prog, n, style))
-        } else {
-            node_label(v, &prog, n, style)
-        };
-        by_label.entry(lbl).or_default().push(n);
-    }
-    let mut labels = FxHashMap::default();
-    for (label, group) in by_label {
-        let unique = group.len() == 1;
-        for (i, n) in group.into_iter().enumerate() {
-            labels.insert(n, if unique { label.clone() } else { format!("{label}#{}", i + 1) });
-        }
-    }
+    let mut full = full_labels(v, &prog, &nodes, &edges);
+    sort_edges(&prog, v, &full, &mut edges);
+    let sites = graph_sites(&prog, &reach_mask(v, &nodes, prog.funcs.len()), &edges);
+    let styled = if style == Style::Full {
+        nodes.iter().map(|n| full[n.index()].take().expect("every node has a label")).collect()
+    } else {
+        labels_of(v, &prog, &nodes, style)
+    };
+    let labels = unique_labels(&nodes, styled);
     CallGraph { prog, nodes, edges, sites, labels, state, style, icfg: OnceLock::new(), targets: OnceLock::new() }
 }

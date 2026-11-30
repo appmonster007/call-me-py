@@ -52,7 +52,8 @@ read side by side. Packages only use the packages before them:
 | `frontend/` | `frontend/` | `program`, `scopes`, `sites`, `cfg`, `builder`, `loader` |
 | `stubs/` | `stubs/` | `registry` (`Registry`, `Args`, the `Host` and `HostState` traits), then one module per library, registered in the Python order |
 | `analysis/` | `analysis/` | `state/` (one `impl State` block per Python layer: `base`, `tables`, `classes`, `heap`; `memo`, the `deref` memo; Rust only: `table`), `interp/` (one `impl Interp` block per Python layer: `names`, `modules`, `calls`, `apply`, `attributes`, `expressions`, `operators`, `statements`, `definitions`, `patterns`, `flow`), `pipeline`, `solver`, `worklist`, its dependency keys `readers` and their node readers `deps`, the caches `sparse`, `dispatch`, `staging` and `boxgraph`; Rust only: `compare` (`State::same_result`, and `node_key` to match nodes across states), `trace` (the visit recorder, see [Tracing](#tracing)) |
-| `output/` | `output/` | `callgraph`, `icfg`, `export`, `persist`, and `json` (a reader and writer that match Python's `json` byte for byte); `trace` ports `visualize/trace.py`'s `trace_program` and `Trace.to_dict` |
+| `output/` | `output/` | `callgraph`, `icfg`, `export/` (`export.py`: `to_dict` in `mod`, the reference for the JSON layout; `to_json` in `stream`, which writes the same text directly; `to_dot` and `to_icfg_dot` in `dot`), `persist`, and `json` (a reader and writer that match Python's `json` byte for byte, and `JsonWriter`); `trace` ports `visualize/trace.py`'s `trace_program` and `Trace.to_dict` |
+| `par.rs` | | Rust only: the thread helpers of `frontend` and `output` (see [Design](#design)) |
 | `lib.rs`, `main.rs` | `__init__.py`, `__main__.py` | the public API and the CLI |
 | `bin/callme-dump.rs` | | development dumps for the tools below, and `visits` for `python -m visualize --rust` |
 
@@ -75,6 +76,21 @@ read side by side. Packages only use the packages before them:
   Environments are insertion-ordered maps, so the Rust results are deterministic run to run.
   The `Site` of each expression is computed once and cached in the `Program`. `deref` results
   are cached until the heap grows.
+- **Threads.** The analysis runs on one thread; the steps before and after it use several,
+  through the helpers in `par.rs` (`map`, `join`, `sort_by`), once a step is big enough to pay
+  for the threads:
+  - The loader follows imports one wave at a time. The files of a wave are read, parsed,
+    walked and scanned for imports at once (`loader::parse_jobs`), each into a
+    `ParsedModule` whose ids count from 0, and are then added in the order they were found
+    (`ProgramBuilder::merge_module`).
+  - `ProgramBuilder::finish` builds the CFGs, and the source fingerprint beside them.
+  - `build_callgraph` formats the node labels, collects the call sites and sorts the edges.
+  - `to_json`, `to_dot` and `to_icfg_dot` write their long lists in chunks
+    (`export::format_sections`) and join them.
+
+  Every helper puts the results back in input order, so the ids and the output bytes are
+  those of a run on one thread. `Name` keeps its table in locked shards, with a cache per
+  thread.
 - **The interpreter.** Python's `Interp` is a chain of layer classes. Here it is one struct
   with one `impl` block per layer, in files of the same names. Dispatch on node kinds is a
   `match`. Stubs are plain functions `fn(&mut dyn Host, &Args, Site) -> Vals`. `Host` is a
