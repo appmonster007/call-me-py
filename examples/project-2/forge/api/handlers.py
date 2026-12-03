@@ -8,7 +8,7 @@ from ..core.context import ExecutionContext
 from ..core.events import EventBus, filter_middleware, tag_middleware
 from ..models import Order, OrderStateMachine, PermissionPolicy
 from ..pipeline.runner import DagRunner, Pipeline, RetryStrategy
-from ..pipeline.serializers import build_codec_registry
+from ..pipeline.serializers import JsonCodec, build_codec_registry
 from ..pipeline.stages import BatchStage, BranchStage, EnrichStage, FilterStage, MapStage
 from ..pipeline.transforms import make_field_mapper, normalize_record, slugify_text
 from ..pipeline.validators import SchemaValidator, is_non_empty_list, is_non_empty_str
@@ -178,6 +178,7 @@ class Application:
         self.router.add_route("GET", "/catalog/search", self.handle_search_catalog)
         self.router.add_route("GET", "/analytics/report", self.handle_analytics_report)
         self.router.add_route("POST", "/pipeline/ingest", self.handle_ingest_batch)
+        self.router.add_route("POST", "/pipeline/digest", self.handle_batch_digest)
 
     def handle_create_order(self, req: Request, ctx: ExecutionContext) -> Response:
         self.order_validator.assert_valid(req.body)
@@ -275,6 +276,15 @@ class Application:
         dag.add_node("summary", MapStage("summary", _summarize_record))
         dag_out = dag.execute(processed, ctx=ctx)
         return Response(200, {"ingested": len(processed), "summary": dag_out["summary"]})
+
+    def handle_batch_digest(self, req: Request, ctx: ExecutionContext) -> Response:
+        """Decode an internally generated digest, always via JsonCodec regardless of
+        the request's own `format`: the first binding below is dead by the time
+        `codec.decode` runs, since the rebind on the next line always overwrites it."""
+        codec = self.codecs.dispatch(req.query.get("format", "json"))
+        codec = JsonCodec()
+        digest = codec.decode(req.body.get("digest", "{}"))
+        return Response(200, {"digest": digest})
 
 
 def build_application(config: Config) -> Application:

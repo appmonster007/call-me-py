@@ -33,6 +33,15 @@ Expected output: 10 paths, all through
 `Router.handle → Router._invoke → Application.handle_ingest_batch → PickleCodec.decode`
 (the 10 come from the middleware chain's possible call orderings).
 
+Add `--siblings` to also draw, in gray, a few of each path node's other
+callees — e.g. `Registry.dispatch` and the sibling route handlers off
+`Router._invoke` — so the diagram shows what else sits next to the
+vulnerable path instead of just the path itself:
+
+```sh
+python3 tools/vuln_trace.py project2.json --target PickleCodec.decode --out vuln_trace.dot --siblings
+```
+
 ## 3. Confirm the sink itself is flagged
 
 ```sh

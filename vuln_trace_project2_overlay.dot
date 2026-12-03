@@ -1,19 +1,20 @@
-digraph trace {
+digraph diff {
   rankdir=TB; fontname="Helvetica";
-  node [shape=box, fontname="Helvetica", style=filled, fillcolor="#ffe0b3", color="#b42318", penwidth=2];
-  "forge.api.handlers.Application.handle_ingest_batch";
-  "forge.api.middleware.AuthMiddleware.__call__";
-  "forge.api.middleware.LoggingMiddleware.__call__";
-  "forge.api.middleware.RateLimitMiddleware.__call__";
-  "forge.api.middleware.TimingMiddleware.__call__";
-  "forge.api.router.Router._invoke";
-  "forge.api.router.Router.handle";
-  "forge.api.router.Router.handle.layer";
-  "forge.pipeline.serializers.PickleCodec.decode";
-  "main.<module>";
-  "main.main";
-  "main.run_aux_workflows";
-  "main.run_order_scenarios";
+  node [shape=box, fontname="Helvetica", style=filled, fillcolor="#eeeeee", color="#333333"];
+  "forge.api.handlers.Application.handle_batch_digest" [label="forge.api.handlers.Application.handle_batch_digest"];
+  "forge.api.handlers.Application.handle_ingest_batch" [label="forge.api.handlers.Application.handle_ingest_batch"];
+  "forge.api.middleware.AuthMiddleware.__call__" [label="forge.api.middleware.AuthMiddleware.__call__"];
+  "forge.api.middleware.LoggingMiddleware.__call__" [label="forge.api.middleware.LoggingMiddleware.__call__"];
+  "forge.api.middleware.RateLimitMiddleware.__call__" [label="forge.api.middleware.RateLimitMiddleware.__call__"];
+  "forge.api.middleware.TimingMiddleware.__call__" [label="forge.api.middleware.TimingMiddleware.__call__"];
+  "forge.api.router.Router._invoke" [label="forge.api.router.Router._invoke"];
+  "forge.api.router.Router.handle" [label="forge.api.router.Router.handle"];
+  "forge.api.router.Router.handle.layer" [label="forge.api.router.Router.handle.layer"];
+  "forge.pipeline.serializers.PickleCodec.decode" [label="forge.pipeline.serializers.PickleCodec.decode"];
+  "main.<module>" [label="main.<module>"];
+  "main.main" [label="main.main"];
+  "main.run_aux_workflows" [label="main.run_aux_workflows"];
+  "main.run_order_scenarios" [label="main.run_order_scenarios"];
   "forge.api.handlers.Application.handle_ingest_batch" -> "forge.pipeline.serializers.PickleCodec.decode" [color="#b42318", penwidth=2];
   "forge.api.middleware.AuthMiddleware.__call__" -> "forge.api.router.Router._invoke" [color="#b42318", penwidth=2];
   "forge.api.middleware.LoggingMiddleware.__call__" -> "forge.api.router.Router._invoke" [color="#b42318", penwidth=2];
@@ -31,4 +32,6 @@ digraph trace {
   "main.main" -> "main.run_order_scenarios" [color="#b42318", penwidth=2];
   "main.run_aux_workflows" -> "forge.api.router.Router.handle" [color="#b42318", penwidth=2];
   "main.run_order_scenarios" -> "forge.api.router.Router.handle" [color="#b42318", penwidth=2];
+  "forge.api.handlers.Application.handle_batch_digest" -> "forge.pipeline.serializers.PickleCodec.decode" [color="#d97706", penwidth=2, style=dotted];
+  "forge.api.router.Router._invoke" -> "forge.api.handlers.Application.handle_batch_digest" [color="#d97706", penwidth=2, style=dotted];
 }

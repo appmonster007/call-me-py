@@ -101,6 +101,10 @@ def run_aux_workflows(app) -> dict:
     report_resp = app.router.handle(
         Request(method="GET", path="/analytics/report", actor_id="admin-1", query={"format": "envelope"})
     )
+    digest_resp = app.router.handle(
+        Request(method="POST", path="/pipeline/digest", actor_id="merch-1",
+                query={"format": "pickle"}, body={"digest": '{"ok": true}'})
+    )
     app.digest.flush("ops@forge.local")
 
     # QueryBuilder + functional combinators + RuleEngine + codecs
@@ -138,6 +142,7 @@ def run_aux_workflows(app) -> dict:
         "search": search_resp.payload,
         "ingest": ingest_resp.payload,
         "report": report_resp.payload,
+        "digest": digest_resp.payload,
         "csv_len": len(csv_text),
         "env_len": len(env_text),
         "missing": missing,
