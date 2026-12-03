@@ -1,0 +1,20 @@
+digraph vuln_trace {
+  rankdir=TB; fontname="Helvetica"; node [shape=box, fontname="Helvetica", style=filled, fillcolor="#eeeeee"];
+  "main.run_aux_workflows" [label="main.run_aux_workflows\n(demo entry / HTTP request)"];
+  "forge.api.router.Router.handle" [label="Router.handle"];
+  "forge.api.router.Router.handle.layer" [label="Router.handle.layer\n(middleware chain builder)"];
+  "forge.api.middleware.LoggingMiddleware.__call__" [label="LoggingMiddleware.__call__"];
+  "forge.api.router.Router._invoke" [label="Router._invoke\n(dispatches to route handler)"];
+  "forge.api.handlers.Application.handle_ingest_batch" [label="Application.handle_ingest_batch\nPOST /pipeline/ingest"];
+  "forge.core.registry.Registry.dispatch" [label="Registry.dispatch(fmt)\n<< attacker picks fmt='pickle' >>", style=filled, fillcolor="#fff2b3", color=black];
+  "forge.pipeline.serializers.PickleCodec.decode" [label="PickleCodec.decode(payload)", style=filled, fillcolor="#ffe0b3", color=red, penwidth=2];
+  "pickle.loads" [label="pickle.loads(...)\n[UNRESOLVED EXTERNAL SINK]", shape=octagon, style=filled, fillcolor="#ffcccc", color=red, penwidth=2];
+  "main.run_aux_workflows" -> "forge.api.router.Router.handle" [color=red, penwidth=2];
+  "forge.api.router.Router.handle" -> "forge.api.router.Router.handle.layer" [color=red, penwidth=2];
+  "forge.api.router.Router.handle.layer" -> "forge.api.middleware.LoggingMiddleware.__call__" [color=red, penwidth=2];
+  "forge.api.middleware.LoggingMiddleware.__call__" -> "forge.api.router.Router._invoke" [color=red, penwidth=2];
+  "forge.api.router.Router._invoke" -> "forge.api.handlers.Application.handle_ingest_batch" [color=red, penwidth=2];
+  "forge.api.handlers.Application.handle_ingest_batch" -> "forge.core.registry.Registry.dispatch" [color=red, penwidth=2];
+  "forge.api.handlers.Application.handle_ingest_batch" -> "forge.pipeline.serializers.PickleCodec.decode" [color=red, penwidth=2];
+  "forge.pipeline.serializers.PickleCodec.decode" -> "pickle.loads" [color=red, penwidth=2, style=dashed, label="unresolved call\n(empty targets)"];
+}
