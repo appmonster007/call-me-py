@@ -246,6 +246,13 @@ class Application:
 
     def handle_ingest_batch(self, req: Request, ctx: ExecutionContext) -> Response:
         raw_records: list[dict[str, Any]] = list(req.body.get("records", []))
+        encoded_batch = req.body.get("encoded_records")
+        if encoded_batch is not None:
+            # VULN: `format` and `encoded_batch` are both attacker-controlled. The registry
+            # dispatch below can land on PickleCodec, whose decode() reaches pickle.loads on
+            # untrusted bytes (insecure deserialization / potential RCE).
+            codec = self.codecs.dispatch(req.query.get("format", "json"))
+            raw_records.extend(codec.decode(encoded_batch))
         pipe = Pipeline(
             "catalog-ingest",
             stages=[

@@ -1,7 +1,9 @@
 """Serialization codecs with decorator envelopes and registry dispatch."""
 from __future__ import annotations
 
+import base64
 import json
+import pickle
 from typing import Any
 
 from ..core.registry import Registry
@@ -67,6 +69,18 @@ class CsvCodec(Codec):
         return [dict(zip(headers, ln.split(self.delimiter))) for ln in lines[1:]]
 
 
+class PickleCodec(Codec):
+    """Legacy binary codec kept for older clients that still send pickled batches."""
+
+    media_type = "application/x-python-pickle"
+
+    def encode(self, data: Any) -> str:
+        return base64.b64encode(pickle.dumps(data)).decode("ascii")
+
+    def decode(self, payload: str) -> Any:
+        return pickle.loads(base64.b64decode(payload))
+
+
 class EnvelopeCodec(Codec):
     """Wraps an inner Codec inside a versioned metadata envelope."""
 
@@ -91,5 +105,6 @@ def build_codec_registry() -> Registry:
     reg.register("json", JsonCodec)
     reg.register("compact", CompactCodec)
     reg.register("csv", CsvCodec)
+    reg.register("pickle", PickleCodec)
     reg.register("envelope", lambda: EnvelopeCodec(CompactCodec()))
     return reg
