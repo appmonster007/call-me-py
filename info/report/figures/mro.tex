@@ -1,0 +1,29 @@
+% Chapter 7: class S(Base) where Base may be A or B, and S binds run only on some paths.
+\begin{tikzpicture}[x=1cm, y=1cm,
+    cls/.style={draw=idea, fill=ideabg, rounded corners=2pt, inner sep=3pt, font=\ttfamily\small, align=center},
+    mrob/.style={draw=ink!50, fill=white, inner sep=3pt, minimum width=1.2cm, font=\ttfamily\small, text height=1.6ex, text depth=0.45ex},
+    has/.style={mrob, draw=incode, fill=incodebg, very thick},
+    may/.style={mrob, draw=why, fill=whybg, dashed, very thick}]
+  % the hierarchy
+  \node[cls] (A) at (0, 0) {A\\[-1pt]\scriptsize run};
+  \node[cls] (B) at (2.6, 0) {B\\[-1pt]\scriptsize run};
+  \node[cls] (S) at (1.3, -2.0) {S\\[-1pt]\scriptsize run, under \texttt{if}};
+  \draw[->, draw=ink!70, dashed] (S) -- (A);
+  \draw[->, draw=ink!70, dashed] (S) -- (B);
+  \node[note] at (1.3, -0.75) {Base};
+  % the two MROs
+  \begin{scope}[xshift=5.6cm, yshift=0.2cm]
+    \node[note, anchor=west] at (-0.6, 0.55) {one MRO per choice of base};
+    \node[may] (s1) at (0, 0) {S};
+    \node[has] (a1) at (1.8, 0) {A};
+    \node[mrob] (o1) at (3.6, 0) {object};
+    \node[may] (s2) at (0, -1.1) {S};
+    \node[has] (b2) at (1.8, -1.1) {B};
+    \node[mrob] (o2) at (3.6, -1.1) {object};
+    \foreach \x/\y in {s1/a1, a1/o1, s2/b2, b2/o2} \draw[->, draw=ink!60] (\x) -- (\y);
+    \node[note, anchor=north west, align=left, text width=6.2cm] at (-0.6, -1.75)
+      {\textcolor{why}{dashed}: S \emph{may} bind run, so the lookup goes on;
+       \textcolor{incode}{solid}: binds it on every path, the lookup stops.\\[2pt]
+       \texttt{S().run} $\to$ \{S.run, A.run, B.run\}};
+  \end{scope}
+\end{tikzpicture}

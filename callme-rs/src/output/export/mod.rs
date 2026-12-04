@@ -1,7 +1,7 @@
 //! JSON and Graphviz DOT output for a `CallGraph`.
 //!
 //! `to_dict` builds the JSON document as a `Json` value; it is the reference for its layout
-//! (see `docs/output.md`). `to_json` writes the same text directly (`stream`), and `to_dot` and
+//! (see `info/docs/output.md`). `to_json` writes the same text directly (`stream`), and `to_dot` and
 //! `to_icfg_dot` write DOT (`dot`). Both format the long lists of large graphs in chunks on
 //! several threads (`format_sections`), and give the same bytes as on one thread;
 //! `tests.rs` checks `to_json` against `to_dict`.
@@ -91,7 +91,7 @@ fn ctx_json(cg: &CallGraph, node: NodeId) -> Json {
     Json::Obj(out)
 }
 
-/// Return the call graph as a JSON value, laid out as documented in `docs/output.md`.
+/// Return the call graph as a JSON value, laid out as documented in `info/docs/output.md`.
 ///
 /// The keys are `file` (the first entry), `modules` (every loaded module and its file),
 /// `functions` (every function, reachable or not), `sites` (each with its possible targets),

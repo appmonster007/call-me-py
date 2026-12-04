@@ -1,0 +1,17 @@
+% Chapter 6: contexts of apply in examples/widen.py with --max-contexts 2.
+\begin{tikzpicture}[x=1cm, y=1cm, every node/.append style={font=\ttfamily\small}]
+  \node[fn] (mod) at (0, 0) {<module>};
+  \node[ctx, anchor=west] (a1) at (3.8, 1.2) {apply[f=\{square\}]};
+  \node[ctx, anchor=west] (a2) at (3.8, 0) {apply[f=\{double\}]};
+  \node[ctx, anchor=west, fill=whybg, draw=why] (aw) at (3.8, -1.3) {apply[*]};
+  \node[note, anchor=north west, text=why] at (aw.south west) {entry state f: \{triple\}};
+  \node[fn, anchor=west] (sq) at (9.6, 1.2) {square};
+  \node[fn, anchor=west] (db) at (9.6, 0) {double};
+  \node[fn, anchor=west] (tr) at (9.6, -1.3) {triple};
+  \draw[call] (mod.east) to[out=40, in=180] node[note, above left, pos=0.6] {L8, L11} (a1.west);
+  \draw[call] (mod.east) -- node[note, above, pos=0.55] {L9} (a2.west);
+  \draw[call] (mod.east) to[out=-40, in=180] node[note, below left, pos=0.6] {L10} (aw.west);
+  \draw[call] (a1) -- (sq);
+  \draw[call] (a2) -- (db);
+  \draw[call] (aw) -- (tr);
+\end{tikzpicture}

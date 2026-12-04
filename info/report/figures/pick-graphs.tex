@@ -1,0 +1,35 @@
+% Chapter 1: the call graph of examples/pick.py, three ways.
+\begin{tikzpicture}[x=1cm, y=1cm, every node/.append style={font=\ttfamily\footnotesize}]
+  % one panel: \panel{x offset}{title}
+  \foreach \i/\dx/\title in {a/0/{(a) what runs}, b/5.2/{(b) one analysis per function}} {
+    \begin{scope}[xshift=\dx cm]
+      \node[note] at (2.3, 0.75) {\title};
+      \node[fn] (m\i) at (2.3, 0) {<module>};
+      \node[fn] (a\i) at (1.0, -1.2) {area};
+      \node[fn] (s\i) at (3.6, -1.2) {scale};
+      \node[fn] (p\i) at (2.3, -2.4) {pick};
+      \node[fn] (q\i) at (0.7, -3.6) {square};
+      \node[fn] (d\i) at (3.9, -3.6) {double};
+      \draw[call] (m\i) -- (a\i); \draw[call] (m\i) -- (s\i);
+      \draw[call] (a\i) -- (p\i); \draw[call] (s\i) -- (p\i);
+      \draw[call] (a\i) -- (q\i); \draw[call] (s\i) -- (d\i);
+    \end{scope}
+  }
+  % spurious edges of the merged analysis
+  \draw[spurious] (ab) to[out=-75, in=165] (db);
+  \draw[spurious] (sb) to[out=-105, in=15] (qb);
+  % (c) one analysis per context
+  \begin{scope}[xshift=10.1cm]
+    \node[note] at (2.4, 0.75) {(c) one analysis per context};
+    \node[fn] (m) at (2.4, 0) {<module>};
+    \node[fn] (a) at (1.1, -1.2) {area};
+    \node[fn] (s) at (3.7, -1.2) {scale};
+    \node[fn] (q) at (0.1, -2.4) {square};
+    \node[fn] (d) at (4.7, -2.4) {double};
+    \node[ctx, font=\ttfamily\scriptsize] (p1) at (1.2, -3.4) {pick[f=\{square\}]};
+    \node[ctx, font=\ttfamily\scriptsize] (p2) at (3.6, -3.4) {pick[f=\{double\}]};
+    \draw[call] (m) -- (a); \draw[call] (m) -- (s);
+    \draw[call] (a) -- (p1); \draw[call] (s) -- (p2);
+    \draw[call] (a) -- (q); \draw[call] (s) -- (d);
+  \end{scope}
+\end{tikzpicture}

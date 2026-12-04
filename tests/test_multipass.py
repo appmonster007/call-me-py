@@ -111,25 +111,17 @@ def test_callgraph_keeps_state_for_chaining(tmp_path: Path) -> None:
 
 
 # ------------------------------------------------------------ widening
-# With one context per function, merging order also shows up at function level here:
-# the direct run keeps a spurious edge (P.from_str -> Q.__init__, via_field -> g)
-# that the chained run avoids. Same cause as ORDER_DEPENDENT.
-WIDEN_ORDER_DEPENDENT = {(1, "16_constructors"), (1, "48_heap_mutation")}
-
-
-@pytest.mark.parametrize("path, k", [
-    pytest.param(p, k, id=f"{k}-{p.stem}",
-                 marks=[pytest.mark.xfail(strict=True, reason="order-dependent widening")]
-                 if (k, p.stem) in WIDEN_ORDER_DEPENDENT else [])
-    for k in (1, 2) for p in CASES])
+@pytest.mark.parametrize("path, k", [pytest.param(p, k, id=f"{k}-{p.stem}")
+                                     for k in (1, 2) for p in CASES])
 def test_widened_states_refeed_and_chain(path: Path, k: int) -> None:
+    """A widened state is a fixpoint when fed back, and stays one after an `include_unreachable`
+    pass. Chained and direct runs are not compared: widening depends on the order in which
+    contexts arrive (info/docs/analysis.md, "Order dependence")."""
     prog = parse_file(path)
     s1 = solve(prog, max_contexts=k)
     assert solve(prog, s1).same_result(s1)
-    # which contexts get merged depends on pass order; function-level edges do not
-    chained = build_callgraph(prog, solve(prog, s1, include_unreachable=True)).function_edges()
-    direct = build_callgraph(prog, solve(prog, include_unreachable=True, max_contexts=k)).function_edges()
-    assert chained == direct
+    chained = solve(prog, s1, include_unreachable=True)
+    assert solve(prog, chained).same_result(chained)
 
 
 # ------------------------------------------------------------ step / analyze

@@ -1,0 +1,52 @@
+% Chapter 3: the CFG of load() in examples/cfg.py, as frontend.build_cfg makes it.
+\begin{tikzpicture}[x=1cm, y=1cm, every node/.append style={font=\ttfamily\footnotesize},
+    pt/.style={draw=ink!70, fill=white, inner sep=2.5pt, minimum height=1.4em, text height=1.6ex, text depth=0.45ex},
+    endpt/.style={pt, ellipse, inner sep=1.5pt},
+    callpt/.style={pt, fill=idea!18},
+    afterpt/.style={pt, fill=incode!15},
+    branchpt/.style={pt, diamond, aspect=2.2, inner sep=1pt},
+    kindlbl/.style={font=\sffamily\scriptsize, text=muted},
+    exc/.style={->, draw=lost, thick, dashed},
+    ctr/.style={->, draw=ink!80, densely dotted, thick}]
+  \node[endpt] (entry) at (0, 0) {entry};
+  \node[callpt] (c1) at (0, -1.2) {L6: parse(path)};
+  \node[afterpt] (a1) at (0, -2.4) {L6: parse(path)};
+  \node[pt] (s1) at (0, -3.6) {L6: data = parse(path)};
+  \node[pt] (h) at (5.2, -1.2) {L7: except ValueError};
+  \node[callpt] (c2) at (5.2, -2.4) {L8: fallback()};
+  \node[afterpt] (a2) at (5.2, -3.6) {L8: fallback()};
+  \node[pt] (s2) at (5.2, -4.8) {L8: data = fallback()};
+  \node[branchpt] (b) at (2.6, -6.0) {L9: data};
+  \node[pt] (r1) at (0.9, -7.2) {L10: return data};
+  \node[pt] (r2) at (4.3, -7.2) {L11: return None};
+  \node[endpt] (exit) at (2.6, -8.4) {exit};
+  % kinds
+  \node[kindlbl, right=2pt of h] {handler};
+  \node[kindlbl, right=2pt of c2] {call};
+  \node[kindlbl, right=2pt of a2] {after\_call};
+  \node[kindlbl, right=2pt of s2] {stmt};
+  \node[kindlbl, below=1pt of b] {branch};
+  % edges
+  \draw[call] (entry) -- (c1);
+  \draw[ctr] (c1) -- node[kindlbl, right] {call\_to\_return} (a1);
+  \draw[call] (a1) -- (s1);
+  \draw[call] (h) -- (c2);
+  \draw[ctr] (c2) -- node[kindlbl, left] {call\_to\_return} (a2);
+  \draw[call] (a2) -- (s2);
+  \draw[call] (s1) |- (b);
+  \draw[call] (s2) |- (b);
+  \draw[call] (b) -| node[kindlbl, pos=0.25, above] {true} (r1);
+  \draw[call] (b) -| node[kindlbl, pos=0.25, above] {false} (r2);
+  \draw[call] (r1) |- (exit);
+  \draw[call] (r2) |- (exit);
+  % the try body and its exception edges
+  \begin{scope}[on background layer]
+    \node[draw=lost!60, dashed, rounded corners=4pt, fill=lost!4, inner sep=5pt, fit=(c1)(a1)(s1)] (try) {};
+  \end{scope}
+  \node[kindlbl, text=lost, anchor=south west] at (try.north west) {try body};
+  \draw[exc] (try.east |- h) -- node[kindlbl, text=lost, above] {exc} (h);
+  \draw[exc] (try.south -| -1.3, 0) -- node[kindlbl, text=lost, pos=0.3, left] {exc} (-1.3, -8.4) -- (exit.west);
+  \node[kindlbl, anchor=east] at (try.west |- c1) {call};
+  \node[kindlbl, anchor=east] at (try.west |- a1) {after\_call};
+  \node[kindlbl, anchor=east] at (try.west |- s1) {stmt};
+\end{tikzpicture}

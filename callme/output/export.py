@@ -21,7 +21,7 @@ def _ctx(cg: CallGraph, node: Node) -> dict[str, list[str]]:
 
 
 def to_dict(cg: CallGraph, icfg: bool = False) -> dict[str, object]:
-    """Return the call graph as a JSON-ready dict, laid out as documented in docs/output.md.
+    """Return the call graph as a JSON-ready dict, laid out as documented in info/docs/output.md.
 
     The keys are `file` (the first entry), `modules` (every loaded module and its file),
     `functions` (every function, reachable or not), `sites` (each with its possible

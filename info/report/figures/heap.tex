@@ -1,0 +1,34 @@
+% Chapter 8: the heap of examples/heap.py. Left: two aliases of one box. Right: a box cycle collapsed.
+\begin{tikzpicture}[x=1cm, y=1cm,
+    var/.style={font=\ttfamily\small, inner sep=2pt},
+    bx/.style={draw=why, fill=whybg, rounded corners=2pt, inner sep=3pt, font=\ttfamily\small, text height=1.6ex, text depth=0.45ex},
+    cont/.style={draw=ink!40, fill=white, inner sep=2.5pt, font=\ttfamily\scriptsize, anchor=north},
+    ptr/.style={->, draw=ink!70, thick},
+    st/.style={->, draw=why, thick}]
+  % ---- aliasing
+  \node[var] (h) at (0, 0.5) {handlers};
+  \node[var] (r) at (0, -0.9) {registry};
+  \node[note, anchor=east] at (h.west) {<module>\ };
+  \node[note, anchor=east] at (r.west) {register\ };
+  \node[bx] (b8) at (2.9, -0.2) {list@8};
+  \node[cont] (c8) at ([yshift=-2pt]b8.south) {heap: \{on\_save\}};
+  \draw[ptr] (h) -- (b8);
+  \draw[ptr] (r) -- (b8);
+  \node[note, text width=4.5cm] at (1.9, -2.2) {two names, one abstract list: the store through \texttt{registry} is seen through \texttt{handlers}};
+  % ---- a cycle of boxes
+  \begin{scope}[xshift=7.6cm]
+    \node[var] (a) at (-1.4, 0.5) {a};
+    \node[var] (b) at (-1.4, -0.9) {b};
+    \node[bx] (b13) at (0.6, 0.5) {list@13};
+    \node[bx] (b14) at (0.6, -0.9) {list@14};
+    \draw[ptr] (a) -- (b13);
+    \draw[ptr] (b) -- (b14);
+    \draw[st] (b13.east) to[out=0, in=0, looseness=1.6] node[note, right, text=why] {holds} (b14.east);
+    \draw[st] (b14.west) ++(0, 0.1) to[out=150, in=-150, looseness=0.6] (b13.west);
+    \begin{scope}[on background layer]
+      \node[draw=formal, dashed, rounded corners=5pt, fill=formalbg, inner sep=7pt, fit=(b13)(b14)(b13.east)] (scc) {};
+    \end{scope}
+    \node[note, text=formal, anchor=south] at (scc.north) {one SCC, one representative};
+    \node[cont, anchor=north, align=left] at ([yshift=-3mm]scc.south) {deref of either: \{on\_load, on\_quit,\\ \hphantom{deref of either: \{}list@13, list@14\}};
+  \end{scope}
+\end{tikzpicture}

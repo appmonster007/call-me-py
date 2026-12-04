@@ -1,0 +1,29 @@
+% Chapter 12: par::map: threads claim chunks from a shared counter; results go back in index order.
+\begin{tikzpicture}[x=1cm, y=1cm,
+    ch/.style={draw=idea, fill=ideabg, rounded corners=1.5pt, inner sep=0pt, font=\ttfamily\scriptsize, minimum height=1.3em, anchor=west},
+    lane/.style={font=\sffamily\scriptsize, text=muted, anchor=east},
+    hd/.style={font=\sffamily\scriptsize\bfseries, text=ink, anchor=west}]
+  % jobs
+  \node[hd] at (-1.6, 0.55) {jobs, in input order (e.g.\ the files of one import wave)};
+  \foreach \i/\w in {0/1.2, 1/0.6, 2/1.9, 3/0.8, 4/0.7, 5/1.1} {
+    \node[ch, minimum width=1.55cm] (j\i) at ({\i*1.75}, 0) {chunk \i};
+  }
+  % lanes: who claimed what, widths ~ cost
+  \node[lane] at (-0.15, -1.2) {thread 1};
+  \node[lane] at (-0.15, -1.8) {thread 2};
+  \node[lane] at (-0.15, -2.4) {thread 3};
+  \draw[rule] (0, -1.2) -- (6.4, -1.2); \draw[rule] (0, -1.8) -- (6.4, -1.8); \draw[rule] (0, -2.4) -- (6.4, -2.4);
+  \node[ch, minimum width=2.4cm] (a0) at (0, -1.2) {0};
+  \node[ch, minimum width=1.6cm] (a4) at (2.45, -1.2) {4};
+  \node[ch, minimum width=2.2cm] (a5) at (4.1, -1.2) {5};
+  \node[ch, minimum width=1.2cm] (b1) at (0, -1.8) {1};
+  \node[ch, minimum width=3.8cm] (b2) at (1.25, -1.8) {2};
+  \node[ch, minimum width=1.6cm] (c3) at (0, -2.4) {3};
+  \node[note, anchor=west, text width=3.9cm, align=left] at (6.7, -1.8) {each thread takes the next unclaimed chunk from a shared counter, so slow jobs balance out};
+  % results
+  \node[hd] at (-1.6, -3.25) {results, put back by index, then joined in order};
+  \foreach \i in {0,...,5} {
+    \node[ch, minimum width=1.55cm, draw=incode, fill=incodebg] (r\i) at ({\i*1.75}, -3.85) {result \i};
+  }
+  \node[note, anchor=west] at (-0.1, -4.45) {same ids, same output bytes as one thread: only the wall time changes};
+\end{tikzpicture}

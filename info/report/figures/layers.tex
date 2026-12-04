@@ -1,0 +1,39 @@
+% Chapter 2: the layer chains of Interp and State; each layer subclasses the one below it.
+\begin{tikzpicture}[
+    layer/.style={draw=#1, fill=#1bg, minimum width=6.6cm, minimum height=0.52cm, inner sep=1pt,
+      font=\footnotesize, anchor=south},
+    nm/.style={font=\ttfamily\footnotesize\bfseries}]
+  \def\h{0.56}
+  % Interp: bottom to top
+  \foreach \file/\what [count=\i from 0] in {
+      base/{fields; abstract \texttt{eval}, \texttt{apply}},
+      names/{\texttt{lookup}, \texttt{bind}, \texttt{store}, \texttt{iterate}},
+      modules/{\texttt{import}, module attributes},
+      calls/{\texttt{bind\_args}, \texttt{instantiate}},
+      apply/{\texttt{apply}: call every callee},
+      attributes/{\texttt{obj.attr}, descriptors},
+      expressions/{\texttt{eval} of expressions},
+      operators/{operators $\to$ dunders},
+      statements/{\texttt{block}, assignment, \texttt{return}},
+      definitions/{\texttt{def}, \texttt{class}, decorators},
+      patterns/{\texttt{match} patterns},
+      flow/{\texttt{if}, loops, \texttt{try}, \texttt{with}}} {
+    \node[layer=idea] at (0, \i*\h) {\makebox[2.2cm][l]{\ttfamily\bfseries \file.py}\makebox[4.1cm][l]{\what}};
+  }
+  \node[layer=idea, fill=idea!25, font=\sffamily\bfseries\footnotesize] at (0, 12*\h) {Interp \normalfont(\texttt{interp/\_\_init\_\_.py}, with \texttt{analyze})};
+  \draw[->, thick, draw=muted] (-3.65, 0.2) -- node[sloped, above, note] {each layer subclasses the one below} (-3.65, 12*\h+0.3);
+  \node[font=\sffamily\bfseries] at (0, 13*\h+0.25) {\color{idea}the interpreter \normalfont\small(\texttt{analysis/interp/})};
+  % State
+  \begin{scope}[xshift=8.0cm]
+    \foreach \file/\what [count=\i from 0] in {
+        base/{every field; \texttt{read}, \texttt{grew}},
+        tables/{per node, closure, object},
+        classes/{class attributes, bases, MROs},
+        heap/{the heap, \texttt{deref}}} {
+      \node[layer=incode, minimum width=6.0cm] at (0, \i*\h) {\makebox[1.6cm][l]{\ttfamily\bfseries \file.py}\makebox[4.1cm][l]{\what}};
+    }
+    \node[layer=incode, minimum width=6.0cm, fill=incode!25, font=\sffamily\bfseries\footnotesize] at (0, 4*\h) {State \normalfont(\texttt{state/\_\_init\_\_.py}: contexts, \texttt{copy})};
+    \node[font=\sffamily\bfseries] at (0, 5*\h+0.25) {\color{incode}the state \normalfont\small(\texttt{analysis/state/})};
+    \node[note, text width=6cm, anchor=north] at (0, -0.25) {\texttt{memo.py}: the \texttt{deref} memo.\\Rust adds \texttt{table.rs}: dense tables indexed by handles.};
+  \end{scope}
+\end{tikzpicture}

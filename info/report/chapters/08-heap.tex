@@ -1,0 +1,145 @@
+\chapter{The heap and containers}\label{ch:heap}
+
+\begin{puzzle}
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=5]
+def register(registry, f):
+    registry.append(f)
+
+handlers = []
+register(handlers, on_save)
+for h in handlers:
+    h()
+\end{py}
+The store into the list happens inside \code{register}, through another name. How does the loop on
+line 10 learn that \code{handlers} now holds \code{on_save}?
+\end{puzzle}
+
+Callbacks are very often kept in containers: a list of handlers, a dict from event names to
+functions, a registry filled by decorators. This chapter is the pointer analysis of
+call-me-py: how containers are represented, how stores and loads flow, and why the obvious
+representation needs one graph algorithm to stay fast.
+
+\section{Boxes}
+
+Every mutable container gets an abstract object for the place where it is created: the list
+literal on line 8 is $\tok{Box}(\code{list}, \code{line 8})$, written \code{list@8}. This is the
+allocation-site abstraction again\,\spa{11.1}. Both \code{handlers} and \code{registry} hold
+\code{list@8}, so the \code{append} through one is visible through the other
+(\cref{fig:heap}, left). The analysis never needs to ask whether two names \emph{alias}; they
+share a token, and the contents hang off the token.
+
+\begin{idea}
+A container is \emph{collapsed}: it is not split by index or by key, and its value includes its
+elements. The literal \code{[on_load]} evaluates to $\{\tok{on\_load}, \code{list@13}\}$:
+the elements, plus the box that records what is stored later. Anything that holds a
+container holds what is in it, as far as calls are concerned.
+\end{idea}
+
+The store operations are the mutating methods (\code{append}, \code{add}, \code{extend},
+\code{insert}, \code{update}, \code{setdefault}), subscript assignment \code{xs[i] = v}, and
+augmented assignment such as \code{xs += ys}. Each adds the stored value to the box's entry in
+the $\mathit{heap}$ table. The loads are iteration, subscripts, unpacking, \code{*xs}, and the
+stubs that take iterables; each reads the box's contents with \code{deref}.
+
+\begin{formally}
+For a container literal at allocation site $a$, a store, and a load:
+\begin{align*}
+  E\sem{[e_1, \dots, e_n]}\sigma &= \textstyle\bigcup_i E\sem{e_i}\sigma \;\cup\; \{\tok{Box}(\code{list}, a)\}\\
+  \code{xs.append(e)}:\quad & \forall \beta \in E\sem{\code{xs}}\sigma \cap \BoxT:\;\;
+      E\sem{e}\sigma \subseteq \mathit{heap}[\beta]\\
+  \code{for x in xs}:\quad & \sigma(\code{x}) \supseteq \mathit{deref}(E\sem{\code{xs}}\sigma)
+\end{align*}
+where $\mathit{deref}(V)$ is the least set $D \supseteq V$ such that
+$\beta \in D \cap \BoxT \Rightarrow \mathit{heap}[\beta] \subseteq D$. The store is Andersen's
+rule for \code{*x = y}, ``for each cell $c$ that $x$ may point to,
+$\sem{y} \subseteq \sem{c}$''\,\spa{11.2}~\cite{andersen}, and like it, it is a \emph{weak}
+update: one box stands for many runtime lists and for all their positions, so a store can never
+replace what is already there.
+\end{formally}
+
+Collapsing gives up precision in two visible ways. Contents are not tracked per index or per key,
+so \code{d["save"]()} may call anything stored in \code{d}. And because a value holds the
+elements of the containers in it, a list of lists yields the elements of both: on line 16
+below, iterating \code{a} reports \code{on_quit}, which only \code{b} holds. In exchange, every
+way Python has of taking a container apart (iteration, indexing, slicing, \code{*args},
+unpacking, \code{sorted}, \code{zip}, \dots) is sound with one rule.
+
+\section{Cycles, and the box graph}
+
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=13]
+a = [on_load]
+b = [a, on_quit]
+a.append(b)
+for x in a:
+    x()                        # on_load, on_quit
+\end{py}
+
+$\mathit{deref}$ is a transitive closure: it follows boxes stored in boxes. Computing it by a
+graph search at every load would be slow, and loads are everywhere. call-me-py instead
+maintains the closure \emph{incrementally}, in a \code{BoxGraph}: a graph with an edge
+$\beta \to \beta'$ when $\beta' \in \mathit{heap}[\beta]$, where each box stores the set of every
+token reachable from it. A store adds tokens or edges, and only the boxes that can reach the
+changed one are updated.
+
+Containers that hold each other, like \code{a} and \code{b} above, form a cycle, and all boxes on
+a cycle have the same closure. So when an edge closes a cycle, the \code{BoxGraph} merges the
+whole strongly connected component into one representative, with a union-find structure
+(\cref{fig:heap}, right). The graph of representatives is then always acyclic, and a load reads
+its box's closure in constant time. This is the cycle elimination that makes Andersen-style
+solvers practical.
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/heap}
+  \caption{The heap of \file{examples/heap.py}. Left: aliases share a box, so a store through
+  one name is seen through all. Right: \code{list@13} and \code{list@14} hold each other; the
+  box graph collapses the cycle, and both have the same contents.}
+  \label{fig:heap}
+\end{figure}
+
+\section{Dicts and their keys}
+
+A dict's values and keys play very different roles: in \texttt{\{Order: on\_order\}} the value is a
+handler and the key is a class. If keys were collapsed with values, \code{table[Order](o)} would
+also call \code{Order}, creating an object. So the keys of a dict box are stored in a companion
+box, \code{Box("dict:keys", a)}, that no value holds. \code{deref}, and with it \code{d[k]},
+\code{get} and \code{values()}, never sees the keys; iteration, \code{keys()} and \code{items()}
+add them.
+
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=21]
+table = {Order: on_order}
+table[Order](Order())          # on_order only
+\end{py}
+
+\section{Containers that are objects}
+
+A user class may subclass a builtin container, as in \code{class Registry(dict)}. An instance of
+it then stands also for a box of that kind, created at the same allocation site, so stores
+through \code{r["b"] = f}, through \code{super().__setitem__}, or through the constructor's
+arguments reach the same box, and \code{r.values()} finds them.
+
+\section{One heap for all contexts}
+
+An allocation site is a position in the source, $\code{Alloc(func, line, col)}$, with no
+context. A list created inside a function is therefore the same box in every context of that
+function, and so is an \code{Instance} created there:
+
+\begin{py}
+def new_registry():
+    return []                  # one box for every call
+\end{py}
+
+Every caller of \code{new_registry} shares one abstract list, and what one caller stores, all
+the others see. This is a \emph{context-insensitive heap}; the alternative, giving each context
+its own copy of the allocation sites (\emph{heap cloning}, discussed in \spa{11.4}), would
+multiply boxes and instances by the number of contexts. call-me-py chooses the simpler heap.
+Most precision for calls comes from separating callbacks that are passed as \emph{arguments},
+which contexts already do; the heap is where callbacks that are \emph{stored} mix.
+
+\begin{incode}
+Stores and loads in the interpreter are in \file{analysis/interp/names.py} (\code{store},
+\code{iterate}) and \file{expressions.py} (\code{_mutate_container}).
+The heap table and \code{deref} are in \file{analysis/state/heap.py}, the incremental closure
+with cycle collapse in \file{analysis/boxgraph.py}, and the memo of \code{deref} results in
+\file{analysis/state/memo.py}. Rust: \file{analysis/boxgraph.rs}, \file{analysis/state/heap.rs}.
+\end{incode}

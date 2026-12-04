@@ -1,0 +1,146 @@
+% Packages, colours, boxes and macros shared by every chapter.
+
+% ---------------------------------------------------------------- page and fonts
+\usepackage[a4paper, top=2.6cm, bottom=2.8cm, inner=2.8cm, outer=2.8cm, headheight=14pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[varqu, varl, scaled=0.95]{zi4} % Inconsolata for code
+\usepackage{microtype}
+\DisableLigatures{encoding = *, family = tt*} % keep -- as two hyphens in code
+\usepackage{fontawesome5}
+\setlength{\emergencystretch}{2.5em}
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+
+% ---------------------------------------------------------------- maths
+\usepackage{amsmath, amssymb, mathtools}
+\usepackage{stmaryrd} % \llbracket \rrbracket
+
+% ---------------------------------------------------------------- tables and lists
+\usepackage{booktabs, tabularx, xltabular, array, multirow}
+\usepackage{enumitem}
+\setlist{itemsep=0.15em, topsep=0.3em}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+
+% ---------------------------------------------------------------- colours (one palette for the whole report)
+\usepackage[dvipsnames, table]{xcolor}
+\definecolor{ink}{HTML}{1F2328}
+\definecolor{muted}{HTML}{6B7280}
+\definecolor{rule}{HTML}{D0D7DE}
+\definecolor{idea}{HTML}{2563A8}      % Idea boxes, also "function" nodes
+\definecolor{ideabg}{HTML}{EEF4FB}
+\definecolor{formal}{HTML}{6B4FA0}    % Formally boxes, also lattice drawings
+\definecolor{formalbg}{HTML}{F4F1FA}
+\definecolor{incode}{HTML}{2E7D5B}    % In-the-code boxes, also context nodes
+\definecolor{incodebg}{HTML}{EEF7F2}
+\definecolor{why}{HTML}{B8620E}       % Why boxes, also highlights in figures
+\definecolor{whybg}{HTML}{FCF3E8}
+\definecolor{spa}{HTML}{A3383B}       % SPA book tags
+\definecolor{codebg}{HTML}{F6F8FA}
+\definecolor{lost}{HTML}{C0392B}      % imprecise / spurious edges in figures
+
+% ---------------------------------------------------------------- figures
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta, fit, calc, backgrounds, shapes.geometric, shapes.misc, matrix, decorations.pathreplacing}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{caption}
+\captionsetup{font=small, labelfont={bf, color=ink}, margin=1em}
+
+\tikzset{
+  >={Stealth[length=2.2mm]},
+  every picture/.style={font=\small},
+  fn/.style={draw=idea, fill=ideabg, rounded corners=2pt, inner sep=3pt, minimum height=1.5em, text height=1.6ex, text depth=0.45ex, font=\ttfamily\small},
+  ctx/.style={draw=incode, fill=incodebg, rounded corners=2pt, inner sep=3pt, minimum height=1.5em, text height=1.6ex, text depth=0.45ex, font=\ttfamily\small},
+  box/.style={draw=ink!70, fill=white, inner sep=3pt, minimum height=1.5em, font=\small},
+  note/.style={font=\footnotesize\sffamily, text=muted, align=center},
+  call/.style={->, draw=ink!80, thick},
+  spurious/.style={->, draw=lost, thick, dashed},
+  dep/.style={->, draw=muted, densely dotted},
+  grp/.style={draw=rule, rounded corners=4pt, inner sep=6pt},
+}
+
+% ---------------------------------------------------------------- code
+\usepackage{listings}
+\lstdefinestyle{base}{
+  basicstyle=\ttfamily\small, columns=fullflexible, keepspaces=true,
+  backgroundcolor=\color{codebg}, frame=single, rulecolor=\color{rule}, framesep=4pt,
+  xleftmargin=4pt, xrightmargin=4pt, aboveskip=0.6em, belowskip=0.6em,
+  showstringspaces=false, tabsize=4, breaklines=true,
+  commentstyle=\color{muted}, stringstyle=\color{why!85!black},
+  keywordstyle=\color{idea}\bfseries, escapechar=§,
+  literate={→}{{$\rightarrow$}}1 {⊆}{{$\subseteq$}}1 {∅}{{$\emptyset$}}1 {⊔}{{$\sqcup$}}1,
+}
+\lstdefinestyle{py}{style=base, language=Python, morekeywords={match, case, nonlocal, async, await}}
+\lstdefinestyle{rs}{style=base, language=C, morekeywords={fn, let, mut, impl, struct, enum, pub, use, match, self, Self, as, where, move, mod, trait, crate, u32, usize}}
+\lstdefinestyle{out}{style=base, language={}, backgroundcolor=\color{white}, basicstyle=\ttfamily\footnotesize}
+\lstnewenvironment{py}[1][]{\lstset{style=py, #1}}{}
+\lstnewenvironment{rs}[1][]{\lstset{style=rs, #1}}{}
+\lstnewenvironment{out}[1][]{\lstset{style=out, #1}}{}
+
+% inline code: \code{apply[f={square}]}; also used for paths
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+
+% ---------------------------------------------------------------- boxes
+\usepackage[most]{tcolorbox}
+\tcbset{
+  guide/.style={enhanced, breakable, sharp corners, boxrule=0pt, leftrule=2.5pt,
+    left=8pt, right=8pt, top=4pt, bottom=4pt, before skip=0.8em, after skip=0.8em,
+    fonttitle=\sffamily\bfseries\small, coltitle=#1, colbacktitle=white,
+    attach title to upper={\quad}, colframe=#1, colback=#1bg},
+}
+\newtcolorbox{idea}[1][]{guide=idea, title={\faLightbulb[regular]\ Idea}, #1}
+\newtcolorbox{formally}[1][]{guide=formal, title={$\sqsubseteq$\ Formally}, #1}
+\newtcolorbox{incode}[1][]{guide=incode, title={\faCode\ In the code}, fontupper=\small, #1}
+\newtcolorbox{why}[1][]{guide=why, title={\faQuestionCircle[regular]\ Why}, #1}
+% a puzzle that opens a chapter
+\newtcolorbox{puzzle}[1][]{enhanced, breakable, colback=white, colframe=rule, boxrule=0.6pt,
+  arc=3pt, left=8pt, right=8pt, top=6pt, bottom=6pt, fonttitle=\sffamily\bfseries\small,
+  coltitle=ink, colbacktitle=codebg, title={\faPuzzlePiece\ Puzzle}, #1}
+
+% ---------------------------------------------------------------- references
+\usepackage[hidelinks]{hyperref}
+\usepackage[nameinlink, capitalise, noabbrev]{cleveref}
+\crefname{chapter}{Chapter}{Chapters}
+
+% a tag pointing into Møller & Schwartzbach, Static Program Analysis: \spa{8.4}
+\newcommand{\spa}[1]{\mbox{\textcolor{spa}{\sffamily\footnotesize\faBook\,SPA~\S#1}}}
+% a tag naming the file that implements something: \file{analysis/solver.py}
+\newcommand{\file}[1]{\mbox{\textcolor{incode}{\ttfamily\small\detokenize{#1}}}}
+
+% ---------------------------------------------------------------- maths macros
+\newcommand{\sem}[1]{\llbracket #1 \rrbracket}
+\newcommand{\Tok}{\mathsf{Tok}}
+\newcommand{\Vals}{\mathsf{Vals}}
+\newcommand{\Env}{\mathsf{Env}}
+\newcommand{\Var}{\mathsf{Var}}
+\newcommand{\Ctx}{\mathsf{Ctx}}
+\newcommand{\Node}{\mathsf{Node}}
+\newcommand{\Fun}{\mathsf{Fun}}
+\newcommand{\Site}{\mathsf{Site}}
+\newcommand{\State}{\mathsf{State}}
+\newcommand{\Alloc}{\mathsf{Alloc}}
+\newcommand{\BoxT}{\mathsf{Box}}
+\newcommand{\tok}[1]{\textsf{#1}}
+\newcommand{\join}{\sqcup}
+\newcommand{\bigjoin}{\bigsqcup}
+\newcommand{\lle}{\sqsubseteq}
+
+% ---------------------------------------------------------------- headers
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily\color{muted}\nouppercase{\leftmark}}
+\fancyhead[R]{\small\sffamily\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0pt}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\small\sffamily\color{muted}\thepage}}
+
+\usepackage{titlesec}
+\titleformat{\chapter}[display]{\sffamily\bfseries\Huge\color{ink}}
+  {\large\color{muted}\chaptertitlename\ \thechapter}{0.3em}{}[\vspace{0.2em}{\color{rule}\titlerule[0.8pt]}]
+\titlespacing*{\chapter}{0pt}{0pt}{1.5em}
+\titleformat{\section}{\sffamily\bfseries\Large\color{ink}}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\sffamily\bfseries\large\color{ink}}{\thesubsection}{0.8em}{}
+\titleformat{\paragraph}[runin]{\sffamily\bfseries\color{ink}}{}{}{}[.]
+\titlespacing*{\paragraph}{0pt}{0.6em}{0.6em}

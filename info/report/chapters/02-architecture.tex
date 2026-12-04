@@ -1,0 +1,143 @@
+\chapter{Architecture at a glance}\label{ch:architecture}
+
+\begin{puzzle}
+\begin{out}
+$ python -m callme info/report/examples/apply.py --format dot --contexts --id-style short -o /dev/stdout
+  "<module>" -> "apply[f={square}]" [label="L16"];
+  "<module>" -> "apply[f={double}]" [label="L17"];
+  "apply[f={square}]" -> "square" [label="L13"];
+  "apply[f={double}]" -> "double" [label="L13"];
+\end{out}
+Between reading \code{apply.py} and printing these four lines, what does the tool compute, and in
+which order?
+\end{puzzle}
+
+This chapter is a map. It names the stages, the data passed between them, and the packages
+that hold them, so that the later chapters can zoom into one piece at a time without losing
+the whole.
+
+\section{Four stages}
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/pipeline}
+  \caption{The pipeline. Each arrow is a package; each box is the value it hands to the next.
+  Only the analysis loops: it runs to a fixpoint before anything is output.}\label{fig:pipeline}
+\end{figure}
+
+\Cref{fig:pipeline} shows the pipeline. Each stage is a pure function of the previous stage's
+result:
+
+\begin{enumerate}
+\item The \textbf{frontend} reads the entry files and, transitively, every module of the
+  project they import. It gives each function (each \code{def}, \code{lambda} and module body)
+  and each class an \emph{id}, works out its scope (which names are local, global, nonlocal),
+  its signature, its call sites, and builds one control-flow graph per function. The result,
+  the \code{Program}, is never changed afterwards. (\Cref{ch:frontend})
+\item The \textbf{analysis} starts at the module bodies of the entry files and abstractly
+  interprets function bodies, once per context, until nothing changes. Everything it learns
+  goes into one \code{State}: the contexts of each function, the values of their variables
+  and return values, the call edges found, the abstract heap, the class tables.
+  (\Crefrange{ch:domain}{ch:fixpoint})
+\item The \textbf{output} package reads the call graph off the state: the context nodes and
+  edges, the call sites with their possible targets, the readable labels, and on demand the
+  interprocedural control-flow graph. (\Cref{ch:outputs})
+\item \textbf{Export} writes that as JSON or Graphviz DOT.
+\end{enumerate}
+
+The public API is three functions in \file{__init__.py} that chain these steps:
+\code{analyze_source(text, filename)} for one module given as a string,
+\code{analyze_file(path)} and \code{analyze_files(paths, search_path)} for programs on disk.
+Each returns a \code{CallGraph}, which keeps its \code{State}, so a second call can resume it
+(\cref{ch:fixpoint}).
+
+\begin{why}
+The \code{Program} holds only what can be computed from the syntax alone, and the \code{State}
+only what needs the fixpoint. This is the split between the ``static'' facts of a program and
+the facts an analysis derives. It is what lets the expensive part be resumed from a saved state:
+the \code{Program} is rebuilt from the files, checked against the state's fingerprint (a hash of
+every file name and its source), and only the fixpoint continues.
+\end{why}
+
+\section{Packages}
+
+The code is split into five packages, and each imports only the packages before it:
+\[
+  \texttt{model} \leftarrow \texttt{frontend} \leftarrow \texttt{stubs} \leftarrow
+  \texttt{analysis} \leftarrow \texttt{output}.
+\]
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}l L l@{}}
+\toprule
+Package & What it holds & Book \\
+\midrule
+\code{model/} & the data types: ids, call sites, tokens, values, contexts, nodes, edges, CFG
+  types & \spa{4}, \spa{8} \\
+\code{frontend/} & source text $\to$ \code{Program}: module loading, ids, scopes, signatures, call
+  sites, CFGs & \spa{2} \\
+\code{stubs/} & hand-written models of builtin and standard library callables & \spa{10.1} \\
+\code{analysis/} & the abstract interpreter (\code{interp/}), the state (\code{state/}), the
+  solvers and their caches & \spa{5}, \spa{6}, \spa{8}, \spa{10}--\spa{12} \\
+\code{output/} & the \code{CallGraph}, the ICFG, JSON and DOT export, saved states &
+  \spa{8.1} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+One edge in this order deserves a remark: \code{stubs} comes \emph{before} \code{analysis}, yet a
+stub such as \code{map(f, xs)} must call back into the interpreter to apply \code{f}. The stubs
+see the interpreter only through an interface, \code{Host} (and \code{HostState} for reading the
+state), defined in \file{stubs/registry.py}; the interpreter implements it. Stubs are therefore
+plain functions of type ``host, arguments, call site $\to$ value'' and know nothing about
+how the interpreter works.
+
+\section{Two layer cakes}
+
+The two largest classes, the interpreter \code{Interp} and the \code{State}, are each built as a
+chain of \emph{layers}: one class per file, each subclassing the one before it
+(\cref{fig:layers}). A layer holds one concern and may use every method of the layers below it.
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/layers}
+  \caption{The layer chains. Reading bottom-up follows the dependencies: name lookup is needed
+  by calls, calls by expressions, expressions by statements, statements by control flow.}
+  \label{fig:layers}
+\end{figure}
+
+Only two methods are used \emph{below} the layer that defines them: \code{eval} (evaluate an
+expression) and \code{apply} (call a value). Every layer needs them, since any expression can
+contain a call and any call can evaluate default values, so the bottom layer declares them as
+abstract methods and the top class supplies them. This is the classic recursion of an
+interpreter, \code{eval} and \code{apply}, split across files.
+
+\section{The Rust port}
+
+\file{callme-rs/} is a second implementation of the same analysis, with the same command line,
+the same module names (\file{analysis/interp/apply.py} becomes
+\file{analysis/interp/apply.rs}) and byte-for-byte the same output. A layer class becomes an
+\code{impl Interp} block in the file of the same name. The port adds two things Python gets for
+free: \file{syntax/}, a CPython-shaped syntax tree built from the Ruff parser, and
+\file{par.rs}, a few thread helpers. \Cref{ch:rust} is about the port.
+
+\section{Words used throughout}
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}l L l@{}}
+\toprule
+Word & Meaning & Type in the code \\
+\midrule
+function & a \code{def}, \code{async def}, \code{lambda} or module body & \code{FuncId}, \code{FuncInfo} \\
+call site & a place where a call happens: caller, line, column, text, kind & \code{Site} \\
+token & an abstract callable thing: a closure, class, object, container, \dots & see \cref{tab:tokens} \\
+value & a set of tokens & \code{Vals} \\
+environment & a map from variable names to values & \code{Env} \\
+context & what a function is analysed \emph{for}: the values of its callable parameters & \code{Ctx} \\
+node & a function in one context, the unit of analysis & \code{Node} \\
+edge & caller node, call site, callee node & \code{Edge} \\
+\bottomrule
+\end{tabularx}
+\end{center}

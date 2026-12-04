@@ -1,0 +1,265 @@
+\chapter{Resolving a call}\label{ch:calls}
+
+\begin{puzzle}
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=16]
+def talk(a):
+    a.speak()
+
+talk(Dog())
+talk(Cat())        # Cat inherits speak from Animal
+r = Robot()        # Robot has a speak too
+\end{py}
+Line 17 calls a method through an attribute of a parameter. To know which \code{speak}, the
+analysis needs the value of \code{a}; to know the value of \code{a}, it needs to know who calls
+\code{talk}. Which comes first, the call graph or the values?
+\end{puzzle}
+
+Neither: they are computed together. This chapter describes what happens at one call site:
+how the callee expression's tokens become call edges, how methods, classes and builtins are
+called, and which calls Python makes behind the programmer's back.
+
+\section{A call is a conditional constraint}
+
+\begin{idea}
+A call \code{e(args)} does nothing until a callable token shows up in the value of \code{e}.
+For each token that does, the call ``fires'': the arguments flow into that callee's parameters,
+and its return value flows back into the value of the call. As more tokens arrive, more of these
+fire. The call graph is built \emph{on the fly}, from the same fixpoint that computes the values.
+\end{idea}
+
+This is the control-flow analysis of \spa{10.3}, where a computed call generates, for every
+function $f$ of the program, a \emph{conditional constraint}
+\[
+  f \in \sem{e} \;\Longrightarrow\; \sem{a_i} \subseteq \sem{x_i}
+    \;\wedge\; \sem{\mathit{ret}_f} \subseteq \sem{e(a_1, \dots, a_n)},
+\]
+and the cubic algorithm of \spa{10.2} solves the whole system. call-me-py keeps the shape and
+changes three things:
+
+\begin{itemize}
+\item the constraint is generated per \emph{context} (\cref{ch:contexts}): the arguments do not
+  flow into one global $\sem{x_i}$ but into the entry state of the callee node $m$ the call
+  selects, and the result reads $m$'s own return value;
+\item the premise also checks the \emph{signature}: the call fires only if the arguments can
+  bind to $f$'s parameters (\cref{sec:arity});
+\item tokens are not only functions, and each kind fires differently (\cref{tab:apply}).
+\end{itemize}
+
+\begin{table}[ht]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Token in $\sem{e}$ & What calling it does \\
+\midrule
+\code{Closure(g, p)} & bind the arguments, resolve the callee node (\cref{ch:contexts}), record the edge, return its return value \\
+\code{BoundMethod(h, r)} & call \code{h} with the receiver \code{r} as first argument \\
+\code{ClassObj(C)} & call a metaclass \code{__call__} if there is one; else create \code{Instance(C, here)}, run \code{__new__} and \code{__init__} found along the MRO, and return the instance \\
+\code{Instance(C, a)} & call \code{C.__call__} \\
+\code{StaticMethod(h)} & call \code{h} without binding \\
+\code{Builtin(b, bound)} & run the stub of \code{b} with the pre-bound arguments first (\cref{sec:stubs}) \\
+\code{Module}, \code{Box}, \dots & nothing: not callable \\
+\bottomrule
+\end{tabularx}
+\caption{What \code{Interp.apply} does with each token in the callee's value.}\label{tab:apply}
+\end{table}
+
+\begin{why}
+Why compute the call graph and the values together, instead of building a call graph first
+(by CHA, say) and then running a dataflow analysis over it? Because in Python the call graph
+\emph{is} a dataflow problem: what a call reaches depends on values, which depend on what other
+calls returned. A call graph built first must guess, and its guesses then pollute the values,
+which in turn pollute the graph. Computing them together is what \spa{10} recommends whenever
+functions are first-class.
+\end{why}
+
+\section{Matching the signature}\label{sec:arity}
+
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=3]
+def one(x): pass
+def two(x, y): pass
+
+f = one if sys.argv else two
+f(1)               # one only
+f(1, 2)            # two only
+\end{py}
+
+Before a closure is called, \code{bind_args} binds the arguments to its parameters the way
+Python does: positional ones in order, keywords by name, \code{*args} and \code{**kwargs} to the
+parameters still open, defaults (as evaluated at the \code{def}, \cref{ch:intraprocedural}) to
+what remains. If the arguments cannot fit, because there are too many positional arguments, an
+unknown keyword, or a missing required parameter, the call raises \code{TypeError} at run time,
+so it reaches nothing, and the analysis records no edge. This \emph{arity filter} is the
+untyped counterpart of the ``signature accepts the arguments'' test of \spa{10.4}, and it is
+cheap precision: callbacks in real programs often have different shapes.
+
+\section{Objects and methods}
+
+An attribute read \code{obj.attr} is where most method calls start. For each token in
+$\sem{\code{obj}}$:
+
+\begin{enumerate}
+\item an \code{Instance(C, a)} first looks in its own fields, the $\mathit{inst}$ table (an
+  analysis that is \emph{field-sensitive}: each attribute name has its own entry), then along
+  the MRO of \code{C} in the $\mathit{class}$ table;
+\item what the class gives is bound by Python's descriptor rules: a function becomes a
+  \code{BoundMethod} with the instance as receiver, a \code{classmethod} binds the class, a
+  \code{staticmethod} gives the plain function, a \code{property} calls its getter right away,
+  and a user descriptor has its \code{__get__} called;
+\item if the name is not known on the class, a user \code{__getattr__} is called.
+\end{enumerate}
+
+Then \code{obj.attr(args)} is an ordinary call of the resulting \code{BoundMethod}. Writes
+\code{obj.attr = v} go to the instance's fields (or to a setter, \code{__set__} or
+\code{__setattr__}); writes to a class object go to the class table, so monkey-patching
+\code{C.m = f} works.
+
+How does this compare with the cheaper algorithms of \spa{10.4}? Class hierarchy analysis
+(CHA) picks every \code{speak} that the declared type of \code{a} allows; Python has no
+declared types, so it degenerates to every method \emph{named} \code{speak}. Rapid type analysis
+(RTA) keeps only the classes that are instantiated somewhere. call-me-py knows which objects
+reach \code{a} in each context. \Cref{tab:dispatch} compares them on the puzzle, extended with
+a class \code{Ghost(Animal)} that defines \code{speak} but is never instantiated.
+
+\newcommand{\yes}{\textcolor{incode}{\faCheck}}
+\newcommand{\no}{\textcolor{muted}{--}}
+\newcommand{\bad}{\textcolor{lost}{\faCheck}}
+\begin{table}[ht]
+\centering\small
+\begin{tabular}{@{}l c c c l@{}}
+\toprule
+Callee of \code{a.speak()} & CHA & RTA & call-me-py & at run time \\
+\midrule
+\code{Dog.speak}    & \yes & \yes & \yes{} in \code{talk[a={Dog()@19:5}]} & yes \\
+\code{Animal.speak} & \yes & \yes & \yes{} in \code{talk[a={Cat()@20:5}]} & yes (for the \code{Cat}) \\
+\code{Ghost.speak}  & \bad & \no  & \no  & no, never instantiated \\
+\code{Robot.speak}  & \bad & \bad & \no  & no, never passed to \code{talk} \\
+\bottomrule
+\end{tabular}
+\caption{Callees found for line 17 of \file{examples/dispatch.py}. Red marks are spurious.
+call-me-py's answers come from \code{--contexts}; CHA and RTA are worked out by hand.}
+\label{tab:dispatch}
+\end{table}
+
+\section{Which class attribute hides which}
+
+\begin{puzzle}
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=9]
+Base = A if sys.argv else B
+
+class S(Base):
+    if sys.argv:
+        def run(self): pass
+
+S().run()
+\end{py}
+Which \code{run} does line 15 call?
+\end{puzzle}
+
+Any of the three. Normally a class attribute hides the same name in the bases. Here that would
+be unsound twice over: \code{S} binds \code{run} only on some paths, and the base itself is
+one of two classes. call-me-py handles both:
+
+\begin{itemize}
+\item A class attribute hides the bases' only if the class body binds it on \emph{every} path,
+  the class's \code{must_attrs}, a must analysis like \code{must_writes}. One bound under an
+  \code{if}, in a loop or a \code{try}, or added later by monkey-patching, is joined with what
+  the bases give.
+\item A base expression may evaluate to several classes, so the analysis keeps one slot per base
+  expression, with every class it may be, and one C3 MRO per choice of a class in each
+  slot~\cite{c3}. A lookup joins over all MROs. Past 16 MROs, one merged order is used in which
+  nothing hides anything (\cref{tab:bounds}).
+\end{itemize}
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/mro}
+  \caption{\file{examples/mro.py}. The lookup of \code{run} walks both MROs and does not stop at
+  \code{S}, which may not bind it. The analysis reports the three edges.}
+  \label{fig:mro}
+\end{figure}
+
+\section{Calls nobody wrote}
+
+A large part of a Python program's calls are \emph{implicit}: operators call dunder methods,
+\code{for} calls \code{__iter__} and \code{__next__}, reading a property calls its getter.
+Each of these is a call site of its own, with a site kind that says what made it
+(\cref{ch:frontend}). \Cref{tab:implicit} condenses the list. In every case the analysis
+looks the dunder up on each \code{Instance} token of the operand, through the MRO, and calls
+what it finds; data operands have no tokens and call nothing.
+
+\begin{table}[ht]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}l L l@{}}
+\toprule
+Syntax & Dunders called & Site kind \\
+\midrule
+\code{a + b}, \code{a < b}, \code{-a}, \code{not a}, \dots & \code{__add__} (else \code{__radd__} on \code{b}), \code{__lt__}, \code{__neg__}, \code{__bool__}, \dots & \code{op} \\
+\code{a[k]}, \code{a[k] = v}, \code{x in c} & \code{__getitem__}, \code{__setitem__}, \code{__contains__} & \code{op} \\
+\texttt{f"\{a\}"} & \code{__format__}, \code{__str__}, \code{__repr__} & \code{op} \\
+\code{for x in a}, comprehensions & \code{__iter__}, then \code{__next__} & \code{iter} \\
+\code{with a as x} & \code{__enter__}, \code{__exit__} & \code{with} \\
+\code{obj.attr} & a property getter, \code{__get__}, \code{__getattr__}, setters on writes & \code{attr} \\
+\code{obj(...)} & \code{__call__} & \code{call} \\
+\code{class C(Base, metaclass=M)} & \code{__init_subclass__}, \code{M.__new__}, \code{M.__init__} & \code{class} \\
+\code{len(x)}, \code{str(x)}, \code{sorted(xs)}, \dots & \code{__len__}, \code{__str__}, \code{__lt__}, \dots (through the stub) & \code{call} \\
+\bottomrule
+\end{tabularx}
+\caption{Implicit calls, condensed (the full table is in \file{info/docs/analysis.md}, §9).}\label{tab:implicit}
+\end{table}
+
+\section{Stubs: the standard library as abstract code}\label{sec:stubs}
+
+The program calls into code that the analysis does not see: \code{map}, \code{sorted},
+\code{functools.partial}, \code{asyncio.gather}: about two hundred names from the builtins and
+ten standard library modules. A call to one of them could call back into the program, so ignoring them would be
+unsound. Instead each has a \textbf{stub}: a small Python function that replays, on abstract
+values, what the real one does with its arguments.
+
+\begin{py}
+@stub("map")
+def _map(it: Host, a: Args, site: Site) -> Vals:
+    """Model `map(f, *iterables)`: call `f` with an element of each iterable."""
+    f = a.get(0)
+    if a.star is not None:  # unknown number of iterables
+        return call(it, f, [], site, star=with_keys(it, a.rest(1)))
+    return call(it, f, [with_keys(it, v) for v in a.pos[1:]], site)
+\end{py}
+
+A stub calls back with \code{call}, which goes through \code{Interp.apply} \emph{at the call
+site of the builtin}. So \code{map(square, xs)} inside \code{main} gives the edge
+\code{main -> square}: the C frame of \code{map} is invisible, as it is in a traced run.
+
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=6]
+def main(xs):
+    ys = list(map(square, xs))     # main -> square
+    by = partial(scale, 3)
+    return sorted(ys, key=by)      # main -> scale
+\end{py}
+
+Wrappers such as \code{partial} become \code{Builtin} tokens with their bound arguments inside
+(here $\tok{Builtin}(\code{<partial>}, (\{\tok{scale}\}, \emptyset))$, since \code{3} is data).
+Calling it calls \code{scale} with the bound arguments first; a partial of a partial is
+flattened into one token. Wrapper tokens are the ones that could nest without end, hence the
+bounds \code{MAX_PARTIAL_ARGS} and \code{MAX_PARTIAL_DEPTH} of \cref{tab:bounds}.
+
+\begin{why}
+Stubs are written against two small protocols, \code{Host} (call, iterate, read attributes) and
+\code{HostState} (the parts of the state a stub may read), so the \code{stubs} package never
+imports the analysis. Builtin behaviour lives in \file{stubs/} and nowhere else: the
+interpreter knows nothing about \code{map}. A missing stub is a soundness gap, not a crash:
+calling an unknown library function gives $\emptyset$ and calls nothing (\cref{ch:evaluation}).
+\end{why}
+
+\begin{incode}
+Where each piece lives, under \file{callme/}:\par
+\begin{tabularx}{\linewidth}{@{}>{\raggedright}p{5.6cm} L@{}}
+\code{apply}, kills, wrappers & \file{analysis/interp/apply.py} \\
+\code{bind_args}, \code{instantiate}, entering a closure & \file{analysis/interp/calls.py} \\
+attribute reads and writes, descriptors & \file{analysis/interp/attributes.py} \\
+operators, implicit dunder calls & \file{analysis/interp/operators.py} \\
+\code{class} statements & \file{analysis/interp/definitions.py} \\
+MROs, \code{must_attrs} lookups & \file{analysis/mro.py}, \file{analysis/state/} \\
+the stub registry, \code{Host}, \code{Args} & \file{stubs/registry.py} \\
+one module per library & \file{stubs/builtins.py}, \file{functools.py}, \file{asyncio.py}, \dots \\
+\end{tabularx}
+\end{incode}

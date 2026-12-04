@@ -55,7 +55,7 @@ Imports of project modules are followed: starting from each entry file, callme l
 module it imports, looking in the entry's directory (as Python does with `sys.path[0]`) and in
 each `--path`. Imports it cannot find there, such as the standard library, stay external.
 Nothing is written without `-o` (use `-o /dev/stdout` to print). For every flag and the
-output layouts, see [docs/output.md](docs/output.md).
+output layouts, see [info/docs/output.md](info/docs/output.md).
 
 To see how the two fixpoint algorithms progress, `python -m visualize prog.py` writes an HTML
 page that compares them visit by visit; with `--rust`, it traces the Rust port's solvers (see
@@ -95,7 +95,7 @@ source ─► frontend ─► Program ─► solver ─► State ─► callgrap
 3. **callgraph** turns the solver state into context nodes and call edges, plus a view with
    one node per function. **export** writes the result as JSON or DOT.
 
-The details are in [docs/analysis.md](docs/analysis.md).
+The details are in [info/docs/analysis.md](info/docs/analysis.md).
 
 **Handled:** first-order calls and recursion; lambdas, closures, default arguments,
 `*args`/`**kwargs`, and functions passed in or returned; decorators on functions and classes;
@@ -119,7 +119,7 @@ only partly supported, so `pytest.ini` leaves them out of the default run.
 ## Repository layout
 
 ```
-callme/                    the analyzer (map: docs/architecture.md)
+callme/                    the analyzer (map: info/docs/architecture.md)
   model/                   data types: ids, tokens, contexts, CFGs
   frontend/                source -> Program: loading modules, scopes, call sites, CFGs
   stubs/                   models of builtin and stdlib functions, one module per library
@@ -129,8 +129,9 @@ callme-rs/                 the Rust port: same CLI, files and results, 15-160x f
 tests/                     pytest suite
 examples/cases/            ground-truth programs, one feature each, grouped by family (see its README)
 examples/*.py              loose programs (and examples/project-*/main.py); tests only check they analyse
-info/                      interactive explainer: open info/index.html (rebuild: python info/build.py)
-docs/                      reference documentation (below)
+info/web-app/              interactive explainer: open its index.html (rebuild: python info/web-app/build.py)
+info/docs/                 reference documentation (below)
+info/report/               technical report in LaTeX (build: info/report/build.sh)
 project_description.md     the original project proposal
 ```
 
@@ -158,10 +159,10 @@ explainer's data is up to date (`test_info`).
 
 | Read | when you need |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | the module map, data types, solver state, and where each feature lives |
-| [docs/analysis.md](docs/analysis.md) | how calls are resolved: contexts, fixpoint, flow sensitivity, heap, objects, stubs, limits |
-| [docs/output.md](docs/output.md) | CLI flags, id and label formats, JSON and DOT layouts, saved state files |
-| [docs/extending.md](docs/extending.md) | how to add a stub, a syntax feature, an analysis pass or a test case |
+| [info/docs/architecture.md](info/docs/architecture.md) | the module map, data types, solver state, and where each feature lives |
+| [info/docs/analysis.md](info/docs/analysis.md) | how calls are resolved: contexts, fixpoint, flow sensitivity, heap, objects, stubs, limits |
+| [info/docs/output.md](info/docs/output.md) | CLI flags, id and label formats, JSON and DOT layouts, saved state files |
+| [info/docs/extending.md](info/docs/extending.md) | how to add a stub, a syntax feature, an analysis pass or a test case |
 | [AGENTS.md](AGENTS.md) | a short orientation for coding agents |
 
 ## License

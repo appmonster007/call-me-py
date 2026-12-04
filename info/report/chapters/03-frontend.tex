@@ -1,0 +1,182 @@
+\chapter{From source text to a Program}\label{ch:frontend}
+
+\begin{puzzle}
+\begin{py}
+x = handler
+
+def h(xs):
+    [x for x in xs]
+    x()
+\end{py}
+Which \code{x} does the last line call: the global \code{handler}, or a leftover of the
+comprehension? And how does the analysis know, before running anything, which names in
+\code{h} are local?
+\end{puzzle}
+
+(It calls \code{handler}: since Python 3 a comprehension is a scope of its own, so its
+\code{x} is not a local of \code{h}.) Questions like this have answers that depend only on the
+program text, and the \textbf{frontend} answers all of them once, before the analysis starts.
+Its output, the \code{Program}, is the analysis's read-only view of the code.
+
+\section{Parsing, and why positions matter}
+
+Python parses each file with the standard \code{ast} module. Everything after that refers to
+syntax nodes by their \emph{position}, and positions end up in the output: a call site is
+reported as line 13, column 11, \code{f(v)}. The Rust port cannot use \code{ast}, so it parses
+with the Ruff parser and then \emph{lowers} Ruff's tree into a tree shaped exactly like
+CPython's, positions included (\file{syntax/lower.rs}); \cref{ch:rust} explains why this is
+harder than it sounds.
+
+\section{Ids}
+
+Every function and class gets an id built from where it is defined:
+\[
+  \code{FuncId(qualname, file, lineno, col, module)}.
+\]
+The \emph{qualname} is the dotted path of enclosing definitions (\code{Outer.make.inner},
+\code{Dog.speak}); a lambda is called \code{<lambda>@<line>}, and a module body \code{<module>}.
+Including the position makes ids unique even when the same name is defined twice:
+\begin{py}
+if fast:
+    def run(): ...
+else:
+    def run(): ...       # a different function, with a different id
+\end{py}
+The output can render an id in three styles: \code{full}
+(\code{info/report/examples/apply.py:12:0:apply}, unique), \code{module} (\code{pkg.mod.apply})
+and \code{short} (\code{apply}). The examples in this guide use the short style.
+
+\section{Scopes}
+
+Python decides at compile time which names are local to a function: a name is local if the
+function binds it \emph{anywhere} in its body, by assignment, \code{def}, \code{class},
+\code{import}, \code{for}, \code{with}, \code{except ... as}, a \code{match} capture or
+\code{del}, unless it is declared \code{global} or \code{nonlocal}. Everything else is looked up
+in the enclosing functions, then in the module, then among the builtins. The frontend mirrors
+this rule exactly:
+
+\begin{itemize}
+\item \code{scope_locals} computes the locals of each function (parameters included);
+\item the \code{global} and \code{nonlocal} declarations are recorded separately, because writes
+  to them go to another scope;
+\item each function records its \emph{lexical parent}, the function it is written in. Class bodies
+  are skipped, as in Python: a method does not see the class's names without \code{self.};
+\item a comprehension's \code{for} targets are not locals of the function. Each comprehension
+  gets a private key per variable, \code{name@line:col}, which no identifier can clash with,
+  and the interpreter stores the variable under it while the comprehension runs. That answers
+  the puzzle.
+\end{itemize}
+
+The frontend also precomputes two facts used by flow sensitivity (\cref{sec:kills}): the
+\code{global} and \code{nonlocal} names a function assigns on \emph{every} path that returns
+normally (\code{must_writes}), and the names a plain \code{def} binds in this scope
+(\code{def_names}). Both are small \emph{must} analyses on the syntax tree, done once.
+
+\section{Signatures and call sites}
+
+The \code{Sig} of a function lists its positional and keyword-only parameters, the names of
+\code{*args} and \code{**kwargs}, which parameters have defaults (the default
+\emph{expressions}; their values are computed by the analysis, at the \code{def}) and which are
+required. The analysis uses it to bind arguments, and to drop a callee whose signature cannot
+accept the call (\cref{ch:calls}).
+
+A \textbf{call site} is the place a call happens:
+\code{Site(caller, line, col, text, kind)}. Two kinds are \emph{syntactic}, visible in the
+source: \code{call} (\code{f(x)}) and \code{decorator} (\code{@cache}, whose text gets an
+\code{@}). The other kinds are \emph{implicit}, made by the interpreter when it discovers a
+hidden call: \code{op} for operators, subscripts and f-strings, \code{iter} for loops,
+\code{with}, \code{attr} for properties and descriptors, \code{class} for class creation hooks.
+Both the frontend and the interpreter build sites with the same function, \code{make_site}, so a
+site found by the analysis is always equal to the one the frontend listed.
+
+\section{One control-flow graph per function}\label{sec:cfg}
+
+The frontend builds a CFG for every function, module bodies and lambdas included, in the style
+of \spa{2.5}. \Cref{fig:cfg} shows the CFG of a small function. The node kinds are
+\code{entry} and \code{exit}, \code{stmt} (a statement's own effect), \code{branch} (a test,
+with \code{true} and \code{false} successors), \code{loop} (a loop head), \code{handler} (the start
+of an \code{except} clause), and the two halves of every call:
+
+\begin{idea}
+Every call site becomes \emph{two} points, \code{call} and \code{after_call}, joined by a
+\code{call_to_return} edge. This is exactly the shape of the interprocedural CFG of
+\spa{8.1}: later, the ICFG adds a \emph{call} edge from the call point to the callee's entry
+and a \emph{return} edge from the callee's exit back to the after-call point.
+\end{idea}
+
+\begin{figure}[ht]
+  \centering
+  \begin{minipage}[c]{0.36\textwidth}
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=4, basicstyle=\ttfamily\footnotesize]
+def load(path, parse, fallback):
+    try:
+        data = parse(path)
+    except ValueError:
+        data = fallback()
+    if data:
+        return data
+    return None
+\end{py}
+  \end{minipage}\hfill
+  \begin{minipage}[c]{0.62\textwidth}
+    \centering\resizebox{\linewidth}{!}{\input{figures/cfg}}
+  \end{minipage}
+  \caption{The CFG of \code{load}, as \code{build_cfg} makes it. Calls are split into a
+  call point (blue) and an after-call point (green). Every point of the \code{try} body has an
+  \code{exc} edge to the handler, and also to \code{exit}, since an exception other than
+  \code{ValueError} propagates out of the function.}\label{fig:cfg}
+\end{figure}
+
+Exceptions are modelled where they are explicit: \code{raise}, a failed \code{assert}, and any
+point inside a \code{try} body. A \code{return}, \code{break} or \code{continue} that leaves a
+\code{try ... finally} goes through the \code{finally} block first. Implicit exceptions outside a
+\code{try} (a \code{KeyError} anywhere) are not modelled. Every statement gets a node even when
+it is unreachable, because calls in dead code are still reported (as \code{STATIC_ONLY} edges).
+
+\begin{why}
+Surprisingly, the solver does \emph{not} use these CFGs; it interprets the syntax tree directly
+(\cref{ch:intraprocedural} explains why that computes the same thing). The CFGs serve three other
+purposes. They define the program's list of syntactic call sites, dead code included. They are
+the skeleton of the ICFG output (\cref{ch:outputs}). And they are a cross-check: building the
+ICFG fails if the analysis found a syntactic call that has no call point in the CFG, so the two
+views of the program cannot drift apart unnoticed.
+\end{why}
+
+\section{Loading a program of many files}
+
+The entry files are rarely the whole program. The loader reads them, collects every import
+they contain, finds the files those imports name, and repeats, breadth-first, until no new
+module is found. Every import counts, wherever it is written (inside a function, a \code{try},
+an \code{if TYPE_CHECKING:}), and so do \code{__import__("m")} and
+\code{importlib.import_module("m")} with a literal string. Modules are found the way Python's
+path finder finds them: in the directory of each entry file, then in each \code{--path}; a
+package (\code{name/__init__.py}) wins over a module (\code{name.py}); a directory without
+\code{__init__.py} is a namespace package; relative imports count from the importer's package.
+An import that names no file of the project, such as \code{import json}, stays
+\emph{external}: its names are either stubs (\cref{ch:calls}) or unknown.
+
+All modules then become one \code{Program}: one table of functions, one of classes, one of
+modules (\code{ModuleInfo}: file, body, whether it is a package, what \code{import *} exports,
+whether it has \code{from __future__ import annotations}). Star imports are resolved here, by a
+small fixpoint: \code{from m import *} adds \code{m}'s exported names to the importer's locals,
+and since \code{m} may itself star-import, this repeats until nothing is added
+(\code{link_star_imports}).
+
+Finally the \code{Program} gets a \textbf{fingerprint}, a SHA-256 hash of every file name and
+source text. A saved analysis state records the fingerprint of the program it belongs to, and
+resuming it on different sources is refused.
+
+\begin{incode}
+The frontend's files, all under \file{frontend/}:\par
+\begin{tabularx}{\linewidth}{@{}>{\raggedright}p{5.2cm} L@{}}
+parsing files, finding modules & \file{frontend/loader.py} (\code{parse_files}, \code{_Loader}) \\
+ids, qualnames, star imports, fingerprint & \file{frontend/builder.py} (\code{ProgramBuilder}) \\
+locals, signatures, must-writes, comprehension keys & \file{frontend/scopes.py} \\
+\code{make_site}, \code{call_sites} & \file{frontend/sites.py} \\
+the CFG builder & \file{frontend/cfg.py} (\code{Builder}, \code{build_cfg}) \\
+the types & \file{frontend/program.py}, \file{model/ids.py}, \file{model/graphs.py} \\
+\end{tabularx}
+
+In Rust the same files live under \file{frontend/}; the loader parses each breadth-first wave
+of files on several threads (\cref{ch:rust}).
+\end{incode}

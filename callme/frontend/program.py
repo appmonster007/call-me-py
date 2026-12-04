@@ -85,7 +85,7 @@ class FuncInfo:
     nonlocals  names declared `nonlocal`, which are written in an enclosing function
     must_writes  subset of `globals | nonlocals` assigned on every normal return path
     def_names  locals that an undecorated plain `def` of this scope binds (`scope_def_names`):
-               the names a call can strongly kill through (docs/analysis.md §6)
+               the names a call can strongly kill through (info/docs/analysis.md §6)
     comps      comprehensions run by this function, by (line, col): each target name of the
                comprehension and the key its variable is stored under in the environment,
                `name@line:col`, which no identifier can clash with

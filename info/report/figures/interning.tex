@@ -1,0 +1,33 @@
+% Chapter 12: the Values table: tokens, sorted token lists and environments as u32 handles.
+\begin{tikzpicture}[x=1cm, y=1cm,
+    row/.style={draw=rule, fill=white, inner sep=2pt, font=\ttfamily\scriptsize, minimum height=1.35em, text height=1.5ex, text depth=0.4ex, anchor=west},
+    hd/.style={font=\sffamily\scriptsize\bfseries, text=ink, anchor=south west, inner sep=1pt},
+    hid/.style={font=\ttfamily\scriptsize\bfseries, text=idea, anchor=east},
+    ptr/.style={->, draw=idea!70, thin}]
+  % tokens
+  \node[hd] at (-0.6, 0.35) {tokens};
+  \node[hid] at (0, 0) {t0}; \node[row, minimum width=3.0cm] (t0) at (0.05, 0) {Closure(square)};
+  \node[hid] at (0, -0.55) {t1}; \node[row, minimum width=3.0cm] (t1) at (0.05, -0.55) {Closure(double)};
+  \node[hid] at (0, -1.1) {t2}; \node[row, minimum width=3.0cm] (t2) at (0.05, -1.1) {Instance(Dog@7:4)};
+  % values
+  \node[hd] at (4.3, 0.35) {values (sorted token lists)};
+  \node[hid] at (4.9, 0) {v0}; \node[row, minimum width=1.6cm] (v0) at (4.95, 0) {[]};
+  \node[hid] at (4.9, -0.55) {v1}; \node[row, minimum width=1.6cm] (v1) at (4.95, -0.55) {[t0]};
+  \node[hid] at (4.9, -1.1) {v2}; \node[row, minimum width=1.6cm] (v2) at (4.95, -1.1) {[t1]};
+  \node[hid] at (4.9, -1.65) {v3}; \node[row, minimum width=1.6cm] (v3) at (4.95, -1.65) {[t0, t1]};
+  % an environment
+  \node[hd] at (8.3, 0.35) {an environment};
+  \node[row, minimum width=2.2cm] (ef) at (8.4, -1.65) {f $\mapsto$ v3};
+  \node[row, minimum width=2.2cm] (eg) at (8.4, -0.55) {g $\mapsto$ v1};
+  \draw[ptr] (4.5, -0.55) to[out=180, in=0] (t0.east);
+  \draw[ptr] (4.5, -1.1) to[out=180, in=0] (t1.east);
+  \draw[ptr] (ef.west) to[out=180, in=0] (v3.east);
+  \draw[ptr] (eg.west) to[out=180, in=0] (v1.east);
+  % the union
+  \node[draw=formal, fill=formalbg, rounded corners=2pt, inner sep=4pt, font=\small, anchor=north west, align=left, text width=10.4cm] at (-0.6, -2.35)
+    {\texttt{union(v1, v2)}: merge \texttt{[t0]} and \texttt{[t1]} into \texttt{[t0, t1]}, look it
+     up, find \texttt{v3}: no new entry.\\
+     \texttt{union(v3, v1)}: \texttt{v1} $\subseteq$ \texttt{v3}, so the answer is \texttt{v3}
+     without building anything.\\
+     Is \texttt{f} still \texttt{v3} after a visit? One integer comparison.};
+\end{tikzpicture}

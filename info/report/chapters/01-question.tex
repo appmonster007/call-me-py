@@ -1,0 +1,134 @@
+\chapter{The question}\label{ch:question}
+
+\begin{puzzle}
+\begin{py}
+def square(x): return x * x
+def double(x): return x * 2
+def pick(f):   return f            # hands back what it was given
+
+def area(side):  return pick(square)(side)
+def scale(size): return pick(double)(size)
+
+area(3)
+scale(4)
+\end{py}
+Which functions can \code{area} call? Which can \code{scale} call? And how would a program find
+out without running the code?
+\end{puzzle}
+
+Running it answers the first two questions at once: \code{area} calls \code{pick} and
+\code{square}, \code{scale} calls \code{pick} and \code{double}. This chapter is about the third
+question. It fixes what a call graph is, what it means for a tool to compute one
+\emph{correctly}, and why Python makes that hard.
+
+\section{Call graphs}
+
+A \textbf{call graph} has one node per function of the program and an edge $f \to g$ when $f$
+may call $g$. call-me-py also remembers \emph{where}: each edge carries its \textbf{call site},
+the line, column and source text of the call, so \code{area -> square} is reported at line 17,
+the expression \code{pick(square)(side)}. Call graphs are the backbone of other tools: dead-code
+detection needs to know which functions are never called, refactoring tools need to know who
+calls a function before changing its signature, and an interprocedural analysis such as taint
+tracking needs to know where values flow across calls.
+
+In a language such as C without function pointers, the call graph is syntax: \code{f()} calls
+the function named \code{f}. Python is different, because \emph{a function is a value}. In
+\code{pick(square)(side)} the second call calls \emph{whatever \code{pick} returned}, and to know
+that you must know what was passed into \code{pick}. The same holds everywhere in Python:
+
+\begin{itemize}
+\item \textbf{Higher-order functions.} Callbacks, lambdas, closures, \code{functools.partial},
+  decorators (\code{@cache def f} rebinds \code{f} to whatever \code{cache(f)} returns), and
+  builtins that call back, such as \code{map(f, xs)} or \code{sorted(xs, key=f)}.
+\item \textbf{Dynamic dispatch.} \code{obj.speak()} calls the \code{speak} found on the class of
+  \code{obj}, following the method resolution order, which may involve several base classes.
+\item \textbf{Implicit calls.} \code{a + b} calls \code{a.__add__}, \code{for x in c} calls
+  \code{c.__iter__}, reading a property calls its getter, a \code{class} statement calls the
+  metaclass and \code{__init_subclass__}.
+\item \textbf{Modules are values too.} \code{import pkg} binds a module object, whose attributes
+  are another module's globals, which other modules may overwrite.
+\end{itemize}
+
+So computing a Python call graph is really a \emph{value-flow} problem: track which callable
+values reach each call. That is the theme of the whole guide.
+
+\section{Sound and precise}
+
+Which calls \emph{actually} happen depends on the input and on undecidable properties of the
+program: in \code{if halts(p): f()} the edge to \code{f} exists exactly when \code{p} halts.
+By Rice's theorem no tool decides the exact call graph of every program\,\spa{1.3}, so a tool
+must approximate, and the question becomes in which direction.
+
+\begin{formally}
+Write $\Fun$ for the functions of the program $P$ and $\Site$ for its call sites. The
+\emph{dynamic call relation} collects every call that some execution makes:
+\[
+  C_{\mathrm{dyn}} = \{\, (f, s, g) \in \Fun \times \Site \times \Fun \mid
+     \text{some run of } P \text{ calls } g \text{ at site } s \text{ of } f \,\}.
+\]
+An analysis computes some relation $C^\sharp$. It is \textbf{sound} when
+$C_{\mathrm{dyn}} \subseteq C^\sharp$ (it misses no call), and the edges of
+$C^\sharp \setminus C_{\mathrm{dyn}}$ are its \textbf{imprecision}. Computing a call graph is a
+\emph{may} problem\,\spa{5.8}: an edge means ``may be called'', and merging information from
+two paths takes the union.
+\end{formally}
+
+A sound call graph is useful because its \emph{absence} of an edge is a guarantee: if no edge
+reaches \code{f}, \code{f} is dead code. Imprecision is the price: every spurious edge is a false
+alarm for whoever uses the graph. \Cref{fig:pick} shows both on the puzzle.
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/pick-graphs}
+  \caption{The call graph of the puzzle. (a) The calls that a run makes. (b) A sound but
+  imprecise analysis: it analyses \code{pick} once for both calls, concludes that it may return
+  \code{square} or \code{double}, and so reports the two dashed edges that never happen.
+  (c) What call-me-py computes: \code{pick} is analysed once per \emph{context}, so each call
+  gets back only its own argument. Merging the two \code{pick} nodes of (c) gives exactly
+  (a).}\label{fig:pick}
+\end{figure}
+
+Panel (b) is what you get by running call-me-py with \code{--max-contexts 0}; panel (c) is its
+default. The difference is the idea of \emph{context sensitivity}\,\spa{8.2}, the subject of
+\cref{ch:contexts}: analyse a function separately for different kinds of calls, so that values
+from one caller do not leak into another.
+
+\section{What ``sound'' means in practice}\label{sec:soundiness}
+
+The definition above quantifies over every run of every input, which no test can check. The
+project checks it on a corpus instead. Each test case in \file{examples/cases/} is a small
+program whose docstring lists the edges observed in a traced run (\code{EXPECTED}), plus the
+edges a sound static analysis may add without being wrong: calls in dead code
+(\code{STATIC_ONLY}) and calls a tracer cannot attribute, such as callbacks run by a thread
+(\code{SPAWN}). Then:
+
+\begin{itemize}
+\item \code{test_sound} checks $\mathtt{EXPECTED} \subseteq C^\sharp$: a lower bound on soundness;
+\item \code{test_precise} checks $C^\sharp \subseteq \mathtt{EXPECTED} \cup
+  \mathtt{STATIC\_ONLY} \cup \mathtt{SPAWN}$: an upper bound on imprecision.
+\end{itemize}
+
+\begin{why}
+Soundness here is relative to a modelled language. call-me-py reads only the program's own
+files; the standard library is represented by hand-written \emph{stubs}, and features such as
+\code{eval}, \code{exec} and \code{getattr(obj, name)} with a computed string are not modelled.
+A call whose target is unknown gets no edge. The fully sound alternative, ``an unknown callee
+may be any function'', would connect every such call to every function and make the graph
+useless. Practical analyses for dynamic languages make this trade deliberately, and the
+literature calls it \emph{soundiness}~\cite{soundiness}. \Cref{ch:evaluation} lists exactly
+what is not modelled.
+\end{why}
+
+\section{The answer in one paragraph}
+
+call-me-py \textbf{abstractly interprets}\,\spa{12} the program. Every expression evaluates to
+the set of \emph{callable things} it may denote (functions, classes, objects, containers of
+them), and every other value, numbers and strings included, evaluates to the empty set
+(\cref{ch:domain}). Each function body is interpreted statement by statement
+(\cref{ch:intraprocedural}), once per \emph{context}, the callable values of its parameters
+(\cref{ch:contexts}). A call looks up its callee's possible values and adds an edge to each
+(\cref{ch:calls}); stores into containers and objects go to an abstract heap
+(\cref{ch:heap}); imports make other modules' bodies run (\cref{ch:modules}). Since a call can
+discover new contexts and new contexts produce new values, the whole thing is repeated until
+nothing grows: a \textbf{fixpoint} over one big lattice (\cref{ch:fixpoint}). The call graph is
+then read off the result (\cref{ch:outputs}).

@@ -1,0 +1,61 @@
+% Chapter 10: traced visits of examples/nested.py, (a) MAX_NEST = 0, (b) fresh callees visited at once.
+\begin{tikzpicture}[x=1cm, y=1cm,
+    v/.style={draw=idea, fill=ideabg, rounded corners=2pt, inner sep=2pt, font=\ttfamily\scriptsize, minimum height=1.35em, text height=1.5ex, text depth=0.4ex, anchor=west},
+    bad/.style={v, draw=lost, fill=lost!8},
+    ev/.style={font=\sffamily\scriptsize, text=muted, anchor=west, align=left, text width=4.9cm},
+    rnd/.style={font=\sffamily\scriptsize, text=ink, anchor=east},
+    hd/.style={font=\sffamily\small\bfseries, anchor=west}]
+  \def\xa{0}\def\xb{1.35}\def\xc{2.35}\def\xd{3.25}\def\xe{5.55}\def\xn{6.75}
+  \node[hd] at (-1.5, 0.7) {(a) nesting off: every node once per round, in registration order};
+  % round 1
+  \node[rnd] at (-0.15, 0) {round 1};
+  \node[v] at (\xa, 0) {<module>};
+  \node[ev] at (\xn, 0) {make() $=\emptyset$ (never analysed), so use($\emptyset$) registers \textcolor{lost}{use[]}};
+  % round 2
+  \node[rnd] at (-0.15, -0.8) {round 2};
+  \node[v] at (\xa, -0.8) {<module>};
+  \node[v] at (\xb, -0.8) {make};
+  \node[bad] at (\xc, -0.8) {use[]};
+  \node[ev] at (\xn, -0.8) {make returns \{square\}, after <module> has read its return value};
+  % round 3
+  \node[rnd] at (-0.15, -1.6) {round 3};
+  \node[v] at (\xa, -1.6) {<module>};
+  \node[v] at (\xb, -1.6) {make};
+  \node[bad] at (\xc, -1.6) {use[]};
+  \node[ev] at (\xn, -1.6) {use(\{square\}) registers use[f=\{square\}]};
+  % round 4
+  \node[rnd] at (-0.15, -2.4) {round 4};
+  \node[v] at (\xa, -2.4) {<module>};
+  \node[v] at (\xb, -2.4) {make};
+  \node[bad] at (\xc, -2.4) {use[]};
+  \node[v] at (\xd, -2.4) {use[f=\{square\}]};
+  \node[ev] at (\xn, -2.4) {f(1) registers square};
+  % round 5
+  \node[rnd] at (-0.15, -3.2) {round 5};
+  \node[v] at (\xa, -3.2) {<module>};
+  \node[v] at (\xb, -3.2) {make};
+  \node[bad] at (\xc, -3.2) {use[]};
+  \node[v] at (\xd, -3.2) {use[f=\{square\}]};
+  \node[v] at (\xe, -3.2) {square};
+  \node[ev] at (\xn, -3.2) {nothing grows: stop. \textcolor{lost}{use[]} stays, since the state only grows};
+  % (b)
+  \begin{scope}[yshift=-4.9cm]
+    \node[hd] at (-1.5, 0.7) {(b) nesting on: a fresh callee is visited at its call};
+    \node[rnd] at (-0.15, 0) {round 1};
+    \node[v, minimum width=6.1cm] (m) at (\xa, 0) {<module>};
+    \node[v] (k) at (0.5, -0.7) {make};
+    \node[v, minimum width=3.35cm] (u) at (2.2, -0.7) {use[f=\{square\}]};
+    \node[v] (s) at (2.7, -1.4) {square};
+    \draw[dep] (0.25, -0.2) |- (k.west);
+    \draw[dep] (1.95, -0.2) |- (u.west);
+    \draw[dep] (2.45, -0.9) |- (s.west);
+    \node[ev] at (\xn, -0.35) {make is fresh: visited first, so make() $=$ \{square\} at once};
+    \node[ev] at (\xn, -1.15) {use[f=\{square\}] and then square, nested one level deeper each};
+    \node[rnd] at (-0.15, -2.2) {round 2};
+    \node[v] at (\xa, -2.2) {<module>};
+    \node[v] at (\xb, -2.2) {make};
+    \node[v] at (\xc, -2.2) {use[f=\{square\}]};
+    \node[v] at (\xc+2.3, -2.2) {square};
+    \node[ev] at (\xn, -2.2) {nothing grows: stop. Four nodes};
+  \end{scope}
+\end{tikzpicture}

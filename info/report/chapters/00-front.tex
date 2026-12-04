@@ -1,0 +1,72 @@
+\begin{titlepage}
+  \centering
+  \vspace*{4cm}
+  {\sffamily\bfseries\fontsize{34}{40}\selectfont call-me-py, explained\par}
+  \vspace{1.2em}
+  {\Large\sffamily\color{muted} How a static call-graph analyzer for Python works,\\[0.2em]
+   and the program analysis theory behind it\par}
+  \vspace{3cm}
+  \begin{tikzpicture}[node distance=6mm and 9mm]
+    \node[fn] (m) {<module>};
+    \node[ctx, below left=of m] (a) {apply[f=\{square\}]};
+    \node[ctx, below right=of m] (b) {apply[f=\{double\}]};
+    \node[fn, below=of a] (s) {square};
+    \node[fn, below=of b] (d) {double};
+    \draw[call] (m) -- (a); \draw[call] (m) -- (b);
+    \draw[call] (a) -- (s); \draw[call] (b) -- (d);
+  \end{tikzpicture}
+  \vfill
+  {\sffamily\color{muted} A study guide to \texttt{callme/} and \texttt{callme-rs/}\\
+   companion to M{\o}ller \& Schwartzbach, \emph{Static Program Analysis}\\[0.6em]
+   November 2026\par}
+\end{titlepage}
+
+\chapter*{How to read this}
+\addcontentsline{toc}{chapter}{How to read this}
+
+This guide explains call-me-py from the bottom up: what question it answers, how it models a
+Python program, and how the pieces fit into the theory of static program analysis. It assumes
+you know the material of M{\o}ller and Schwartzbach's \emph{Static Program
+Analysis}~\cite{spa} (lattices, monotone frameworks, interprocedural analysis, control-flow and
+pointer analysis, abstract interpretation) and a bachelor's worth of computer science. It does
+not assume you have read the code.
+
+Every chapter starts with a small \textbf{puzzle}: a Python program and a question about which
+functions it calls. Then it builds the idea that answers it, first informally and then
+formally, and ends by pointing at the code. Four kinds of boxes keep these layers apart, so you
+can skim one kind and read another:
+
+\begin{idea}
+The intuition. If you read only these boxes and the figures, you still get the whole story.
+\end{idea}
+\begin{formally}
+Definitions and equations, in the notation of the book wherever possible.
+\end{formally}
+\begin{incode}
+Where the idea lives. Python paths are relative to \file{callme/}, Rust paths to
+\file{callme-rs/src/}. The two implementations use the same module names, so
+\file{analysis/solver.py} and \file{analysis/solver.rs} hold the same code.
+\end{incode}
+\begin{why}
+Design decisions and pitfalls: why the code does it this way and not the textbook way.
+\end{why}
+
+A tag like \spa{8.4} points to the section of the book where a concept comes from.
+\Cref{ch:spa-map} turns this around and walks through the book chapter by chapter, saying where
+each one shows up in call-me-py (and where, deliberately, it does not).
+
+\paragraph{The examples}
+Every program shown is in \file{info/report/examples/}, and every result shown is the analyzer's real
+output on it. You can rerun any of them from the repository root, for example
+\begin{out}
+python -m callme info/report/examples/apply.py --format dot --contexts --id-style short -o /dev/stdout
+\end{out}
+(or the same arguments to \code{callme-rs/target/release/callme}, which gives the same output).
+
+\paragraph{The map}
+\Cref{ch:question,ch:architecture} set the stage: the question and the shape of the tool.
+\Cref{ch:frontend} prepares the program. \Crefrange{ch:domain}{ch:modules} are the heart: the
+abstract values, one function at a time, contexts, calls, the heap and modules.
+\Cref{ch:fixpoint} ties it all into one fixpoint computation, \cref{ch:outputs} turns the result
+into graphs, \cref{ch:rust} explains the Rust port, and \cref{ch:evaluation} says how the results
+are checked and where the analysis is knowingly unsound.

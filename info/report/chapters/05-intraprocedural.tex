@@ -1,0 +1,261 @@
+\chapter{Interpreting one function}\label{ch:intraprocedural}
+
+\begin{puzzle}
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=6]
+def run(flag):
+    f = square
+    if flag:
+        f = double
+    else:
+        log()
+    f(1)
+    f = triple
+    f(2)
+    return lambda: f(3)
+\end{py}
+What can \code{f(1)} call? And \code{f(2)}? And \code{f(3)}, inside the lambda?
+\end{puzzle}
+
+\code{f(1)} may call \code{square} or \code{double}, depending on \code{flag}. \code{f(2)} can only
+call \code{triple}. The lambda is the tricky one: it reads \code{f} whenever it is called, which
+here is after \code{run} returns, so at run time it calls \code{triple}. The analysis will say
+\code{square}, \code{double} or \code{triple}, and this chapter explains both answers: how the
+analysis follows the order of statements inside one body, and why other scopes see something
+coarser.
+
+Throughout this chapter, assume the function is analysed in one fixed \emph{context}: its
+parameters have known abstract values (\cref{ch:contexts} says where they come from). One run
+of the interpreter over the body, a \textbf{visit}, produces three things: the edges from each
+call site in the body, the function's return value, and its summary.
+
+\section{Two ways to solve the same equations}
+
+The book\,\spa{5} sets up a dataflow analysis on the CFG: one constraint variable $\sem{v}$ per CFG
+node, one equation per node,
+\[
+  \sem{v} = f_v\big(\textstyle\bigjoin_{w \in \mathit{pred}(v)} \sem{w}\big),
+\]
+and a fixpoint algorithm (round-robin or a worklist) that solves the system. call-me-py has the
+CFGs (\cref{sec:cfg}), but its solver does not use them. It walks the \emph{syntax tree} instead.
+
+\begin{idea}
+Python's control flow is \emph{structured}: every statement has one way in and one way out
+(\code{break}, \code{continue}, \code{return} and exceptions aside, which we handle below). For
+such code, solving the CFG equations is the same as a recursive walk over the tree:
+\begin{itemize}
+\item a sequence of statements \emph{composes} their effects;
+\item an \code{if} runs both branches from the same state and \emph{joins} the results;
+\item a loop runs its body again and again until the state at its head stops growing: a small
+  fixpoint of its own.
+\end{itemize}
+\end{idea}
+
+\begin{formally}
+Write $\sem{s}\sigma$ for the environment after statement $s$ when $\sigma$ holds before it.
+Then
+\begin{align*}
+  \sem{s_1;\, s_2}\sigma &= \sem{s_2}(\sem{s_1}\sigma)\\
+  \sem{\code{if } e\code{: } s_1 \code{ else: } s_2}\sigma &= \sem{s_1}\sigma \;\join\; \sem{s_2}\sigma\\
+  \sem{\code{while } e\code{: } s}\sigma &= \textstyle\bigjoin_{i \ge 0} h_i
+    \quad\text{where } h_0 = \sigma,\; h_{i+1} = h_i \join \sem{s} h_i\\
+  \sem{x \code{ = } e}\sigma &= \sigma[x \mapsto E\sem{e}\sigma]
+\end{align*}
+The loop's chain $h_0 \lle h_1 \lle \cdots$ is increasing in a lattice of finite height, so it
+becomes constant after finitely many steps, and that constant is the least solution of the loop
+head's CFG equation $\sem{\mathit{head}} = \sem{\mathit{before}} \join \sem{\mathit{end\ of\ body}}$.
+For structured programs, this recursive solution equals the least solution of the CFG
+equations\,\spa{5.3}.
+\end{formally}
+
+Jumps fit in with one extra flag. After \code{return}, \code{raise}, \code{break} or
+\code{continue} the current path is \emph{dead} (\code{live = False}): the following statements
+are still interpreted, so their calls are reported, but their state never reaches live code.
+A loop collects the states at its \code{break}s and joins them into the state after the loop,
+and those at its \code{continue}s into its head; a \code{return} joins its value into the
+function's return value. Where two paths meet, only the live ones are joined.
+
+\begin{why}
+Why not just use the CFG? Walking the tree is faster: a straight-line body takes one pass, with
+no worklist over points, and an environment is copied only where a path splits. More
+importantly, the tree keeps the information the interpreter needs at every step: which
+comprehension or class body it is in, which \code{try} it is inside, what the nested
+expressions are. A CFG would have to flatten all of this into annotations on its nodes. The
+cost is that the equivalence must hold by construction; the test families check it, and the
+CFG remains available for the outputs (\cref{ch:outputs}).
+\end{why}
+
+\section{Transfer functions}
+
+\Cref{tab:transfer} lists what each statement does to the environment, the \emph{transfer
+functions} of \spa{5.10}. Expressions are evaluated to values by $E\sem{e}\sigma$:
+
+\begin{itemize}
+\item a constant, number or string gives $\emptyset$, since data is not tracked;
+\item a name is looked up by the scope rules of \cref{ch:frontend}: the comprehension, the
+  class body, the local environment, the enclosing functions, the module, the builtins;
+\item \code{a if c else b}, \code{a or b} and \code{a and b} give $E\sem{a}\sigma \cup E\sem{b}\sigma$
+  (the condition is evaluated for its calls, then forgotten);
+\item a call, an attribute, a subscript or an operator may run code, and gets its own
+  treatment: \cref{ch:calls} for calls, attributes and operators, \cref{ch:heap} for containers.
+\end{itemize}
+
+\begin{table}[ht]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}l L@{}}
+\toprule
+Statement & Effect on the environment $\sigma$ \\
+\midrule
+\code{x = e} & \textbf{strong update}: $\sigma[x \mapsto E\sem{e}\sigma]$, the old value is gone \\
+\code{x := e} & weak update $\sigma[x \mapsto \sigma(x) \cup E\sem{e}\sigma]$: it may sit in a branch that does not run \\
+\code{del x} & $\sigma[x \mapsto \emptyset]$ \\
+\code{if} & both branches from copies of $\sigma$, then the join of the live ends \\
+\code{while}, \code{for} & the body until the head stops growing; \code{for} binds the target
+  to the iterated elements (\cref{ch:heap}) at the head \\
+\code{return e} & $E\sem{e}\sigma$ joins the return value; the path ends \\
+\code{try} & a handler starts from the join of \emph{every} state the body passed through, since
+  any point may raise; \code{finally} from the join of every state in the statement \\
+\code{with} & like \code{try}: \code{__exit__} may swallow an exception \\
+\code{match} & the cases as alternatives; a capture binds what its part of the pattern matched,
+  narrowed by a class pattern to the instances of that class \\
+\code{def}, \code{class} & bind a new token (\cref{ch:contexts,ch:calls}); defaults and
+  decorators are evaluated here \\
+\bottomrule
+\end{tabularx}
+\caption{The main transfer functions, in flow-sensitive mode
+(\file{analysis/interp/flow.py}, \file{statements.py}, \file{patterns.py}).}\label{tab:transfer}
+\end{table}
+
+The \code{match} rule is a light form of the control sensitivity of \spa{7.1}: inside
+\code{case Dog(name=n):} the subject is known to be a \code{Dog}, so \code{n} is read from
+\code{Dog} instances only. It is the one place where a test refines a value: after
+\code{if isinstance(x, Dog):} the value of \code{x} is unchanged.
+
+\section{Flow-sensitive and flow-insensitive}
+
+\Cref{fig:flow} follows the environment through \code{run}. The assignment on line 7 sets
+\code{f} to $\{\tok{square}\}$. The \code{if} copies that state into both branches; one
+overwrites \code{f}, the other does not, and the join on line 12 gives
+$\{\tok{square}, \tok{double}\}$. Line 13 overwrites \code{f} again, so line 14 calls only
+\code{triple}. This is \textbf{flow sensitivity}: a variable has a different value at each
+program point.
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/flow}
+  \caption{Abstract environments along \code{run}, flow-sensitive. A path split copies the
+  environment, a meet joins the copies, an assignment replaces a value. The summary, on the
+  bottom right, collects every value \code{f} takes and is what other scopes read.}
+  \label{fig:flow}
+\end{figure}
+
+With \code{--flow-insensitive} the analysis keeps one environment per function instead, where
+each local is the union of every value assigned to it anywhere, and re-runs the body until that
+environment stops growing. This is the classical setting of Andersen's pointer
+analysis\,\spa{11.2}, and it is cheaper but coarser: on this example, line 14 also calls
+\code{square} and \code{double}.
+
+\begin{out}
+flow-sensitive:    run -> square, double  [L12]    run -> triple  [L14]
+flow-insensitive:  run -> square, double, triple  [L12, L14]
+\end{out}
+
+\begin{formally}
+Flow sensitivity is what allows a \emph{strong update}: the assignment $x = e$ \emph{replaces}
+$\sigma(x)$ instead of joining into it\,\spa{11.6}. It is sound because a local variable is one
+concrete memory cell per call of the function: after the assignment, that cell holds the new
+object and nothing else. (Container contents are different, \cref{ch:heap}: one abstract box
+stands for many lists, so stores into it are always weak.) The test \code{test_flow_refines}
+checks that, for every case, the flow-sensitive edges are a subset of the flow-insensitive ones.
+\end{formally}
+
+\section{The summary: what other scopes see}\label{sec:summary}
+
+A closure reads its free variables when it \emph{runs}, not when it is created. The lambda on
+line 15 reads \code{f} at whatever moment it is called, and in general it could be called while
+\code{run} is still running, at any program point after its creation. Rather than tracking
+when that is, the analysis lets other scopes read the node's \textbf{summary}: for each local,
+the join of the values it takes anywhere in the body.
+\[
+  \mathit{summary}(x) \;=\; \textstyle\bigjoin_{p \,\in\, \mathit{points}} \sigma_p(x)
+\]
+So the lambda sees $\{\tok{square}, \tok{double}, \tok{triple}\}$. That is sound, and on this
+example imprecise. The summary is what the \code{State} stores per node (the
+$\mathit{envs}$ component of \cref{fig:lattices}); the per-point environments exist only
+during the visit. The same summary answers reads of a module's globals from other functions
+and other modules (\cref{ch:modules}).
+
+\section{Calls that overwrite a variable}\label{sec:kills}
+
+\begin{puzzle}
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=5]
+def outer(flag):
+    f = square
+    def use_double():
+        nonlocal f
+        f = double
+    use_double()
+    f(1)                       # double only
+    f = square
+    cb = use_double if flag else other
+    cb()
+    f(2)                       # square or double
+\end{py}
+Why may the analysis drop \code{square} at line 11, but not at line 15?
+\end{puzzle}
+
+A callee can write the caller's variables through \code{global} and \code{nonlocal}. Every
+visit records the writes it makes this way, its own and its callees' (the
+$\mathit{writes}$ table), and at a call site those writes are applied back to the caller's
+environment. By default this is a weak update, a join: the call \emph{may} write the variable.
+
+A strong update through a call, a \textbf{kill}, needs two facts that both must hold, so both
+are \emph{must} properties\,\spa{5.8}:
+
+\begin{enumerate}
+\item \textbf{The callee must write the variable}, on every path on which it returns normally.
+  The frontend computes these \code{must_writes} once per function, by a must analysis on the
+  syntax tree: the paths of an \code{if} intersect their sets, a loop body counts as possibly
+  not run, and so on.
+\item \textbf{The call can run nothing else.} The analysis only sees the callees it knows of,
+  and a variable that might hold some untracked callable could call code that writes nothing.
+  So a kill happens only for a call through a name that is known to hold \emph{exactly} its own
+  plain \code{def}s. Each such name carries an \emph{exactness marker} in the environment (a
+  hidden key, \code{"\0" + name}) that is present while the name may hold something else. Being
+  part of the environment, the marker is joined where paths meet, so a name is exact only if it
+  is exact on every path.
+\end{enumerate}
+
+In the puzzle, \code{use_double} on line 10 is the local \code{def}, unchanged, and must write
+\code{f}, so the call kills \code{f} and line 11 calls only \code{double}. On line 14,
+\code{cb} might be \code{other}, so the write is a join and line 15 sees both. Calls in a
+conditional expression, calls through stubs, implicit calls and calls in a widened context
+(\cref{ch:contexts}) never kill.
+
+\section{Default values}
+
+One last flow-sensitive detail. Default values are evaluated once, when the \code{def} runs,
+not when the function is called:
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=17]
+g = square
+def h(cb=g):
+    return cb(1)               # square only
+g = double
+\end{py}
+The analysis does the same: it evaluates \code{g} at the \code{def}, in the current
+environment, and stores the result for this closure token in the $\mathit{defaults}$ table. A
+call \code{h()} binds \code{cb} to $\{\tok{square}\}$, although the summary of the module says
+\code{g} may also be \code{double}.
+
+\begin{incode}
+\begin{tabular}{@{}ll@{}}
+one visit: \code{analyze}, \code{Interp} & \file{analysis/interp/__init__.py}, \file{base.py} \\
+paths, meets, loops, \code{try}, \code{with} & \file{analysis/interp/flow.py} \\
+\code{match} & \file{analysis/interp/patterns.py} \\
+assignments, \code{del}, imports & \file{analysis/interp/statements.py} \\
+name lookup, writes, summary & \file{analysis/interp/names.py} \\
+kills, exactness marker & \file{interp/names.py} (\code{holds_its_def}), \file{apply.py} \\
+\code{must_writes} & \file{frontend/scopes.py} \\
+\end{tabular}
+
+\noindent The Rust files have the same names under \file{callme-rs/src/}.
+\end{incode}

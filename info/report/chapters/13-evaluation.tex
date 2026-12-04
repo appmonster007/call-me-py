@@ -1,0 +1,137 @@
+\chapter{How we know it works, and where it does not}\label{ch:evaluation}
+
+\begin{puzzle}
+Soundness is a statement about every run of every input (\cref{ch:question}). A test runs one
+input once. What \emph{can} a test suite say about an analysis like this one, and what must
+it leave to argument?
+\end{puzzle}
+
+A test cannot prove soundness, but it can check the properties that soundness and
+termination rest on: that a traced run's edges are found, that the result is a fixpoint, that
+flow sensitivity only removes edges. This chapter lists what is checked, gives the numbers on
+the three example projects, and ends with the list of what is deliberately not modelled.
+
+\section{What the tests check}
+
+Every property below comes from an earlier chapter; the test is its executable form.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright}p{4.4cm} L >{\raggedright\arraybackslash}p{2.0cm}@{}}
+\toprule
+test & property & from \\
+\midrule
+\code{test_sound} & the edges of a traced run are found: $\mathtt{EXPECTED} \subseteq C^\sharp$
+  & \cref{sec:soundiness} \\
+\code{test_precise} & nothing outside $\mathtt{EXPECTED} \cup \mathtt{STATIC\_ONLY} \cup
+  \mathtt{SPAWN}$ & \cref{sec:soundiness} \\
+\code{test_sites} & on lines listed in \code{SITES}, the callees are exactly the traced ones
+  & \cref{ch:intraprocedural} \\
+\code{test_flow_refines} & flow-sensitive edges $\subseteq$ flow-insensitive edges &
+  \cref{ch:intraprocedural} \\
+\file{test_multipass.py} & solving a fixpoint changes nothing; a saved, reloaded or chained
+  state gives the same result; the nesting cap never changes function edges &
+  \cref{sec:grows,sec:nest} \\
+\file{test_worklist.py} & both solvers reach the same state, and one more round on the
+  worklist's result changes nothing, which a missed read would & \cref{sec:worklist} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The first four run on the 49 cases of \file{examples/cases/}, in nine families (basics,
+scoping, higher-order functions, classes, modules, the standard library, implicit calls,
+concurrency, dynamic features). The fixpoint tests run on the cases too, some at several
+context budgets, and unit tests cover each layer (CFGs, classes, heap, modules, stubs).
+
+With \code{pytest --families all} (Python 3.13), 1\,239 tests pass, 2 are expected failures and
+6 fail. The two expected failures are the order dependence of \cref{sec:widening}: with a
+context budget of 1, two cases (\code{16_constructors} and \code{48_heap_mutation}) give a
+different result when solved in one go than when solved in two chained passes. Solving in one
+go finds one extra, spurious function edge in each: with room for a single context, a context
+made earlier or later merges different callbacks into the widened node. The six failures are all \code{test_sound}, all in the \code{dynamic} and
+\code{concurrency} families that \file{pytest.ini} leaves out by default, and each one is a
+feature listed as not modelled in \cref{sec:notmodelled}. The Rust port runs the same cases and
+gets the same verdicts: 179 pass, the same 6 fail.
+
+\section{Three programs}
+
+The example projects are written to exercise the analysis: \file{project-1} is a toy,
+\file{project-2} a small web-style service, and \file{project-3} a large generated program that
+mixes many adapter forms (decorators, factories, partials, registries). Numbers are for the
+worklist solver, measured with \code{PYTHONHASHSEED=0}; times are wall times with process
+start, from \cref{fig:perf}.
+
+\begin{center}\small
+\begin{tabular}{@{}l rrr@{}}
+\toprule
+ & project-1 & project-2 & project-3 \\
+\midrule
+modules / lines & 7 / 65 & 42 / 4\,001 & 65 / 40\,659 \\
+functions / reached & 16 / 14 & 544 / 458 & 9\,638 / 9\,568 \\
+nodes (contexts) & 14 & 1\,268 & 10\,112 \\
+functions with more than one context & 0 & 221 & 144 \\
+functions widened to \code{f[*]} & 0 & 1 & 7 \\
+function edges / context edges & 9 / 9 & 669 / 3\,093 & 25\,054 / 29\,994 \\
+time, Python 3.14 / Rust & 53\,ms / 1.2\,ms & 0.51\,s / 32\,ms & 2.75\,s / 175\,ms \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Three things stand out.
+
+\paragraph{Most functions need one context} On project-3, 9\,424 of the 9\,568 reached
+functions have exactly one node. A context only splits when a parameter receives different
+callable tokens, so first-order code costs nothing extra. Context sensitivity is paid for
+where it buys something: on the higher-order core of a program.
+
+\paragraph{Widening is rare} Seven functions of project-3 use up their budget of 16 contexts and
+get a widened node. They are the functions that receive many different callbacks, such as
+\code{pipe}, a middleware's \code{handle} and a registry's \code{register}. On project-2 one
+function does: \code{JsonCodec.decode}, which two request handlers call with the body of any
+request the router may pass them, on a \code{JsonCodec} or a \code{CompactCodec}. These are exactly the
+functions where the visit order can change which contexts exist; here, both solvers still find
+the same function-level graph (\cref{sec:worklist}).
+
+\paragraph{Many sites call nothing in the program} On project-2, 424 of the 987 syntactic call
+sites have no target. Sampling them shows why: they call builtins and library functions
+(\code{append}, \code{get}, \code{len}, \code{isinstance}), construct dataclasses whose
+\code{__init__} is generated rather than written, or call \code{super()}. None of these calls a
+function of the program, so an empty target list is the right answer. The JSON output lists
+every such site, which makes it easy to check that no real call hides among them.
+
+\section{What is not modelled}\label{sec:notmodelled}
+
+Soundness is relative to a modelled language (\cref{sec:soundiness}). These are its
+boundaries, each with the case that shows it, where one exists.
+
+\begin{itemize}
+\item \textbf{Code outside the program.} The standard library and third-party packages are not
+  read, only their stubs (\cref{sec:stubs}); a library function without a stub gives
+  $\emptyset$ and calls nothing, so a callback passed to it is missed. Changes to
+  \code{sys.path} at run time are not seen.
+\item \textbf{Names computed from data.} \code{getattr(obj, name)} with a computed string,
+  \code{setattr}, \code{eval}, \code{exec} and three-argument \code{type()} have no stub, so
+  calls through them get no edges (cases 42, 43, 44 and 45). Strings are data, and the
+  abstraction maps data to $\emptyset$ (\cref{ch:domain}), so modelling them would need a
+  string domain the analysis deliberately does not have.
+\item \textbf{Modules named by data.} A module named only in a list of strings is never loaded,
+  so \code{importlib.import_module(name)} cannot return it (case 46).
+\item \textbf{Event loops.} Calling an \code{async def} runs its body at once instead of
+  scheduling it. The analysis attributes a task to the function that created it, while a
+  traced run attributes it to the event loop, so case 34 fails on caller attribution rather
+  than on a missed callee.
+\item \textbf{Implicit exceptions.} Only explicit \code{raise} and \code{assert}, and points
+  inside a \code{try} body, can raise.
+\item \textbf{Deferred annotations.} Annotations are evaluated as in Python 3.12 and 3.13. Python
+  3.14 defers them (PEP 649), so there the calls in them are an over-approximation.
+\item \textbf{Order dependence.} When a function uses up its context budget, the fixpoint can
+  depend on the visit order (\cref{sec:nest,sec:worklist}). At the default budget this has only
+  been seen to change contexts; at a budget of 1 it can also add a spurious function edge (the
+  two expected failures above).
+\end{itemize}
+
+\begin{why}
+Why stop there? Each item would cost more precision than it gains soundness. ``A computed
+\code{getattr} may return any attribute of any object'' is sound, and it would connect every
+such call to every method of the program. The analysis instead reports these blind spots
+honestly, as call sites without targets, and leaves the trade-off visible.
+\end{why}

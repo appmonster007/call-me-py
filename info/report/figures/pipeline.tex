@@ -1,0 +1,24 @@
+% Chapter 2: the pipeline from source text to JSON / DOT.
+\begin{tikzpicture}[node distance=4mm and 11mm,
+    art/.style={box, minimum width=1.9cm, minimum height=1.0cm, font=\sffamily\small\bfseries, align=center},
+    stage/.style={->, very thick, draw=idea},
+    lbl/.style={font=\ttfamily\scriptsize, text=idea, above=1pt},
+    what/.style={note, text width=2.7cm, below=2mm}]
+  \node[art] (src) {source\\[-1pt]{\normalfont\footnotesize .py files}};
+  \node[art, right=of src] (prog) {Program};
+  \node[art, right=of prog] (state) {State};
+  \node[art, right=of state] (cg) {CallGraph};
+  \node[art, right=of cg] (out) {JSON / DOT};
+  \draw[stage] (src) -- node[lbl] {frontend} (prog);
+  \draw[stage] (prog) -- node[lbl] {analysis} (state);
+  \draw[stage] (state) -- node[lbl] {output} (cg);
+  \draw[stage] (cg) -- node[lbl] {export} (out);
+  \node[what] at (src.south)   {entry files and every module they import};
+  \node[what] at (prog.south)  {functions, classes, scopes, signatures, one CFG each};
+  \node[what] at (state.south) {contexts, values, return values, call edges, heap, classes};
+  \node[what] at (cg.south)    {nodes, edges, call sites with their targets, labels};
+  \node[what] at (out.south)   {call graph, context graph, or ICFG};
+  % the loop inside the analysis
+  \draw[->, draw=why, thick] ($(state.north)+(-0.35,0)$) arc[start angle=200, end angle=-20, radius=0.38]
+    node[pos=0.5, above, font=\footnotesize\sffamily, text=why] {fixpoint};
+\end{tikzpicture}

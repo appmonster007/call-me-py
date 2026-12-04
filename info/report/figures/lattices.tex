@@ -1,0 +1,34 @@
+% Chapter 4: (left) the powerset lattice of three tokens; (right) how State is assembled.
+\begin{tikzpicture}[x=1cm, y=1cm,
+    el/.style={draw=formal, fill=formalbg, rounded corners=2pt, inner sep=2.5pt, font=\ttfamily\scriptsize},
+    hl/.style={el, fill=formal!25, very thick},
+    ord/.style={draw=formal!60}]
+  % --- Hasse diagram of P({square, double, Dog})
+  \node[el] (b)   at (2.35, 0)   {\{\}};
+  \node[el] (s)   at (0.0, 1.3) {\{square\}};
+  \node[hl] (d)   at (2.35, 1.3) {\{double\}};
+  \node[el] (o)   at (4.7, 1.3) {\{Dog\}};
+  \node[hl] (sd)  at (0.0, 2.6) {\{square, double\}};
+  \node[el] (so)  at (2.35, 2.6) {\{square, Dog\}};
+  \node[el] (do)  at (4.7, 2.6) {\{double, Dog\}};
+  \node[el] (all) at (2.35, 3.9) {\{square, double, Dog\}};
+  \foreach \a/\c in {b/s, b/d, b/o, s/sd, s/so, d/sd, d/do, o/so, o/do, sd/all, so/all, do/all}
+    \draw[ord] (\a) -- (\c);
+  \node[note, align=center] at (2.35, -0.8) {$\Vals = (\mathcal{P}(\Tok), \subseteq)$, join is $\cup$,\\ $\bot = \emptyset$: nothing callable known};
+  % --- State as a product of map lattices
+  \begin{scope}[xshift=7.4cm, yshift=3.9cm,
+      comp/.style={draw=formal, fill=formalbg, rounded corners=2pt, inner sep=2.5pt, font=\scriptsize, anchor=west, text width=5.6cm}]
+    \node[draw=formal, fill=formal!25, rounded corners=2pt, font=\sffamily\bfseries\small] (st) at (0, 0) {State $= \prod$};
+    \foreach \txt [count=\i] in {
+        {$\mathit{envs}: \Node \to (\Var \to \Vals)$ \hfill summaries},
+        {$\mathit{ret}: \Node \to \Vals$ \hfill return values},
+        {$\mathit{edges} \subseteq \Node \times \Site \times \Node$ \hfill call edges},
+        {$\mathit{heap}: \BoxT \to \Vals$ \hfill container contents},
+        {$\mathit{inst}: \mathsf{Instance} \to (\Var \to \Vals)$ \hfill fields},
+        {$\mathit{class}: \mathsf{ClassId} \to (\Var \to \Vals)$ \hfill namespaces},
+        {$\mathit{extern}, \mathit{writes}, \mathit{defaults}, \mathit{bases}, \dots$}} {
+      \node[comp] (c\i) at (-0.3, -0.62*\i) {\txt};
+      \draw[ord] (st.south west) ++(0.15, 0) |- (c\i.west);
+    }
+  \end{scope}
+\end{tikzpicture}

@@ -1,0 +1,291 @@
+\chapter{The global fixpoint}\label{ch:fixpoint}
+
+\begin{puzzle}
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt]
+def square(x): return x * x
+
+def make():
+    return square
+
+def use(f):
+    return f(1)
+
+use(make())
+\end{py}
+The solver analyses one node at a time. When it reaches line 9 in the module body, \code{make}
+has never been analysed, so nobody knows yet what \code{make()} returns. What should the call
+\code{use(make())} do: wait, guess, or go on with what it has?
+\end{puzzle}
+
+Chapters \ref{ch:intraprocedural}--\ref{ch:modules} described what one visit of one node does.
+This chapter is about the loop around the visits: in what order they run, why the loop stops,
+and why it may stop at different places depending on that order.
+
+\section{One equation system for the whole program}
+
+\begin{idea}
+Every visit reads the \code{State} and joins what it found back into it: an environment, a
+return value, call edges, new nodes, heap contents. Put all the visits together and you get
+one big function from states to states. The analysis result is a state that this function
+cannot grow any more. The solver finds it the way the book's chapter~5 solvers do: start
+small, apply the function, join, and repeat until nothing changes.
+\end{idea}
+
+\begin{formally}
+Let $\mathbb{S}$ be the lattice of states (\cref{fig:lattices}), and for a node $n$ let
+$\mathit{analyze}_n : \mathbb{S} \to \mathbb{S}$ give everything one visit of $n$ joins. The
+whole analysis is
+\[
+  F(S) \;=\; \bigjoin_{n \in \mathit{nodes}(S)} \mathit{analyze}_n(S),
+\]
+and the round solver computes
+\[
+  S_0 = \text{the roots}, \qquad S_{i+1} = S_i \join F(S_i), \qquad
+  \text{stop at the first } S_{k+1} = S_k .
+\]
+It updates $S$ in place, so a node visited late in a round already sees what earlier nodes
+of the same round joined: this is the book's round-robin algorithm\,\spa{5.3}. Two things
+differ from the book.
+\begin{itemize}
+\item The unknowns are not known in advance. $\mathit{nodes}(S)$ grows while solving, as
+  calls register new contexts, much like the cubic algorithm\,\spa{10.2} adds constraints when
+  a token reaches a call.
+\item $F$ is not monotone, because the context a call makes depends on the exact argument
+  value (\cref{sec:nest}).
+\end{itemize}
+Neither matters for termination: $S_0 \lle S_1 \lle \cdots$ ascends because every step joins
+with the previous state, and $\mathbb{S}$ has finite height (\cref{sec:finite}). Nor for
+soundness: the loop ends at a state with $F(S_k) \lle S_k$, and that is all soundness needs.
+If $C_j$ are the concrete states reachable in $j$ steps and $\gamma(F(S)) \supseteq
+\mathit{step}(\gamma(S))$, then $C_j \subseteq \gamma(S_k)$ implies
+$C_{j+1} \subseteq \mathit{step}(\gamma(S_k)) \subseteq \gamma(F(S_k)) \subseteq
+\gamma(S_k)$.
+\end{formally}
+
+A \emph{round} visits every known node once, in registration order (\code{State.order});
+nodes registered during a round wait for the next one. Solving stops after a round in which
+nothing grew. On \file{examples/project-2} that takes 8 rounds and 9\,756 visits for 1\,273
+nodes; on \file{examples/project-3}, 8 rounds and 74\,300 visits for 10\,074 nodes.
+
+\section{The state only grows}\label{sec:grows}
+
+Every write is a join, so a state is never wrong, only incomplete. That gives two things
+almost for free.
+
+\paragraph{Resumable results} Solving a state that is already a fixpoint changes nothing, so a
+saved state (\code{--save-state}) can be loaded later (\code{--load-state}) and extended. The
+solver's module docstring shows the pattern:
+\begin{py}
+s = solve(prog)                                   # reachable code
+s = solve(prog, s, include_unreachable=True)      # extend with dead code
+assert solve(prog, s).same_result(s)              # already a fixpoint
+\end{py}
+
+\paragraph{Chained passes} \code{pipeline.run_passes} runs several analyses, each with its own
+state, and steps them in turn until none changes. Their states together form a product
+lattice\,\spa{4.3}, and each pass may read the others, so a call graph pass and a data flow pass
+can feed each other until both are stable. Today the call graph is the only pass, but its
+rules (an idempotent \code{init}, a \code{step} that only joins) are what make it composable.
+
+\section{New callees first}\label{sec:nest}
+
+Back to the puzzle. The simplest answer is ``go on with what you have'': \code{make()}
+evaluates to whatever \code{make} has returned so far, which is $\emptyset$, and a later round
+corrects it. \Cref{fig:nested}(a) shows what happens then, traced on the real solver with
+nesting turned off. Round~1 calls \code{use} with $\emptyset$ and so registers the context
+\code{use[]}. Two rounds later the right context, \texttt{use[f=\{square\}]}, appears, but
+\code{use[]} cannot go away: nodes are part of the state, and the state only grows.
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/nested}
+  \caption{Visits of the puzzle, traced. (a) With nesting off, \code{<module>} reads
+  \code{make}'s return value before \code{make} has run, which leaves a context \code{use[]}
+  built from an empty argument. (b) A callee that was never analysed is analysed at its call,
+  nested in the caller's visit.}
+  \label{fig:nested}
+\end{figure}
+
+So call-me-py answers ``wait'': a callee that was never analysed (\code{State.fresh}) is
+visited at once, nested in its caller's visit (\cref{fig:nested}(b)). The call then sees the
+callee's real return value. Recursion is safe, because a node stops being fresh the moment its
+visit starts, so a recursive call reads the return value found so far, as before. At most
+\code{MAX_NEST} = 16 visits are nested inside one another; deeper fresh callees wait for the
+round.
+
+\begin{why}
+Why can the next round not simply remove \code{use[]}? Because removing is not a join. The
+round solver only terminates because it climbs a finite lattice, and an analysis that removed
+nodes could climb and fall forever. The underlying cause is the non-monotone $F$: the context
+made for $\{\}$ and the context made for $\{\mathit{square}\}$ are different nodes, neither
+below the other, so a larger argument does not replace a smaller one. A non-monotone $F$ still
+reaches a post-fixpoint, but which one depends on the order of the visits. Nesting picks a
+good order: callees before their callers' calls.
+\end{why}
+
+The effect is large on real programs. Measured with \code{PYTHONHASHSEED=0}, the
+function-level graph is identical either way, and the contexts are not:
+
+\begin{center}\small
+\begin{tabular}{@{}l rr rr r@{}}
+\toprule
+ & \multicolumn{2}{c}{nodes} & \multicolumn{2}{c}{context edges} & function edges \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+ & no nesting & nesting & no nesting & nesting & (both) \\
+\midrule
+project-2 & 1\,820 & 1\,273 & 5\,076 & 3\,128 & 669 \\
+project-3 & 65\,849 & 10\,074 & 172\,598 & 29\,907 & 25\,054 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+On project-3 that is a 6.5$\times$ smaller state and an analysis of 3.8\,s instead of 27\,s
+(\code{analyze_file} timed in process, Python 3.14; \cref{fig:perf} times whole runs). The
+docs record an even larger gap on an older version of project-3, 262\,150 contexts down to
+31\,459: there, the premature contexts used up the context budget, so the widening of
+\cref{sec:widening} kicked in early and multiplied the damage.
+
+\section{Decorators, confirmed last}
+
+One question cannot be answered during the iteration at all: ``is this decorator unknown?''
+A decorator imported from outside the program evaluates to $\emptyset$, and the sound and
+useful reading is the identity, so that \code{handler} below still names the function:
+
+\begin{py}
+from somewhere_else import register   # not part of the program
+
+@register
+def handler(): pass
+
+handler()                             # call graph: <module> -> handler
+\end{py}
+
+But a decorator factory such as \code{@retry(3)} also evaluates to $\emptyset$ in the middle
+of the iteration, before \code{retry}'s return value has been found. Reading that $\emptyset$
+as the identity would bind \code{handler} to the undecorated function, a binding that could
+never be taken back. ``Still $\emptyset$'' is a negative fact, true only at the fixpoint.
+
+So the solver handles it in \emph{strata}, the way Datalog handles negation. It solves to a
+fixpoint first. Then it confirms every decorator site that is still unresolved
+(\code{State.unknown_decos}), and solves again with those sites as the identity. If that
+second fixpoint leaves new sites unresolved, the step repeats.
+
+\section{The worklist solver}\label{sec:worklist}
+
+The round solver visits every node in every round, even when only one return value grew. On
+project-3, 74\,300 visits are spent on 10\,074 nodes. The book's fix is the work-list
+algorithm\,\spa{5.3}: keep a map $\mathit{dep}(v)$ from each unknown to the unknowns that read
+it, and recompute only those. The trouble is that call-me-py cannot write $\mathit{dep}$ down
+in advance, since who reads what depends on which calls resolve.
+
+\begin{idea}
+Record the dependencies while running. During a visit, every read of a part of the
+\code{State} is noted as a \emph{key}, such as ``the return value of \code{square}'' or ``the
+contents of box \code{list@13}'' (\code{State.read}). When a join grows a key
+(\code{State.grew}), every node that read it is queued again. A node whose inputs did not grow
+would compute the same thing, so it is skipped.
+\end{idea}
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/deps}
+  \caption{The dependency keys of the puzzle. Each node joins into some keys and reads
+  others; this bipartite graph is the book's $\mathit{dep}$ map, discovered while solving. If
+  \code{square}'s return value grew, only \texttt{use[f=\{square\}]} would be queued, and
+  through its own return value \code{<module>} after it.}
+  \label{fig:deps}
+\end{figure}
+
+\begin{formally}
+Let $\mathit{reads}(n)$ be the keys $n$ read during its latest visit, and $\mathit{readers}(k)
+= \{n \mid k \in \mathit{reads}(n)\}$. The worklist algorithm is
+\begin{align*}
+  & W \gets \mathit{roots};\quad \textbf{while } W \neq \emptyset:\ n \gets
+    \text{pop}(W);\ \text{visit } n;\\
+  & \qquad W \gets W \cup \bigcup\{\mathit{readers}(k) \mid k \text{ grew during the visit}\}
+    \cup \{\text{new nodes not yet visited}\}.
+\end{align*}
+There are 17 kinds of key, from \code{("ret", node)} and \code{("env_var", node, name)} to
+\code{("heap", box)} and \code{("hierarchy", class)}. They are fine-grained on purpose: a
+node that read one variable of a scope is not woken when another variable grows.
+\end{formally}
+
+\begin{why}
+The worklist solver is only as sound as its read records. A read that is not recorded means a
+node that is never told its input grew, so the result would silently miss edges. Hence the
+project rule that any interpreter code reading a \code{State} table directly calls
+\code{State.read} first, and \file{tests/test_worklist.py} fails when a read is missed.
+\end{why}
+
+\paragraph{Order} The queue is a priority queue. A node's priority is its \emph{postorder
+rank}, the order in which its first visit finished (the small numbers in \cref{fig:deps}).
+Since visits nest into callees, a callee finishes before its caller, so lower ranks are
+callees. Information mostly flows upwards, from a callee's return value to its caller, so
+visiting callees first moves a change up a whole call chain in one pass. This is the
+interprocedural version of iterating a forward analysis in reverse postorder. A node queued
+again while the solver is already past its rank, as happens through recursion, waits for the
+\emph{next wave}, so cycles are batched instead of chased one step at a time. One refinement
+comes from Bourdoncle's weak topological orderings~\cite{bourdoncle}: when a strongly
+connected component of the dataflow graph sits entirely below the next node in the current
+wave, its next wave runs first, so an inner loop stabilises before the outer code reads it.
+The end of the book's section~5.3 suggests exactly these refinements: a priority queue,
+separate turns for strongly connected components, and dependencies that depend on the current
+values.
+
+\paragraph{The result} On project-2 the worklist makes 1\,881 visits instead of 9\,756; on
+project-3, 10\,738 instead of 74\,300, and 94\% of those are first visits made nested, which
+no solver can avoid. The analysis time on project-3 drops from 3.8\,s to 2.2\,s. Both solvers find the
+same 25\,054 function-level edges. The contexts can differ slightly (10\,112 against
+10\,074 on project-3), because when a function runs out of context budget, the visit order
+decides which contexts come before the widened node takes the rest. That is the same order
+dependence as in \cref{sec:nest}; \cref{ch:evaluation} comes back to it.
+
+\section{Caches: making a revisit cheap}\label{sec:caches}
+
+Even the worklist revisits nodes, and a revisit mostly repeats the previous visit. Six caches
+skip the repetition. None of them changes a result: each one is either invalidated by the
+\code{State} growth that could change what it holds, or is only a faster representation.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright}p{2.3cm} L L@{}}
+\toprule
+cache & skips & invalidated by \\
+\midrule
+staged tables & copying a \code{frozenset} at every join: a large slot becomes a mutable set,
+  frozen again when read & nothing (a representation) \\
+box graph & searching the heap on every \code{deref} (\cref{ch:heap}) & nothing: it grows with
+  the heap \\
+\code{deref} memo & recomputing \code{deref} of the same value & growth of a box or class
+  hierarchy it read \\
+node readers & revisiting a node whose inputs did not grow (the worklist above) &
+  \code{State.grew} of a key it read \\
+statement plans & re-running a statement of a long flow-sensitive body that read nothing
+  that grew; its writes are replayed & growth of a key it read, or a change to a local it read
+  \\
+dispatch cache & re-applying every callee at an unchanged call site: only new callees, or
+  those whose return value grew, are applied & growth of defaults, or of the constructors or
+  hierarchy of a class it dispatched to \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The statement plans make the worklist idea work one level down: inside a node, the statements
+are the unknowns, and the same reader tables (\file{readers.py}) record which statement read
+which key. That is the idea of a \emph{sparse} analysis: propagate changes only to the places
+that use them.
+
+\begin{incode}
+The solvers and their caches, all under \file{analysis/}:\par
+\begin{tabularx}{\linewidth}{@{}>{\raggedright}p{4.1cm} L@{}}
+\file{solver.py} & \code{visit} (one visit, with nesting), \code{step} (one round),
+  \code{confirm_decorators}, \code{CallGraphPass}, \code{solve} \\
+\file{worklist.py} & \code{solve_worklist}: waves, postorder, SCC promotion \\
+\file{deps.py}, \file{readers.py} & dependency keys and their reader tables \\
+\file{pipeline.py} & \code{run_passes}, the multi-pass driver \\
+\file{staging.py}, \file{boxgraph.py}, \file{state/memo.py}, \file{sparse.py},
+  \file{dispatch.py} & the caches \\
+\file{state/base.py} & \code{State.read}, \code{State.grew} \\
+\end{tabularx}
+The Rust port has the same modules (\file{callme-rs/src/analysis/}); its reader tables are
+dense vectors indexed by handles (\cref{ch:rust}).
+\end{incode}

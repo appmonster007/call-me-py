@@ -1,5 +1,5 @@
 {
-  "ignore": ["examples", "info/examples"],
+  "ignore": ["examples", "info/web-app/examples"],
   "reportMissingTypeStubs": "none",
   "reportUnknownMemberType": "none",
   "reportUnusedCallResult": "none",

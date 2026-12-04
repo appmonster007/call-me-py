@@ -1,0 +1,143 @@
+\chapter{What comes out}\label{ch:outputs}
+
+\begin{puzzle}
+On the running example (\file{examples/apply.py}), the analysis finds two context edges into
+the callbacks, \texttt{apply[f=\{square\}]} $\to$ \code{square} and
+\texttt{apply[f=\{double\}]} $\to$ \code{double}. The function-level graph shows
+\code{apply} $\to$ \code{square} and \code{apply} $\to$ \code{double}. Which question can the
+first graph answer that the second cannot?
+\end{puzzle}
+
+``If line~16 runs, can \code{double} run?'' The context graph says no: line~16 calls
+\texttt{apply[f=\{square\}]}, whose only callee is \code{square}. The function graph says
+maybe, because it no longer knows which \code{apply} was meant. This chapter covers the forms
+the result takes, and what each one keeps.
+
+\section{Two graphs, one projection}
+
+The solver's result is the context-sensitive call graph: its nodes are the analysed
+(function, context) pairs, and its edges are the context edges \code{Edge(caller, site,
+callee)}. Everything else is derived from it.
+
+\begin{formally}
+Let $\pi(f, c) = f$ forget the context. The function-level graph is the image of the context
+graph under $\pi$:
+\[
+  E_{\mathit{fun}} \;=\; \{\, (\pi(n), \pi(m)) \mid (n, s, m) \in E_{\mathit{ctx}} \,\},
+\]
+and a function is \emph{reachable} if at least one of its nodes was analysed. The projection
+forgets which context made a call, so it can lose information (the puzzle), but every edge
+it shows comes from a real context edge.
+\end{formally}
+
+The labels make contexts readable. A node is printed as \code{f} when no parameter holds a
+token, as \texttt{f[p=\{a,b\}, q=\{c\}]} with each parameter's sorted token labels, or as
+\code{f[*]} when widened; nodes that would print alike (they differ only in their closure
+parent) get \code{\#1}, \code{\#2}, \dots{} appended. Tokens print as the function id, the
+stub name (\code{map}), \code{<class C>}, \code{C()@12:4} for an instance with its allocation
+site, \code{<list@3:8>} for a box, and so on.
+
+\paragraph{JSON} The default output lists, for one program:
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}>{\ttfamily}l L@{}}
+\toprule
+\normalfont key & one entry per \\
+\midrule
+modules & loaded module: its dotted name and file \\
+functions & function of a loaded module, reachable or not, with its lexical parent \\
+sites & syntactic call site of a reachable function, with the functions it may call
+  (\code{targets}); then each implicit site that got an edge \\
+edges & distinct (caller, callee) pair of functions: $E_{\mathit{fun}}$ \\
+contexts & analysed node, with its label and the tokens of each parameter \\
+context\_edges & context edge, with its site: $E_{\mathit{ctx}}$ \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+On the running example, the site \code{f(v)} on line~13 lists \code{targets: ["double",
+"square"]}: the per-site view is a projection too. A site with no targets is a call the
+analysis could not resolve, such as \code{print(...)} or a call into an unknown library, and
+listing those sites is the quickest way to find the analysis's blind spots.
+
+\paragraph{DOT} \code{--format dot} draws the function graph for Graphviz, with the call
+lines on each edge and unreachable functions dashed and grey; \code{--contexts} draws the
+context graph instead, and the flag \code{--returns} adds a dotted return edge for each call.
+
+\section{The ICFG, one copy per context}
+
+The book builds an interprocedural CFG by connecting each function's CFG at its call
+sites\,\spa{8.1}. call-me-py builds the same thing over \emph{nodes} instead of functions: each
+(function, context) pair gets its own copy of the function's CFG, and each context edge adds a
+call edge and a return edge between the copies.
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/icfg}
+  \caption{The context-expanded ICFG of the running example (\code{--format icfg}), with the
+  statement points of \code{<module>} left out. Because \code{apply} has one copy per
+  context, a path that enters \code{apply} from line~16 can only reach \code{square}, and can
+  only return to line~16.}
+  \label{fig:icfg}
+\end{figure}
+
+\begin{formally}
+A program point is a pair $(n, i)$ of a node and a point of its function's CFG
+(\cref{sec:cfg}). For each context edge $(n, s, m)$:
+\begin{align*}
+  \text{call:}\quad & (n, \mathit{call}_s) \to (m, \mathit{entry}), \\
+  \text{return:}\quad & (m, \mathit{exit}) \to (n, \mathit{after}_s),
+\end{align*}
+while the CFG's own edge $\mathit{call}_s \to \mathit{after}_s$, the call-to-return edge,
+carries the caller's state around the call. Every syntactic call is a call point in the CFG
+and a \code{Site} with the same position (a project invariant, checked when the ICFG is
+built), so each edge finds its two points.
+\end{formally}
+
+The copies are the book's \emph{function cloning}\,\spa{8.2}, done after the analysis instead of
+before it: one clone per context. In a single-copy ICFG, the path that enters \code{apply} from
+line~16, takes the call to \code{double} and returns to line~17 is a valid path through the
+graph but impossible in a run: an \emph{interprocedurally invalid path}. With one copy per
+context, the paths that mix \texttt{apply[f=\{square\}]} with \texttt{apply[f=\{double\}]}
+are simply not there. A client analysis run over this ICFG, such as an interprocedural
+dataflow analysis in the style of chapter~8 of the book, inherits that precision for free.
+
+\begin{why}
+Does that remove \emph{every} invalid path? No. A node called from two sites has a return
+edge to each of them: \code{g()} called on lines~3 and~4 with the same context gives one copy
+of \code{g} whose exit returns to both lines, so ``enter from line~3, return to line~4''
+remains. Contexts only separate the calls whose arguments differ in tokens. A client that
+needs every call matched with its return still has to do that itself, for example with the
+functional approach\,\spa{8.4} or with IFDS\,\spa{9}.
+\end{why}
+
+Calls at implicit sites, such as an operator calling \code{__add__} or a \code{for} loop
+calling \code{__iter__}, have no call point in the CFG. Their context edges are kept in
+\code{ICFG.implicit}, but get no call or return edges.
+
+\section{A saved state}
+
+\code{--save-state} writes the whole \code{State}, not just the graph, as JSON. Because the
+state only grows and solving a fixpoint changes nothing (\cref{sec:grows}), a saved state is a
+checkpoint: \code{--load-state} resumes it, for example to add the unreachable functions in a
+second pass. The document starts with a header (format \code{callme-state}, version~8, the
+program's fingerprint, the context budget, the flow mode), and loading refuses a state saved
+for another program or another version of the source. All nodes and tokens are stored once,
+in one table where children come before parents, and the rest of the document refers to rows
+by index. The same hash-consing appears in the Rust port, which uses it for the whole
+analysis (\cref{ch:rust}).
+
+\begin{incode}
+The output layer, under \file{output/}:\par
+\begin{tabularx}{\linewidth}{@{}>{\raggedright}p{3.2cm} L@{}}
+\file{callgraph.py} & \code{CallGraph}, \code{build_callgraph}, \code{node_label}, the
+  projections (\code{function_edges}, \code{reachable}) \\
+\file{icfg.py} & \code{build_icfg}: the context-expanded ICFG, and the check that call
+  points and sites agree \\
+\file{export.py} & \code{to_dict} (JSON), \code{to_dot}, \code{to_icfg_dot} \\
+\file{persist.py} & \code{save_state}, \code{load_state}, and the \code{Facts} of several
+  passes \\
+\end{tabularx}
+In Rust, \file{callme-rs/src/output/} has the same files; its JSON and DOT writers stream the
+text in chunks, several threads at once for large graphs (\cref{ch:rust}).
+\end{incode}

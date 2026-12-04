@@ -138,7 +138,7 @@ impl<'a> Body<'a> {
 /// nonlocals  names declared `nonlocal`, which are written in an enclosing function
 /// must_writes  subset of `globals | nonlocals` assigned on every normal return path
 /// def_names  locals that an undecorated plain `def` of this scope binds, with their marker
-///            keys: the names a call can strongly kill through (docs/analysis.md §6)
+///            keys: the names a call can strongly kill through (info/docs/analysis.md §6)
 /// comps      comprehensions run by this function, by position, with their variables
 /// comp_keys  for a lambda inside a comprehension: the comprehension variables of its parent
 ///            that its body reads, and their keys

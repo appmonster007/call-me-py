@@ -1,0 +1,47 @@
+% Chapter 5: environments along the body of run() in examples/flow.py, flow-sensitive.
+\begin{tikzpicture}[x=1cm, y=1cm,
+    ln/.style={anchor=west, font=\ttfamily\small, inner sep=1pt, text height=1.6ex, text depth=0.45ex},
+    num/.style={anchor=east, font=\ttfamily\tiny, text=muted},
+    env/.style={ctx, font=\ttfamily\scriptsize, anchor=west, minimum height=1.2em},
+    joined/.style={env, fill=why!15, draw=why},
+    calls/.style={anchor=west, font=\sffamily\scriptsize, text=idea}]
+  \def\dy{0.62}
+  \foreach \t [count=\i from 6] in {
+      {def run(flag):},
+      {\ \ \ \ f = square},
+      {\ \ \ \ if flag:},
+      {\ \ \ \ \ \ \ \ f = double},
+      {\ \ \ \ else:},
+      {\ \ \ \ \ \ \ \ log()},
+      {\ \ \ \ f(1)},
+      {\ \ \ \ f = triple},
+      {\ \ \ \ f(2)},
+      {\ \ \ \ return lambda: f(3)}} {
+    \node[ln] (l\i) at (0, -\dy*\i) {\t};
+    \node[num] at (-0.05, -\dy*\i) {\i};
+  }
+  \begin{scope}[on background layer]
+    \node[fill=codebg, draw=rule, inner sep=4pt, fit=(l6)(l15)(l15.east)] {};
+  \end{scope}
+  % environments after each statement
+  \node[env] (e7)  at (5.6, -\dy*7)  {f: \{square\}};
+  \node[env] (e9)  at (5.6, -\dy*9)  {f: \{double\}};
+  \node[env] (e11) at (8.4, -\dy*11) {f: \{square\}};
+  \node[joined] (e12) at (5.6, -\dy*12) {f: \{square, double\}};
+  \node[env] (e13) at (5.6, -\dy*13) {f: \{triple\}};
+  \foreach \i in {7, 9, 11, 12, 13} \draw[dep] (l\i.east) ++(0.1, 0) -- (e\i.west);
+  % the two paths of the if: copies, then a join
+  \draw[call, draw=muted] (e7.south -| e9.north) -- node[note, right] {copy} (e9.north);
+  \draw[call, draw=muted] (e7.east) -| node[note, above, pos=0.3] {copy} (e11.north);
+  \draw[call, draw=why] (e9.south) -- (e9.south |- e12.north);
+  \draw[call, draw=why] (e11.south) |- node[note, text=why, below, pos=0.75] {join $\sqcup$} (e12.east);
+  % calls found
+  \node[calls] at (11.3, -\dy*11) {calls log};
+  \node[calls] at (11.3, -\dy*12) {calls square, double};
+  \node[calls] at (11.3, -\dy*14) {calls triple};
+  % summary
+  \node[env, fill=formalbg, draw=formal, anchor=north west, align=left, font=\ttfamily\scriptsize] (sum) at (5.6, -\dy*15 - 0.15)
+      {summary of run: f: \{square, double, triple\}};
+  \draw[dep] (l15.east) ++(0.1, 0) -- (sum.west |- l15);
+  \node[note, anchor=north west, align=left] at (sum.south west) {what other scopes, such as the lambda, read};
+\end{tikzpicture}

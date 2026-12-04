@@ -1,0 +1,204 @@
+\chapter{Contexts}\label{ch:contexts}
+
+\begin{puzzle}
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=4]
+def apply(f, v):
+    return f(v)
+
+def run(f, v):
+    return apply(f, v)
+
+run(square, 1)
+run(double, 2)
+\end{py}
+The analysis of \code{apply} must say what \code{f(v)} calls. But \code{apply} is called with two
+different \code{f}s. Analysing it once, with both, gives a spurious edge (\cref{fig:pick}).
+Analysing it once per call site does not help either: both calls of \code{apply} come from the
+same line 8. What should ``one analysis per call'' mean?
+\end{puzzle}
+
+\section{Why one analysis per function is not enough}
+
+A \emph{context-insensitive} analysis computes one abstract state per function, the join of
+everything any call passes in. For \code{apply} that means $f \mapsto \{\tok{square},
+\tok{double}\}$, so both edges \code{apply -> square} and \code{apply -> double} appear, and
+the return value of \code{apply} flows back to \emph{both} calls, as if the program could enter
+\code{apply} from line 10 and return to line 11. These are the \emph{interprocedurally invalid
+paths} of \spa{8.2}. The cure is to analyse a function several times, once per \emph{context},
+and keep the results apart.
+
+\section{Two classical choices of context}
+
+\begin{description}
+\item[Call strings\,\spa{8.3}.] A context is the list of the last $k$ call sites on the stack.
+  \code{run} gets two contexts, \code{[L10]} and \code{[L11]}, but \code{apply} is called from
+  line 8 in both, so with $k = 1$ it still has one context and still mixes \code{square} and
+  \code{double} (\cref{fig:callstrings}a). Every extra wrapper needs a larger $k$, and the
+  number of contexts grows exponentially with $k$. This is the family of Shivers'
+  $k$-CFA~\cite{shivers}.
+\item[The functional approach\,\spa{8.4}.] A context is the abstract \emph{entry state}: the
+  callee is analysed once per distinct state it is entered with. Here \code{run} is entered with
+  $f \mapsto \{\tok{square}\}$ and with $f \mapsto \{\tok{double}\}$, it passes its \code{f} on,
+  so \code{apply} is entered with the same two states, and the two analyses never mix,
+  however many wrappers there are (\cref{fig:callstrings}b).
+\end{description}
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/callstrings}
+  \caption{\file{examples/wrapper.py}. (a) With one call site of context, both calls of
+  \code{apply} share a context and the dashed edge is spurious. (b) With entry states as
+  contexts, the value of \code{f} itself tells the calls apart. Panel (b) is the output of
+  \code{python -m callme --contexts}.}
+  \label{fig:callstrings}
+\end{figure}
+
+The book notes that the functional approach is as precise as inlining every call, even
+recursive ones, so it avoids invalid paths entirely\,\spa{8.4}. Its risk is the number of
+contexts, which call-me-py bounds below. It is the natural choice here because the entry state
+that matters, the tokens the parameters hold, is small: data parameters carry no information
+at all. (call-me-py's version is not quite the book's: the callee reads globals and the heap
+from the shared state rather than from its context, so those still mix across contexts.)
+
+\section{call-me-py's contexts}
+
+\begin{idea}
+A context is the part of the entry state that can matter for calls: the values of the
+parameters \emph{that hold tokens}. Parameters that hold only data are left out, so
+\code{apply(square, 1)} and \code{apply(square, 2)} share one context. For a closure, the
+context also says which run of the enclosing function created it.
+\end{idea}
+
+\begin{formally}
+A context and a node are
+\begin{align*}
+  \Ctx &= (\mathit{params} : \mathit{Param} \rightharpoonup \Vals \setminus \{\emptyset\},\;
+          \mathit{parent} : \Node_\bot,\; \mathit{merged} : \mathbb{B}),\\
+  \Node &= \Fun \times \Ctx .
+\end{align*}
+At a call site $s$ in node $n$, for each closure token $\tok{Closure}(g, p) \in
+E\sem{e}\sigma$ whose signature accepts the arguments, with the arguments bound to $g$'s
+parameters as $\beta$:
+\[
+  m = \mathit{resolve}\big(g,\; \beta|_{\ne\emptyset},\; p\big), \qquad
+  (n, s, m) \in \mathit{edges}, \qquad
+  \mathit{ret}[m] \subseteq E\sem{e(\dots)}\sigma .
+\]
+The callee node $m$ starts its visit from $\beta$, and the value of the call is $m$'s own
+return value, so return values never travel to another context's caller.
+\end{formally}
+
+In the code, \code{bind_args} computes $\beta$ (it returns \code{None} when the arguments do not
+fit the signature, \cref{ch:calls}), and \code{State.resolve} turns it into a node, registering
+the context if it is new. A new node is \emph{fresh}: nothing is known about it yet, and the
+solver analyses it before the caller continues (\cref{ch:fixpoint}).
+
+Note that a context records sets, not single tokens. \code{apply(g, 1)} with
+$g \mapsto \{\tok{square}, \tok{double}\}$ is \emph{one} context, $f \mapsto \{\tok{square},
+\tok{double}\}$; the analysis does not split it into one context per token, as Agesen's
+Cartesian product algorithm would~\cite{agesen}. Splitting would not find fewer edges at this
+call, and it would multiply contexts.
+
+\section{Closures remember where they were made}
+
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt, firstnumber=4]
+def make(f):
+    def inner(x):
+        return f(x)
+    return inner
+
+make(square)(1)
+make(double)(2)
+\end{py}
+
+\code{inner} has no parameter that tells the two calls apart: \code{x} is data. What differs is
+the \code{f} it reads from its enclosing scope. So a closure token records the node that ran its
+\code{def}, $\tok{Closure}(\code{inner}, \mathit{parent})$, and calling it creates a node whose
+context has that parent. When \code{inner} looks up \code{f}, the lookup walks up the
+\emph{parent chain} to the node that owns \code{f} and reads that node's summary
+(\cref{fig:closures}). This is the abstract version of a closure's environment pointer, and
+the counterpart of the environments of $k$-CFA.
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/closures}
+  \caption{\file{examples/closures.py}. Each run of \code{make} returns its own closure token,
+  whose parent is the \code{make} node that created it. The two calls of \code{inner} get two
+  nodes (labelled \texttt{make.inner\#1} and \texttt{make.inner\#2}, since their contexts differ only in the
+  parent), and each reads \code{f} from its own parent.}
+  \label{fig:closures}
+\end{figure}
+
+The parent chain is also where contexts could nest without end: a closure points to a node,
+whose context holds tokens, which may be closures pointing to nodes, and so on. A closure
+therefore has a depth, one more than the deepest token in its parent's parameters, and a
+closure deeper than \code{MAX_DEPTH} = 3 is created \emph{without} a parent. Its free
+variables are then read from the union over every context of the enclosing function: sound,
+and coarser.
+
+\section{Widening: too many contexts}\label{sec:widening}
+
+Entry states are finite in number, but there can be very many of them. Each function therefore
+gets at most \code{max_contexts} contexts (16 by default, \code{--max-contexts}). After that,
+every call with a new entry state goes to one extra node per function, written \code{f[*]},
+whose context is \code{Ctx(merged=True)} and whose entry state is the \emph{join} of the entry
+states of all the calls that reach it (stored in the $\mathit{entry}$ table).
+\Cref{fig:widen} shows the effect with a limit of 2.
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/widen}
+  \caption{\file{examples/widen.py} with \code{--max-contexts 2}. The first two entry states
+  get their own nodes. The third goes to \code{apply[*]}. The fourth call, on line 11, has the
+  entry state of the first and reuses its node.}
+  \label{fig:widen}
+\end{figure}
+
+\begin{formally}
+This is a widening in the sense of \spa{6.2}: when an ascending sequence might be long, jump to
+an upper bound that ends it. Here the ``sequence'' is the growing set of contexts of a function,
+and the jump replaces all further contexts by one node whose state is their join. Soundness is
+kept, because \code{f[*]}'s entry state includes every entry state sent to it; termination is
+guaranteed, because a function has at most \code{max_contexts}${}+1$ nodes.
+With \code{--max-contexts 0} every call goes to \code{f[*]}: the analysis is context-insensitive,
+the 0-CFA of \spa{10.1}.
+\end{formally}
+
+\begin{why}
+The limit makes the result depend on the order in which entry states appear: which 16 get
+their own node is first come, first served. Both solvers discover contexts in the same
+program order, so their results agree in practice, but they need not under tight limits
+(\cref{ch:evaluation} has the numbers).
+\end{why}
+
+\section{Every bound, in one place}\label{sec:bounds}
+
+\Cref{sec:finite} needed every token to have bounded nesting. \Cref{tab:bounds} lists the
+bounds that guarantee it. Each is a small widening: past the bound, detail is forgotten in a
+way that only adds behaviours.
+
+\begin{table}[ht]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}l c L@{}}
+\toprule
+Bound & Default & Past it \\
+\midrule
+contexts per function (\code{max_contexts}) & 16 & further entry states join into \code{f[*]} \\
+closure parent depth (\code{MAX_DEPTH}) & 3 & the closure has no parent; free variables come from every context of the enclosing function \\
+arguments bound in a \code{partial} (\code{MAX_PARTIAL_ARGS}) & 4 & the partial is widened to \code{<partial*>}, which passes its arguments through \code{*args} and \code{**kwargs} \\
+nesting inside wrappers (\code{MAX_PARTIAL_DEPTH}) & 3 & deep tokens inside partials, properties, class and static methods are moved into a heap box and read back through it \\
+MROs kept per class (\code{MAX_ORDERS}) & 16 & one merged order, in which no class hides another (\cref{ch:calls}) \\
+\bottomrule
+\end{tabularx}
+\caption{The bounds that keep every abstract value finite.}\label{tab:bounds}
+\end{table}
+
+\begin{incode}
+\begin{tabular}{@{}ll@{}}
+\code{Ctx}, \code{Node}, \code{Closure} & \file{model/values.py} \\
+\code{resolve}, the widened node, \code{mk_closure} & \file{analysis/state/__init__.py} \\
+\code{bind_args}, \code{_enter} & \file{analysis/interp/calls.py} \\
+the parent chain in name lookup & \file{analysis/interp/names.py} \\
+\code{DEFAULT_MAX_CONTEXTS} & \file{analysis/solver.py} \\
+\end{tabular}
+\end{incode}

@@ -1,0 +1,42 @@
+% Chapter 9: examples/modules: imports run module bodies (dashed), calls cross modules (solid).
+\begin{tikzpicture}[x=1cm, y=1cm, every node/.append style={font=\ttfamily\small},
+    imp/.style={->, draw=muted, dashed},
+    mlabel/.style={font=\sffamily\bfseries\scriptsize, text=muted, anchor=south west, inner sep=1pt}]
+  % main
+  \node[fn] (mm) at (0, 0) {<module>};
+  \node[fn] (task) at (0, -2.6) {task};
+  % pkg
+  \node[fn] (pm) at (4.2, 1.6) {<module>};
+  % pkg.core
+  \node[fn] (cm) at (4.2, -0.3) {<module>};
+  \node[fn] (run) at (4.2, -2.6) {run};
+  % pkg.hooks
+  \node[fn] (hm) at (9.0, -0.3) {<module>};
+  \node[fn] (start) at (8.2, -1.6) {start};
+  \node[fn] (before) at (9.8, -2.6) {before};
+  \begin{scope}[on background layer]
+    \node[grp, fit=(mm)(task)] (gmain) {};
+    \node[grp, fit=(pm)] (gpkg) {};
+    \node[grp, fit=(cm)(run)] (gcore) {};
+    \node[grp, fit=(hm)(start)(before)] (ghooks) {};
+  \end{scope}
+  \node[mlabel] at (gmain.north west) {main};
+  \node[mlabel] at (gpkg.north west) {pkg};
+  \node[mlabel] at (gcore.north west) {pkg.core};
+  \node[mlabel] at (ghooks.north west) {pkg.hooks};
+  % imports: run a body, no edge
+  \draw[imp] (mm) |- (pm);
+  \draw[imp] (pm) -- (cm);
+  \draw[imp] ([yshift=2pt]cm.east) -- ([yshift=2pt]hm.west);
+  \draw[imp] ([yshift=-2pt]hm.west) -- node[note, below] {circular} ([yshift=-2pt]cm.east);
+  \draw[imp] (mm.north) ++(0.3, 0) |- ([yshift=18pt]gpkg.north) -| (hm.north);
+  % calls
+  \draw[call] (mm) -- node[note, above, sloped] {L7, L8} (run);
+  \draw[call] (mm.east) ++(0, -0.12) to[out=-15, in=180] node[note, pos=0.85, above] {L9} (start.west);
+  \draw[call] (start) -- node[note, above, sloped] {L7} (run);
+  \draw[call] (run) -- node[note, below] {L5} (task);
+  \draw[call] (run.east) ++(0, -0.1) to[out=-10, in=200] node[note, above, pos=0.6] {L4} (before.west);
+  % legend
+  \draw[imp] (-0.6, -4.0) -- (0.2, -4.0) node[note, right] {import: runs the body, no call edge};
+  \draw[call] (6.0, -4.0) -- (6.8, -4.0) node[note, right] {call edge};
+\end{tikzpicture}

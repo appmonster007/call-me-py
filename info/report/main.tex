@@ -1,0 +1,34 @@
+% call-me-py, explained: a study guide to the analyzer and the theory behind it.
+% Build with ./build.sh (writes report.pdf next to this file).
+\documentclass[11pt, a4paper, oneside, openany]{book}
+\input{preamble}
+
+\begin{document}
+
+\frontmatter
+\input{chapters/00-front}
+\tableofcontents
+
+\mainmatter
+\input{chapters/01-question}
+\input{chapters/02-architecture}
+\input{chapters/03-frontend}
+\input{chapters/04-domain}
+\input{chapters/05-intraprocedural}
+\input{chapters/06-contexts}
+\input{chapters/07-calls}
+\input{chapters/08-heap}
+\input{chapters/09-modules}
+\input{chapters/10-fixpoint}
+\input{chapters/11-outputs}
+\input{chapters/12-rust}
+\input{chapters/13-evaluation}
+
+\appendix
+\input{chapters/A-notation}
+\input{chapters/B-spa-map}
+
+\backmatter
+\input{chapters/bibliography}
+
+\end{document}

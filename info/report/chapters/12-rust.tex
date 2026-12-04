@@ -1,0 +1,169 @@
+\chapter{The Rust port}\label{ch:rust}
+
+\begin{puzzle}
+After every visit, the solver asks whether the node's environment grew: is the new
+environment equal to the old one? In Python, an environment maps each variable to a
+\code{frozenset} of tokens, and a token such as \code{Closure(f, parent)} contains a node, which
+contains a context, which contains more frozensets. How much work is one ``equal?'', and how
+many times does the solver ask it?
+\end{puzzle}
+
+Python answers it by walking and hashing nested structures, and the solver asks at every
+join, millions of times on a large program. \file{callme-rs} answers it with one integer
+comparison. That change, together with a compiled language, is most of why the port is 16 to
+44 times faster on the examples. This chapter is about what the port keeps identical, and the
+few places where it is built differently.
+
+\section{Same modules, same results}
+
+The port is a module-for-module translation: \file{callme-rs/src/analysis/interp/apply.rs}
+holds what \file{callme/analysis/interp/apply.py} holds, with the same function names, so the
+two can be read side by side. The packages keep their order (\code{syntax}, then \code{model},
+\code{frontend}, \code{stubs}, \code{analysis}, \code{output}). Three translations are
+structural rather than literal:
+
+\begin{itemize}
+\item \textbf{The interpreter.} Python's \code{Interp} is a chain of layer classes
+  (\cref{ch:architecture}). In Rust it is one struct with one \code{impl} block per layer, in
+  files of the same names.
+\item \textbf{Stubs.} A stub is a plain function \code{fn(\&mut dyn Host, \&Args, Site) -> Vals}.
+  \code{Host} is a trait that the interpreter implements, so \code{stubs} never depends on
+  \code{analysis}, as in Python.
+\item \textbf{Parsing.} Python uses its own \code{ast} module. Rust uses Ruff's parser, and
+  \file{syntax/lower.rs} rebuilds CPython's tree from it. That is harder than it sounds: ids
+  contain line and column numbers, and call sites contain source text (\cref{ch:frontend}), so
+  every position must match CPython's exactly, down to where a decorated \code{def} starts.
+  \file{tools/ast_parity.py} compares positions, traversal order and \code{ast.unparse} text
+  against CPython on any set of files.
+\end{itemize}
+
+\section{Hash-consing: values as handles}
+
+\begin{idea}
+Store every distinct value once, in a table, and refer to it by its row number. Two values
+are then equal exactly when their row numbers are, because the table never holds the same
+value twice. The analysis only ever builds new values, never changes old ones, so a row
+number stays valid for the whole run.
+\end{idea}
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/interning}
+  \caption{The \code{Values} table of one analysis. Tokens, values (sorted lists of token
+  handles), contexts and nodes are interned, and everything else, such as environments, holds
+  \code{u32} handles.}
+  \label{fig:interning}
+\end{figure}
+
+\begin{formally}
+An interning table for a set $T$ is an injective map $\iota : T \to \mathbb{N}$ built on demand:
+$\iota(x)$ is the row of $x$, created if absent. Injectivity gives
+$x = y \iff \iota(x) = \iota(y)$, so equality, hashing and copying cost $O(1)$ whatever the size
+of $x$. A value $V \in \Vals$ is stored as the sorted list of its tokens' handles, which is a
+canonical form: equal sets give equal lists. Union then takes fast paths before doing any work:
+\[
+  \iota(A) \join \iota(B) =
+  \begin{cases}
+    \iota(A) & \text{if } \iota(A) = \iota(B),\ B = \emptyset, \text{ or } B \subseteq A,\\
+    \iota(B) & \text{if } A = \emptyset \text{ or } A \subseteq B,\\
+    \iota(\mathit{merge}(A, B)) & \text{otherwise.}
+  \end{cases}
+\]
+Near the fixpoint, almost every join is in the first two cases: the value is already there.
+\end{formally}
+
+The same idea runs through the port. Per-node, per-function and per-class tables are dense
+vectors indexed by handle instead of hash maps. Identifiers are interned too
+(\file{syntax/name.rs}), process-wide, so comparing two names compares two pointers. The
+loader parses files on several threads, so that table is split into 64 shards behind their own
+locks, and each thread caches the names it has seen.
+
+\begin{why}
+Why not intern in Python too? Python already shares small strings, and \code{frozenset}
+caches its hash, so the gain is smaller there, while every value would pay for an indirection
+through the table. The saved state uses the idea anyway: all nodes and tokens are stored once,
+in one table, and referred to by row (\cref{ch:outputs}).
+\end{why}
+
+\section{Deterministic by construction}
+
+Python iterates a \code{frozenset} in an order that depends on the hash seed
+(\code{PYTHONHASHSEED}). Where the analysis's result depends on visit order, the context
+budget of \cref{sec:widening}, Python's intermediate contexts can change from run to run, so
+the measurements in this report fix the seed. Rust's environments are insertion-ordered maps
+and its token lists are sorted by handle, so a Rust run gives the same bytes every time. The
+two implementations can still differ from \emph{each other} on programs that exhaust the
+context budget, for the same reason the two solvers can (\cref{sec:worklist}). On the
+examples and the packages checked by the parity tool, the function-level graph is the same.
+
+\section{Threads, but not in the analysis}
+
+The analysis runs on one thread. A visit reads what earlier visits joined, and where the
+context budget runs out, the visit order decides which contexts exist. Visiting nodes in
+parallel would make results depend on thread timing, which is exactly what the port avoids.
+The work before and after the fixpoint has no such dependency, and it is split into
+independent jobs:
+
+\begin{itemize}
+\item the loader reads, parses and scans the files of one import wave at once;
+\item the frontend builds one CFG per function, and the source fingerprint beside them;
+\item the output layer formats node labels, collects call sites, sorts edges, and writes JSON
+  and DOT text in chunks.
+\end{itemize}
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/parjoin}
+  \caption{\code{par::map}. Threads claim chunks of jobs from a shared counter, so a few
+  slow jobs do not leave other threads idle, and each result goes back to its index. The
+  joined output is the one a single thread would produce.}
+  \label{fig:parjoin}
+\end{figure}
+
+Every helper in \file{par.rs} returns its results in input order, so ids, which count up as
+modules are added, and output bytes are those of a one-thread run. Small inputs skip the
+threads, since spawning one costs a few microseconds.
+
+\section{How we know the port is faithful}
+
+Faithfulness is tested, not assumed. \file{tools/parity.py} runs both command-line tools on
+every example entry in six modes (JSON with the ICFG, DOT, ICFG DOT, module ids,
+flow-insensitive with unreachable code, and saved states, each also loaded by the other
+implementation) and compares the outputs after sorting the lists whose Python order depends on
+the hash seed. On the current tree it reports 318 of 318 runs identical. With the snippets
+harvested from the Python unit tests and the worklist-against-rounds modes, the README records
+1\,440 of 1\,440. The Rust test suite runs the same example cases as \code{pytest} and passes
+and fails exactly the same ones.
+
+\section{Speed}
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/perf}
+  \caption{Wall time of one run (Python 3.14), process start included, best of 3 to 10 runs, on a
+  logarithmic axis, so equal gaps mean equal factors. Each label is how many times faster the
+  Rust worklist solver is than the Python worklist solver. \texttt{callme.analysis} is the
+  analyzer's own \file{analysis} package.}
+  \label{fig:perf}
+\end{figure}
+
+\Cref{fig:perf} shows the result. Two patterns are worth noticing. The factor is largest on
+the smallest program, where Python's start-up time dominates. And the worklist pays off in
+both languages, by about the same ratio on project-3 (1.7$\times$ in Python, 1.6$\times$ in
+Rust): it saves visits, not overhead, so it helps whatever a visit costs. The README lists
+larger inputs, such as \code{requests} analysed flow-insensitively and with unreachable code,
+where Python takes
+3~min~38~s and Rust 1.4~s.
+
+\begin{incode}
+The parts of \file{callme-rs/src/} that have no Python counterpart:\par
+\begin{tabularx}{\linewidth}{@{}>{\raggedright}p{3.6cm} L@{}}
+\file{model/values.rs} & \code{Values}: interned tokens, values, contexts and nodes;
+  \code{union} with its fast paths \\
+\file{syntax/lower.rs} & Ruff's tree lowered to CPython's shape and positions \\
+\file{syntax/name.rs} & \code{Name}: sharded, process-wide string interning \\
+\file{par.rs} & \code{map}, \code{join}, \code{sort_by}: threads with ordered results \\
+\file{analysis/compare.rs} & \code{same_result}, and matching nodes across two states \\
+\file{tools/parity.py}, \file{tools/ast_parity.py} & the parity checks \\
+\end{tabularx}
+\end{incode}

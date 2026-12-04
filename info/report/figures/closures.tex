@@ -1,0 +1,19 @@
+% Chapter 6: the closure parent chain in examples/closures.py.
+\begin{tikzpicture}[x=1cm, y=1cm,
+    tokn/.style={draw=why, fill=whybg, rounded corners=2pt, inner sep=3pt, font=\ttfamily\scriptsize, text height=1.6ex, text depth=0.45ex},
+    envn/.style={draw=incode!60, fill=white, inner sep=2pt, font=\ttfamily\scriptsize, anchor=north}]
+  \node[fn] (mod) at (3.6, 0) {<module>};
+  \foreach \c/\x/\f/\line/\k in {1/0/square/9/1, 2/7.2/double/10/2} {
+    \node[ctx] (m\c) at (\x, -1.4) {make[f=\{\f\}]};
+    \node[envn] (e\c) at (m\c.south) {f: \{\f\}};
+    \node[tokn] (t\c) at (\x, -3.3) {Closure(inner, parent)};
+    \node[ctx] (i\c) at (\x, -4.8) {make.inner\#\k};
+    \node[fn] (l\c) at (\x, -6.0) {\f};
+    \draw[call] (mod) -- node[note, above, sloped] {L\line} (m\c);
+    \draw[dep] (e\c) -- node[note, right] {returns} (t\c);
+    \draw[call] (i\c) -- node[note, right] {L6} (l\c);
+    \draw[call] ([xshift=-1.5cm]i\c.west) -- node[note, above] {L\line} (i\c.west);
+    \draw[->, draw=why, thick] (t\c.west) to[out=180, in=180, looseness=1.6] node[note, text=why, left] {parent} (m\c.west);
+    \draw[->, draw=incode, densely dashed, thick] (i\c.east) to[out=0, in=0, looseness=2.3] node[note, text=incode, right, pos=0.3] {lookup f} (e\c.east);
+  }
+\end{tikzpicture}

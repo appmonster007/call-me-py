@@ -1,0 +1,85 @@
+\chapter{Notation and glossary}\label{ch:notation}
+
+\section*{Symbols}
+
+Each symbol of the report, the name it has in the code, and the book's term for it.
+
+{\small
+\begin{xltabular}{\linewidth}{@{}>{\raggedright\arraybackslash}p{2.6cm} L >{\raggedright\arraybackslash}p{3.3cm} >{\raggedright\arraybackslash}p{2.2cm}@{}}
+\toprule
+symbol & meaning & in the code & book \\
+\midrule
+\endfirsthead
+\toprule
+symbol & meaning & in the code & book \\
+\midrule
+\endhead
+$\Tok$ & a token: an abstract callable object (closure, class, instance, box, bound method,
+  builtin, module, \dots) & \file{model/values.py} & \S10.1, \S11.1 \\
+$\Vals = \mathcal{P}(\Tok)$ & an abstract value: the tokens an expression may denote &
+  \code{Vals}, a \code{frozenset} (Rust: a \code{u32} handle) & powerset lattice, \S4.2 \\
+$\emptyset$ & no callable is known: the bottom value, and the abstraction of all data &
+  \code{EMPTY} & $\bot$ \\
+$\gamma$ & concretization: the runtime objects a value stands for & (none) & \S12.2 \\
+$\sem{e}$ & the value of expression $e$ & \code{Interp.eval} & constraint variable, \S10.1 \\
+$\Env = \Var \to \Vals$ & an environment & \code{dict}; summaries in \code{State.envs} & map
+  lattice, \S4.3 \\
+$\Ctx$ & a context: parameter tokens, closure parent, widened flag & \code{Ctx(params,
+  parent, merged)} & context, \S8.2 \\
+$\Node = \Fun \times \Ctx$ & a function analysed in one context & \code{Node(func, ctx)} &
+  \S8.4 \\
+\texttt{f[p=\{a\}]}, \code{f[*]} & the label of a node; the widened node & \code{node_label},
+  \code{ctx.merged} & widening, \S6.2 \\
+$\Site$ & a call site: position, text, kind & \code{Site} & call node, \S8.1 \\
+$(n, s, m)$ & a context edge: caller node, site, callee node & \code{Edge} & -- \\
+$\Alloc$ & an allocation site & \code{Alloc} & \S11.1 \\
+$\BoxT$ & a collapsed container: all elements of the lists made at one site & \code{Box} &
+  abstract cell, \S11.2 \\
+$\mathit{deref}(V)$ & $V$ and everything reachable from it through boxes &
+  \code{State.deref} & points-to closure \\
+$\mathbb{S}$ & the state: every table of the analysis & \code{State} & product lattice, \S4.3 \\
+$F$, $\mathit{analyze}_n$ & one visit of every node; of node $n$ & \code{analyze},
+  \code{solver.visit} & constraint function, \S4.4 \\
+$\join$, $\lle$ & join (union, table by table) and inclusion & \code{State.join_*} & \S4.2 \\
+$\mathit{reads}(n)$, $\mathit{readers}(k)$ & the keys a visit read; the nodes that read a
+  key & \code{State.read}, \code{State.grew}, \code{Deps} & $\mathit{dep}$, \S5.3 \\
+$\pi$ & projection of a node to its function & \code{function_edges} & -- \\
+$k$ & the context budget per function & \code{max_contexts} (16) & -- \\
+\bottomrule
+\end{xltabular}}
+
+The other bounds that keep values finite (\code{MAX_DEPTH}, the partial and order limits) are
+in \cref{tab:bounds}; \code{MAX_NEST}, which caps nested first visits, is in \cref{sec:nest}.
+
+\section*{Glossary}
+
+\begin{description}[style=nextline, leftmargin=1.2em, font=\normalfont\sffamily\bfseries]
+\item[box] the token of a container. A literal or constructor call makes one per allocation
+  site; its contents are the union of everything ever stored in it (\cref{ch:heap}).
+\item[context, node] a node is a function together with a context; each node is analysed
+  separately. Two calls share a node when they pass the same tokens (\cref{ch:contexts}).
+\item[extern] what other scopes write into a scope: \code{global x} in a function, or
+  \code{m.x = f} from another module (\cref{ch:modules}).
+\item[fresh] a node that has never been analysed. A call that reaches one visits it at once,
+  nested (\cref{sec:nest}).
+\item[implicit site] a call nobody wrote: an operator calling \code{__add__}, a \code{for} loop
+  calling \code{__iter__}, an attribute read calling a descriptor's \code{__get__}
+  (\cref{ch:calls}). It has a \code{Site} but no call point in the CFG. Decorators, though not
+  written as calls, are syntactic sites (\cref{ch:frontend}).
+\item[kill] a call that must overwrite a variable on every path (a must-write), which lets the
+  caller drop the variable's old value (\cref{sec:kills}).
+\item[postorder rank] the order in which first visits finished; the worklist solver's
+  priority (\cref{sec:worklist}).
+\item[round] one visit of every known node, in the round solver (\cref{ch:fixpoint}).
+\item[soundiness] soundness relative to a modelled subset of the language
+  (\cref{sec:soundiness,sec:notmodelled}).
+\item[stub] a hand-written model of a builtin or standard library function, called back at
+  the call site of the higher-order function it models (\cref{sec:stubs}).
+\item[summary] every value a variable may take anywhere in a scope: what other scopes, and
+  importing modules, read (\cref{sec:summary}).
+\item[token] an abstract object that can be called, or can lead to something callable.
+\item[wave] one sweep of the worklist solver in postorder; a node queued behind the current
+  position waits for the next wave (\cref{sec:worklist}).
+\item[widening] past $k$ contexts, a function's further calls share one node,
+  \code{f[*]} (\cref{sec:widening}).
+\end{description}

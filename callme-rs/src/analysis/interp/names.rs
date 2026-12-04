@@ -79,7 +79,7 @@ impl Interp<'_> {
     /// no other binding of `name` and no callee write to it can have happened since, on any
     /// path that reaches here. Then the closures in `env[name]` are all the values the name can
     /// have at runtime, and a call through it may strongly kill what they must write
-    /// (`apply_exact`, docs/analysis.md §6). The marker key `"\0" + name` is set while it may
+    /// (`apply_exact`, info/docs/analysis.md §6). The marker key `"\0" + name` is set while it may
     /// hold anything else; being a key of the environment, it is copied and joined with it.
     pub fn holds_its_def(&mut self, name: Name) -> bool {
         if !(self.flow && self.class_stack.is_empty() && (self.comp_stack.is_empty() || self.comp_key(name).is_none()))

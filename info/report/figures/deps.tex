@@ -1,0 +1,32 @@
+% Chapter 10: the dependency keys of examples/nested.py: who joins into a key, and who read it.
+\begin{tikzpicture}[x=1cm, y=1cm,
+    key/.style={draw=formal, fill=formalbg, rounded corners=6pt, inner sep=2.5pt, font=\ttfamily\scriptsize, text height=1.5ex, text depth=0.4ex},
+    wr/.style={->, draw=why, thick},
+    rd/.style={->, draw=incode, thick, densely dashed},
+    po/.style={font=\sffamily\scriptsize, text=muted, anchor=south, inner sep=1pt}]
+  \node[fn] (sq) at (0, 0) {square};
+  \node[key] (ksq) at (2.2, 0) {ret square};
+  \node[fn] (use) at (4.9, 0) {use[f=\{square\}]};
+  \node[key] (kuse) at (7.8, 0) {ret use[f=...]};
+  \node[fn] (mod) at (10.4, 0) {<module>};
+  \node[key] (kmk) at (10.4, -1.3) {ret make};
+  \node[fn] (mk) at (10.4, -2.6) {make};
+  \node[key] (kenv) at (7.2, -2.6) {env <module>: square};
+  \draw[wr] (sq) -- (ksq);
+  \draw[rd] (ksq) -- (use);
+  \draw[wr] (use) -- (kuse);
+  \draw[rd] (kuse) -- (mod);
+  \draw[wr] (mk) -- (kmk);
+  \draw[rd] (kmk) -- (mod);
+  \draw[wr] (mod.south west) to[out=-110, in=90] (kenv.north);
+  \draw[rd] (kenv) -- (mk);
+  % postorder ranks (DFS finish order of the nested visits)
+  \node[po] at (mk.north east) {1};
+  \node[po] at (sq.north) {2};
+  \node[po] at (use.north) {3};
+  \node[po] at (mod.north) {4};
+  % legend
+  \draw[wr] (0, -3.5) -- (0.8, -3.5) node[note, right] {joins into the key (and calls \code{State.grew} if it grew)};
+  \draw[rd] (0, -4.0) -- (0.8, -4.0) node[note, right] {read the key (\code{State.read}): queued again when it grows};
+  \node[note, anchor=west] at (-0.1, -4.5) {small numbers: postorder rank, the order in which visits finished};
+\end{tikzpicture}

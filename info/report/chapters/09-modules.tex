@@ -1,0 +1,93 @@
+\chapter{Modules and imports}\label{ch:modules}
+
+\begin{puzzle}
+\begin{py}[numbers=left, numberstyle=\tiny\color{muted}, xleftmargin=14pt]
+import pkg
+from pkg import run as go
+from pkg.hooks import start
+
+def task(): pass
+
+go(task)
+pkg.core.run(task)
+start()
+\end{py}
+\code{go} and \code{pkg.core.run} are the same function, reached through a re-export and through a
+submodule attribute. And \code{pkg.core} and \code{pkg.hooks} import each other. In what order
+should the analysis process the modules?
+\end{puzzle}
+
+In no particular order: the fixpoint takes care of it. This short chapter explains why
+modules need almost no machinery of their own.
+
+\section{A module is a function that runs once}
+
+Each module body is analysed like a function with a single context, \code{Node(<module>,
+Ctx())}. Its globals are its locals, and its summary (\cref{sec:summary}) is the set of values
+each global may take. An \code{import} statement does three things:
+
+\begin{enumerate}
+\item it \emph{runs} the module, which registers the module's body node so it gets analysed.
+  It records no call edge: a traced run shows no call into a module body either;
+\item it binds a name: \code{import a.b} binds \code{a} to the token \code{Module("a")}, and
+  \code{import a.b as x} binds \code{x} to \code{Module("a.b")};
+\item for \code{from m import n}, it binds \code{n} to the attribute \code{n} of \code{m}.
+\end{enumerate}
+
+\begin{formally}
+Reading an attribute of a module, whether by \code{from m import n} or by \code{m.n}, gives
+\begin{align*}
+  \mathit{module\_attr}(m, n) \;=\; &\mathit{summary}_m(n) \;\cup\; \mathit{extern}[m](n)\\
+    &\cup\; \{\tok{Module}(m.n) \mid m.n \text{ is a module of the program}\}.
+\end{align*}
+$\mathit{extern}[m]$ collects what other code writes into $m$: \code{m.x = f} from another
+module, or \code{global x} in a function of $m$. The last term is Python's rule that importing
+a submodule sets it as an attribute of its package, which is what makes \code{pkg.core.run}
+work after \code{import pkg}.
+\end{formally}
+
+\section{Why the order does not matter}
+
+At run time, a circular import is delicate: a module that is still running is only partly
+initialised, and reading a name it has not yet defined fails. The analysis does not model that
+order at all. A module attribute is read from the module's \emph{summary}, every value the global
+takes anywhere in the body, and the summary only grows. If \code{pkg.hooks} is analysed before
+\code{pkg.core} has defined \code{run}, the read gives $\emptyset$ for now; when \code{pkg.core}'s
+body is analysed, the summary grows, and the fixpoint (\cref{ch:fixpoint}) re-analyses every node
+that read it. Circular imports cost nothing special.
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/modules}
+  \caption{\file{examples/modules}, with \code{--id-style module}. Imports run module bodies
+  without call edges, and \code{pkg.core} and \code{pkg.hooks} import each other. The call
+  edges cross module boundaries as if the program were one file.}
+  \label{fig:modules}
+\end{figure}
+
+\begin{why}
+Is reading summaries sound? A summary over-approximates every value the global can hold at any
+moment, so whatever an importer actually reads at run time is in it. It is imprecise in one
+direction only: a module that rebinds a global after it has been imported elsewhere makes both
+values visible everywhere. This is the flow-insensitivity of \cref{sec:summary}, applied
+between modules.
+\end{why}
+
+\section{Star imports and dynamic imports}
+
+\code{from m import *} binds the names \code{m} exports: its literal \code{__all__}, or every
+public module-level name. Which names those are is a syntactic question, answered once by the
+frontend's star-import fixpoint (\cref{ch:frontend}); the analysis then treats them as ordinary
+\code{from m import n}.
+
+Strings are data, so \code{importlib.import_module(name)} with a computed \code{name} could
+load any module. Its stub returns every module of the program and runs each one. That is
+sound and coarse: \code{mod.work()} then reaches every loaded module's \code{work}.
+
+\begin{incode}
+Import semantics are in \file{analysis/interp/modules.py} (\code{run_module},
+\code{module_attr}, \code{import_any}). Finding and loading files, module names and
+\code{__all__} are in the frontend (\file{frontend/loader.py}, \file{frontend/builder.py});
+the rule is that what an import \emph{binds} belongs to the analysis, and which file it
+\emph{names} belongs to the frontend.
+\end{incode}

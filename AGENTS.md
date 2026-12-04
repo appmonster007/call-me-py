@@ -2,7 +2,7 @@
 
 call-me-py builds context-sensitive call graphs for Python programs by abstract
 interpretation, following imports from the entry files into every project module. The package is `callme/`, it uses only the standard library, and it needs
-Python ≥ 3.12. Read [README.md](README.md) for an overview and `docs/` for details. The docs
+Python ≥ 3.12. Read [README.md](README.md) for an overview and `info/docs/` for details. The docs
 are written so that you rarely need to read the interpreter in full, and every function's
 docstring states its contract, so reading a definition's first lines is usually enough.
 
@@ -14,7 +14,7 @@ pytest --families all -k sound -x         # every family, soundness checks only
 python -m callme FILE -o out.json         # nothing is printed without -o
 python -m callme FILE --format dot --contexts --id-style short -o /dev/stdout
 python -m callme examples/project-1/main.py --id-style module -o out.json  # a multi-file program
-python info/build.py                      # after changing callme/: regenerate info/generated/data.js
+python info/web-app/build.py              # after changing callme/: regenerate its generated/data.js
 python -m visualize FILE                  # HTML page comparing the two solvers, visit by visit
 python -m visualize FILE --rust           # the same for the Rust port's solvers (builds callme-rs)
 ```
@@ -26,7 +26,7 @@ python -m visualize FILE --rust           # the same for the Rust port's solvers
 | `callme/model/` | every data type: `ids.py` (ids, `Site`), `values.py` (tokens, `Vals`, `Ctx`, `Node`), `graphs.py` (`Edge`, CFG types) |
 | `callme/frontend/` | loading files into a `Program`: `loader.py` (finding files, module names), `builder.py` (ids, star imports), `scopes.py`, `sites.py`, `cfg.py` (one CFG per function), `program.py` (the types) |
 | `callme/stubs/` | models of builtin and stdlib functions: `registry.py` (`@stub`, `Args`, `Host`), then one module per library (`builtins.py`, `functools.py`, `asyncio.py`, ...) |
-| `callme/analysis/` | `state/` (`State`, the global tables, one layer per module), `mro.py` (the MROs a class may have), `interp/` (`Interp`, the abstract interpreter, one layer per module), `pipeline.py` (multi-pass driver), `solver.py` (the call graph pass, `solve`), `worklist.py` (`solver="worklist"`: re-analyse only nodes whose inputs changed), `readers.py` and `deps.py` (its dependency keys, and who read each), and the caches that make revisits cheap: `sparse.py` (per statement), `dispatch.py` (per call site), `staging.py`, `boxgraph.py` (see "Caches" in docs/architecture.md) |
+| `callme/analysis/` | `state/` (`State`, the global tables, one layer per module), `mro.py` (the MROs a class may have), `interp/` (`Interp`, the abstract interpreter, one layer per module), `pipeline.py` (multi-pass driver), `solver.py` (the call graph pass, `solve`), `worklist.py` (`solver="worklist"`: re-analyse only nodes whose inputs changed), `readers.py` and `deps.py` (its dependency keys, and who read each), and the caches that make revisits cheap: `sparse.py` (per statement), `dispatch.py` (per call site), `staging.py`, `boxgraph.py` (see "Caches" in info/docs/architecture.md) |
 | `callme/output/` | `callgraph.py` (the `CallGraph` result), `icfg.py`, `export.py` (JSON / DOT), `persist.py` (saving and loading state) |
 | `callme/__init__.py`, `__main__.py` | public API, CLI |
 | `visualize/` | `python -m visualize`: traces both solvers (`rounds`, `worklist`) on a program and draws them on one HTML page (see `visualize/README.md`). It wraps `solver.visit`/`step`, `worklist.solve_worklist` and `State.grew`, expects nested visits to come from the `nest` function inside `solver.visit`, and reads `queued` from `solve_worklist`'s frame, so renaming these needs `visualize/trace.py` updated; `tests/test_visualize.py` catches it. `--rust` runs `callme-dump visits` instead, whose trace the Rust solvers record themselves (`callme-rs/src/analysis/trace.rs`, hooked into `solver.rs`, `worklist.rs` and `State::grew`) |
@@ -41,10 +41,10 @@ abstract methods.
 
 | Need | Read |
 |---|---|
-| where a feature lives, types, `State` fields | [docs/architecture.md](docs/architecture.md) ("Where to look" table) |
-| why a call resolves the way it does | [docs/analysis.md](docs/analysis.md) |
-| CLI flags, JSON / DOT / state layouts | [docs/output.md](docs/output.md) |
-| adding a stub, syntax, a pass or a test case | [docs/extending.md](docs/extending.md) |
+| where a feature lives, types, `State` fields | [info/docs/architecture.md](info/docs/architecture.md) ("Where to look" table) |
+| why a call resolves the way it does | [info/docs/analysis.md](info/docs/analysis.md) |
+| CLI flags, JSON / DOT / state layouts | [info/docs/output.md](info/docs/output.md) |
+| adding a stub, syntax, a pass or a test case | [info/docs/extending.md](info/docs/extending.md) |
 | test case docstring format | [examples/cases/README.md](examples/cases/README.md) |
 
 ## Rules
@@ -73,7 +73,7 @@ abstract methods.
 - Keep files small: a new concern gets its own module in the right package, and an `Interp`
   method goes into the layer that matches it. `stubs/__init__.py` imports the stub modules in
   registration order; `from m import *` depends on that order, so add new ones at the end.
-- `info/generated/data.js` is generated: rerun `python info/build.py` instead of editing it.
+- `info/web-app/generated/data.js` is generated: rerun `python info/web-app/build.py` instead of editing it.
   `tests/test_info.py` runs `--check`.
 - Style: `from __future__ import annotations`, full type hints (`pyrightconfig.json`), frozen
   dataclasses with cached hashes for values, and no runtime dependencies.

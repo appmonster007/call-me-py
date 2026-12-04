@@ -1,0 +1,89 @@
+\chapter{The book, chapter by chapter}\label{ch:spa-map}
+
+Where each part of \emph{Static Program Analysis}~\cite{spa} shows up in call-me-py, and where
+it deliberately does not. A dash in the last column means the section is not used.
+
+{\small
+\begin{xltabular}{\linewidth}{@{}>{\raggedright\arraybackslash}p{4.0cm} L >{\raggedright\arraybackslash}p{2.3cm}@{}}
+\toprule
+book & in call-me-py & report \\
+\midrule
+\endfirsthead
+\toprule
+book & in call-me-py & report \\
+\midrule
+\endhead
+\multicolumn{3}{@{}l}{\textbf{1--2\quad Introduction, TIP}} \\
+1.3 Undecidability & why the analysis over-approximates & \cref{ch:question} \\
+2.5 Control flow graphs & one CFG per function, with call and after-call points; used for the
+  ICFG, not by the interpreter & \cref{sec:cfg} \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{3\quad Type analysis}} \\
+3.1--3.5 Unification & not used: tokens play the role of types for callables, and unifying
+  would merge every callback passed to the same parameter & -- \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{4\quad Lattice theory}} \\
+4.2--4.3 Lattices & $\Vals$ a powerset, environments a map lattice, the state a product &
+  \cref{ch:domain} \\
+4.4 Fixed points & the whole analysis as one monotone-style system, solved by iteration &
+  \cref{ch:fixpoint} \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{5\quad Monotone frameworks}} \\
+5.3 Fixed-point algorithms & round-robin (the round solver); work-list with $\mathit{dep}$
+  discovered while solving, priorities and SCCs (the worklist solver) &
+  \cref{sec:worklist} \\
+5.8 May and must & the call graph is a may-analysis; kills use a must-analysis &
+  \cref{sec:kills} \\
+5.10 Transfer functions & one rule per statement form, on the AST & \cref{ch:intraprocedural} \\
+5.1--5.2, 5.4--5.7, 5.9 & not used: sign, constants, liveness and the like are about data,
+  which the analysis abstracts away & -- \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{6\quad Widening}} \\
+6.2 Widening & past $k$ contexts a function gets one node, \code{f[*]}; depth bounds on tokens
+  & \cref{sec:widening,sec:bounds} \\
+6.1 Intervals & not used & -- \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{7\quad Path sensitivity}} \\
+7.1 Control sensitivity & only \code{match} class patterns refine the subject &
+  \cref{ch:intraprocedural} \\
+7.2 Paths and relations & not used: conditions are data, so both branches always run & -- \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{8\quad Interprocedural analysis}} \\
+8.1 ICFG & built after the analysis, one CFG copy per context & \cref{ch:outputs} \\
+8.2 Context sensitivity & merging loses precision; contexts and cloning &
+  \cref{ch:contexts,ch:outputs} \\
+8.3 Call strings & discussed as the alternative; not used & \cref{ch:contexts} \\
+8.4 Functional approach & the basis of contexts: a projection of the entry state & \cref{ch:contexts}
+  \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{9\quad Distributive analysis}} \\
+9.1--9.6 IFDS, IDE & not used: they need the ICFG before they start, which is what this
+  analysis computes; a client could run them on its output & \cref{ch:outputs} \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{10\quad Control flow analysis}} \\
+10.1 Closure analysis & \tok{Closure} tokens and their parent chain & \cref{ch:domain,ch:contexts}
+  \\
+10.2 The cubic algorithm & constraints added as tokens reach calls; nodes discovered while
+  solving & \cref{ch:calls,ch:fixpoint} \\
+10.3 First-class functions & the conditional constraint at every call, \code{Interp.apply} &
+  \cref{ch:calls} \\
+10.4 Object-oriented languages & dispatch by receiver tokens, compared with CHA and RTA &
+  \cref{ch:calls} \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{11\quad Pointer analysis}} \\
+11.1 Allocation sites & \tok{Instance} and \tok{Box} tokens per site & \cref{ch:domain,ch:heap} \\
+11.2 Andersen & weak stores into boxes, inclusion constraints, cycle collapsing &
+  \cref{ch:heap} \\
+11.4 Interprocedural & one heap for all contexts (no heap cloning) & \cref{ch:heap} \\
+11.6 Flow-sensitive & strong updates of locals, weak updates of boxes &
+  \cref{ch:intraprocedural} \\
+11.3, 11.5, 11.7 & not used: Steensgaard would merge too much; null and escape analysis are
+  other questions & -- \\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{12\quad Abstract interpretation}} \\
+12.2 Abstraction & $\gamma$ from values to runtime objects & \cref{ch:domain} \\
+12.3 Soundness & the post-fixpoint argument; soundness relative to a modelled language &
+  \cref{ch:fixpoint,sec:soundiness} \\
+12.1, 12.4--12.6 & not used directly: no optimality or completeness is claimed & -- \\
+\bottomrule
+\end{xltabular}}

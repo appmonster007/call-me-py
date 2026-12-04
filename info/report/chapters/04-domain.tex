@@ -1,0 +1,166 @@
+\chapter{The abstract domain}\label{ch:domain}
+
+\begin{puzzle}
+\begin{py}
+g = square if flag else double
+n = len(items) + 1
+g(n)
+\end{py}
+What does the analysis need to know about \code{g}, about \code{n}, and about \code{flag} to find
+the callees of \code{g(n)}?
+\end{puzzle}
+
+About \code{g}: that it holds \code{square} or \code{double}. About \code{n} and \code{flag}:
+nothing at all. A number can never be called, and knowing whether \code{flag} is true would
+only help to drop one of the two callees, which a sound analysis may not do without being sure.
+This is the design decision at the root of call-me-py: \emph{track only callable things}. This
+chapter makes it precise. It defines the abstract values, says what each one stands for, and
+assembles them into the lattice the fixpoint runs on.
+
+\section{Tokens: one abstract object per kind of callable thing}
+
+An abstract value is a \emph{set of tokens}. A token is a finite description of a family of
+runtime objects that can be called or can lead to a call. \Cref{tab:tokens} lists all eleven.
+
+\begin{table}[ht]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}l L l@{}}
+\toprule
+Token & Stands for (its concretization) & Made by \\
+\midrule
+\code{Closure(f, n)} & the function objects created by running \code{def f} or
+  \code{lambda} while node \code{n} was running ($n = \bot$: in any context) & \code{def}, \code{lambda} \\
+\code{ClassObj(C)} & the class object of \code{class C} & \code{class} \\
+\code{Instance(C, a)} & the objects of class \code{C} created at allocation site \code{a} & calling \code{C} \\
+\code{Box(k, a)} & the containers of kind \code{k} (list, dict, set, \dots) created at site \code{a} & literals, \code{list()}, \dots \\
+\code{BoundMethod(t, r)} & method \code{t} with receiver \code{r} bound as first argument & \code{obj.m} \\
+\code{ClassMethod(t)}, \code{StaticMethod(t)} & the descriptors wrapping \code{t} & decorators \\
+\code{Property(g, s, d)} & a property with getter, setter and deleter values & \code{@property} \\
+\code{Super(C, r)} & the proxy \code{super()} returns inside class \code{C}, for receiver \code{r} & \code{super()} \\
+\code{Builtin(name, bound)} & a builtin or standard library callable that has a stub,
+  with pre-bound arguments (a receiver, the arguments of a \code{partial}) & builtins, imports \\
+\code{Module(m)} & the module object of program module \code{m} & \code{import} \\
+\bottomrule
+\end{tabularx}
+\caption{The tokens (\file{model/values.py}). An allocation site $a$ is a position in a
+function, \code{Alloc(func, line, col)}.}\label{tab:tokens}
+\end{table}
+
+Two of them are the \textbf{allocation-site abstraction} of \spa{11.1}: all objects created by
+the same \code{Dog()} expression are one abstract object \code{Instance(Dog, a)}, and all
+lists created by the same \code{[]} are one \code{Box(list, a)}. Objects made at different
+places stay apart, which is what lets the analysis know that \code{a.speak()} on a \code{Dog}
+does not call \code{Cat.speak}.
+
+The closure token is the interesting one. A \code{def} executed twice creates two different
+function objects, possibly capturing different variables:
+\begin{py}
+def make(f):
+    def inner(x): return f(x)
+    return inner
+make(square)        # an inner that calls square
+make(double)        # an inner that calls double
+\end{py}
+\code{Closure(inner, n)} remembers the \emph{node} $n$ (the function and context,
+\cref{ch:contexts}) in which the \code{def} ran, so the two \code{inner}s above are two tokens,
+and each knows where to look up its free variable \code{f}. This is the abstract counterpart of
+a closure's environment pointer, the same device as in control-flow analysis for the
+$\lambda$-calculus\,\spa{10.1}.
+
+\section{What a value means}
+
+\begin{idea}
+A value is a set of tokens, and it stands for every runtime object described by one of its
+tokens, \emph{plus every object the analysis does not track}: numbers, strings, \code{None},
+objects returned by libraries it does not model. So $\emptyset$ does not mean ``no value''; it
+means ``nothing callable is known''.
+\end{idea}
+
+\begin{formally}
+Let $\mathit{Obj}$ be the runtime objects and $\mathit{Data} \subseteq \mathit{Obj}$ the ones that
+are not tracked. Each token $t$ has a concretization $\gamma(t) \subseteq \mathit{Obj}$ as in
+\cref{tab:tokens}, and a value $V \in \Vals = \mathcal{P}(\Tok)$ means
+\[
+  \gamma(V) \;=\; \mathit{Data} \;\cup\; \bigcup_{t \in V} \gamma(t).
+\]
+$\gamma$ is monotone: more tokens, more objects. An abstract environment
+$\sigma : \Var \to \Vals$ is \textbf{sound} for a program point if, in every run reaching that
+point, every variable $x$ holds an object in $\gamma(\sigma(x))$\,\spa{12.3}. A call
+$e(\dots)$ can then only call objects in $\gamma(\sem{e})$; the objects in $\mathit{Data}$ raise
+\code{TypeError} when called (or are code outside the program, \cref{sec:soundiness}), so the
+callees are found among the tokens.
+\end{formally}
+
+This choice has a striking consequence: \textbf{conditions are never decided}. \code{flag}
+evaluates to $\emptyset$, which says nothing about whether it is true, so both branches of every
+\code{if} are analysed, and \code{square if flag else double} is
+$\{\tok{square}\} \cup \{\tok{double}\}$. The analysis is not path sensitive\,\spa{7}, and
+it does no constant propagation\,\spa{5.2}. It gives up the information in the data to gain
+something more valuable for call graphs: the analysis stays simple and every abstract value is
+a plain set.
+
+\section{The lattice}
+
+Sets of tokens ordered by inclusion form a powerset lattice\,\spa{4.2}: the join of two values
+is their union and the bottom element is $\emptyset$. Everything else the analysis computes is
+built from this lattice with the two constructions of \spa{4.3}, \emph{map lattices} and
+\emph{product lattices} (\cref{fig:lattices}).
+
+\begin{figure}[ht]
+  \centering
+  \input{figures/lattices}
+  \caption{Left: the lattice of values over three tokens, with $\{\tok{double}\} \lle
+  \{\tok{square}, \tok{double}\}$ highlighted. Right: the analysis state is a product of map
+  lattices whose leaves are values. Its order is pointwise inclusion everywhere.}
+  \label{fig:lattices}
+\end{figure}
+
+\begin{formally}
+\begin{alignat*}{2}
+  \Vals &= (\mathcal{P}(\Tok), \subseteq) &\qquad& \text{values}\\
+  \Env &= \Var \to \Vals && \text{environments, pointwise}\\
+  \State &= (\Node \to \Env) \times (\Node \to \Vals) && \text{summaries, returns}\\
+         &\quad\times \mathcal{P}(\Node \times \Site \times \Node) \times (\BoxT \to \Vals) \times \cdots && \text{edges, heap, \dots}
+\end{alignat*}
+For a finite set $A$, the height of the map lattice $A \to L$ is $|A| \cdot h(L)$, and the
+height of a product is the sum of the heights\,\spa{4.3}. So if the sets of tokens, nodes,
+boxes and so on are finite, $\State$ has finite height.
+\end{formally}
+
+The \code{State} holds, among others: for each node, the \emph{summary} of its variables
+(every value each variable takes anywhere in the body, \cref{sec:summary}) and its return
+value; the call edges; the heap (what was stored into each container); the attributes of each
+abstract object and class; and the writes into other scopes. \Cref{ch:intraprocedural,ch:contexts,ch:calls,ch:heap}
+introduce these tables as they are needed.
+
+\section{Why it terminates}\label{sec:finite}
+
+Two facts make the fixpoint computation of \cref{ch:fixpoint} terminate, exactly as in the
+fixed-point theorem of \spa{4.4}:
+
+\begin{enumerate}
+\item \textbf{Every write to the state is a join.} Nothing in the \code{State} is ever
+  overwritten or removed, so the sequence of states the analysis passes through is increasing.
+  (Inside one function body, local variables \emph{are} overwritten, which is how flow
+  sensitivity works, but those environments are temporary; only their joins reach the
+  \code{State}.)
+\item \textbf{The lattice has finite height}, because only finitely many tokens can ever be
+  made. Functions, classes and allocation sites come from the program text. Nodes are bounded,
+  because each function gets at most \code{max_contexts} contexts (16 by default) plus one
+  widened node. What remains is nesting: a closure points to a node, whose context holds tokens,
+  which may be closures pointing to nodes, and so on; a \code{partial} binds arguments that may
+  be partials. Each token therefore has a \emph{depth}, and past a fixed depth the analysis
+  forgets detail (a closure drops its parent, a deep wrapper is widened into a heap box), so the
+  recursion stops. \Cref{sec:bounds} lists every such bound.
+\end{enumerate}
+
+An increasing sequence in a lattice of finite height is eventually constant: the analysis
+stops.
+
+\begin{incode}
+Tokens, \code{Vals}, \code{Ctx} and \code{Node} are in \file{model/values.py}. They are frozen
+dataclasses with cached hashes, and a token's \code{depth} is not part of its equality. The
+\code{State} and its joining helpers are in \file{analysis/state/}. In Rust,
+\file{model/values.rs} interns every token, value, context and node in one table and handles
+them as \code{u32} handles (\cref{ch:rust}).
+\end{incode}

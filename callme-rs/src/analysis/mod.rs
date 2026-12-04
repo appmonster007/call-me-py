@@ -11,7 +11,7 @@
 //! The others make a revisit cheap without changing its result: `sparse` skips the statements
 //! of a body that read nothing that grew, `dispatch` the callees of a call already applied, and
 //! `boxgraph` keeps the transitive contents of each container (see "Caches" in
-//! `docs/architecture.md`).
+//! `info/docs/architecture.md`).
 
 pub mod boxgraph;
 pub mod compare;

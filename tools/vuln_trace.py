@@ -61,7 +61,8 @@ def load_graph(path: str, use_contexts: bool) -> tuple[dict[str, set[str]], dict
     id (`f`), so --target can match the function a context belongs to instead of the whole
     context string (which embeds every widened token and is both unwieldy and liable to a
     stray substring match inside that dump)."""
-    data = json.load(open(path))
+    with open(path) as f:
+        data = json.load(f)
     edges = data["context_edges"] if use_contexts else data["edges"]
     callees_of: dict[str, set[str]] = {}
     callers_of: dict[str, set[str]] = {}
@@ -124,7 +125,15 @@ def find_paths(graph: str, target: str, exact: bool, use_contexts: bool,
 
 def emit_dot(paths: list[list[str]], callees_of: dict[str, set[str]], out_path: str,
              siblings: bool, plain_labels: bool = False, sibling_limit: int = 4) -> None:
-    nodes = {n for path in paths for n in path}
+    """Write the union of `paths` to `out_path` as one DOT graph, path nodes and edges in red.
+
+    With `siblings`, each path node also gets up to `sibling_limit` of its other callees, drawn
+    in gray with dashed edges.
+
+    callees_of    caller -> callees map of the whole graph, used only for `siblings`
+    plain_labels  label each node with its function id (`stub`) instead of its full id
+    """
+    nodes ={n for path in paths for n in path}
     edges = {(a, b) for path in paths for a, b in zip(path, path[1:])}
 
     lines = ["digraph trace {", '  rankdir=TB; fontname="Helvetica";',
